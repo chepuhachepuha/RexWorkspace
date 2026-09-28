@@ -57,6 +57,12 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertEqual(sidebar.maximumWidth(), 56)
         self.assertFalse(sidebar.buttons[0].title_label.isVisible())
 
+    def test_sidebar_icons_use_consistent_geometry(self):
+        sidebar = self.window.sidebar
+        self.assertTrue(all(button.icon_label.size().width() == 40 for button in sidebar.buttons))
+        self.assertTrue(all(button.icon_label.size().height() == 40 for button in sidebar.buttons))
+        self.assertFalse(sidebar.buttons[0].icon_label.pixmap().isNull())
+
     def test_selected_pdf_has_multiple_destinations(self):
         supplies = self.window.pages.widget(0)
         supplies.select_delivery(0)
@@ -148,6 +154,16 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertIn("⚙  Настройки", buttons)
         self.assertFalse(any("Рабочий стол" in text for text in buttons))
         self.assertEqual(articles.tree.columnCount(), 5)
+
+    def test_rexresizer_uses_articles_toolbar_without_output_path(self):
+        resizer = self.window.pages.widget(2)
+        buttons = resizer.findChildren(QPushButton)
+        texts = [widget.text() for widget in buttons]
+        self.assertTrue(any("База принтов" in text for text in texts))
+        self.assertTrue(any("Загрузить файлы" in text for text in texts))
+        self.assertTrue(any("Обработать пачку" in text for text in texts))
+        self.assertTrue(all(widget.objectName() == "articlesToolButton" for widget in buttons[:3]))
+        self.assertNotIn("Выбрать папку", texts)
 
     def test_rexarticles_settings_keeps_original_sections(self):
         settings = self.window.pages.widget(6)

@@ -431,8 +431,8 @@ class SuppliesPage(QWidget):
         self.current_index = 0
         self.queue_rows: dict[int, DeliveryQueueRow] = {}
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 22, 24, 22)
-        root.setSpacing(14)
+        root.setContentsMargins(18, 16, 18, 18)
+        root.setSpacing(10)
         header = QHBoxLayout()
         title_box = QVBoxLayout()
         page_title = label("Распределение поставок", "pageTitle")
@@ -922,25 +922,26 @@ class ResizerPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 24, 28, 24)
-        root.setSpacing(14)
-        header = QHBoxLayout()
-        title_box = QVBoxLayout()
-        title_box.addWidget(label("RexResizer", "pageTitle"))
-        header.addLayout(title_box)
-        header.addStretch()
-        for text, primary in (("База принтов", False), ("Загрузить файлы", False), ("Обработать пачку", True)):
-            action = button(text, "primaryButton" if primary else "secondaryButton")
+        root.setContentsMargins(18, 16, 18, 18)
+        root.setSpacing(10)
+
+        heading = QVBoxLayout()
+        heading.setSpacing(2)
+        heading.addWidget(label("RexResizer", "pageTitle"))
+        root.addLayout(heading)
+
+        toolbar = QFrame()
+        toolbar.setObjectName("articlesToolbar")
+        toolbar_layout = QHBoxLayout(toolbar)
+        toolbar_layout.setContentsMargins(10, 9, 10, 9)
+        toolbar_layout.setSpacing(8)
+        for text in ("▣  База принтов", "📂  Загрузить файлы", "▶  Обработать пачку"):
+            action = button(text, "articlesToolButton")
             action.clicked.connect(self._demo)
-            header.addWidget(action)
-        root.addLayout(header)
-        output = QHBoxLayout()
-        output.addWidget(label("Папка вывода", "muted"))
-        output_path = QLineEdit("/Kristabell/В работе/Resize")
-        output_path.setReadOnly(True)
-        output.addWidget(output_path, 1)
-        output.addWidget(button("Выбрать папку"))
-        root.addLayout(output)
+            toolbar_layout.addWidget(action)
+        toolbar_layout.addStretch()
+        root.addWidget(toolbar)
+
         body = QHBoxLayout()
         body.setSpacing(14)
         folders = QFrame()
@@ -979,8 +980,8 @@ class FinalProcessingPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 24, 28, 24)
-        root.setSpacing(14)
+        root.setContentsMargins(18, 16, 18, 18)
+        root.setSpacing(10)
         header = QHBoxLayout()
         title_box = QVBoxLayout()
         title_box.addWidget(label("Финальная обработка", "pageTitle"))
@@ -1077,8 +1078,8 @@ class HistoryPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 24, 28, 24)
-        root.setSpacing(18)
+        root.setContentsMargins(18, 16, 18, 18)
+        root.setSpacing(10)
         root.addWidget(label("История", "pageTitle"))
         panel = QFrame()
         panel.setObjectName("panel")
@@ -1173,8 +1174,8 @@ class PipelineLayoutPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 22, 24, 22)
-        root.setSpacing(14)
+        root.setContentsMargins(18, 16, 18, 18)
+        root.setSpacing(10)
         header = QHBoxLayout()
         title_box = QVBoxLayout()
         title_box.addWidget(label("Макет конвейера", "pageTitle"))
@@ -1502,8 +1503,8 @@ class SettingsPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 24, 28, 24)
-        root.setSpacing(18)
+        root.setContentsMargins(18, 16, 18, 18)
+        root.setSpacing(10)
         root.addWidget(label("Настройки", "pageTitle"))
         tabs = QTabWidget()
         tabs.addTab(self._classification_tab(), "Подтипы и ключевые слова")
@@ -1621,10 +1622,16 @@ class NavigationButton(QPushButton):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
-        if title == "Финальная обработка":
+        asset_name = {
+            "Поставки": "supplies.svg",
+            "RexArticles": "search.svg",
+            "RexResizer": "resizer.svg",
+            "Финальная обработка": "final-processing.svg",
+        }.get(title)
+        if asset_name:
             self.icon_label = QLabel()
             self.icon_label.setObjectName("navIcon")
-            source = QPixmap(str(Path(__file__).parent / "assets" / "final-processing.png"))
+            source = QPixmap(str(Path(__file__).parent / "assets" / asset_name))
             source = source.scaled(21, 21, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             tinted = QPixmap(source.size())
             tinted.fill(Qt.GlobalColor.transparent)
@@ -1636,7 +1643,7 @@ class NavigationButton(QPushButton):
             self.icon_label.setPixmap(tinted)
         else:
             self.icon_label = label(icon, "navIcon")
-        self.icon_label.setFixedWidth(40)
+        self.icon_label.setFixedSize(40, 40)
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title_label = label(title, "navText")
         layout.addWidget(self.icon_label)

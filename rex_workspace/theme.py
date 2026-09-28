@@ -20,7 +20,7 @@ QPushButton#navButton {
 }
 QPushButton#navButton:hover { background: #181e27; color: #f3f5f7; }
 QPushButton#navButton:checked { background: #20263a; color: #dfe3ff; }
-QLabel#navIcon { font-size: 19px; color: #b9c2cf; background: transparent; }
+QLabel#navIcon { font-size: 21px; color: #eef1f5; background: transparent; }
 QLabel#navText { font-size: 12px; color: #b9c2cf; background: transparent; }
 QPushButton#navButton:checked QLabel { color: #eef1ff; }
 QFrame#cloudStatus, QFrame#panel, QFrame#softPanel {
