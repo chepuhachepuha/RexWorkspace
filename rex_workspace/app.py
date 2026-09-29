@@ -3,8 +3,8 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -51,6 +51,16 @@ from .data import DEMO_DELIVERIES, DEMO_RULES, DEMO_SUPPLIES, DeliveryPdf, Suppl
 from .parsing import ParsedDelivery, PdfIngestionService
 from .rexarticles_engine import DeliverySearchResult, RexArticlesSearchService, apply_manual_override
 from .rexarticles_settings import load_config as load_rex_config, load_overrides, load_stores, migrate_legacy_settings, rebuild_local_index, save_overrides, save_stores
+from .rexresizer_engine import IMAGE_EXTENSIONS, OUTPUT_FOLDER, ResizeService, apply_preset, build_image_data, print_names, print_sizes, save_history
+from .rexresizer_settings import (
+    load_config as load_resizer_config,
+    migrate_legacy_data as migrate_resizer_data,
+    save_config as save_resizer_config,
+    save_preset as save_resizer_preset,
+    store_placements as resizer_store_placements,
+    store_types as resizer_store_types,
+    stores as resizer_stores,
+)
 from .theme import APP_STYLE
 
 
@@ -918,9 +928,159 @@ class ArticlesPage(QWidget):
                 child.setText(3, status)
         self._restart_delivery(path)
 
-class ResizerPage(QWidget):
+class PrintDatabaseDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setWindowTitle("База принтов RexResizer")
+        self.resize(1050, 680)
+        root = QVBoxLayout(self)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        sidebar = QFrame()
+        sidebar.setObjectName("softPanel")
+        sidebar.setMinimumWidth(260)
+        sidebar.setMaximumWidth(330)
+        side = QVBoxLayout(sidebar)
+        side.addWidget(label("Артикулы", "sectionTitle"))
+        self.store_filter = QComboBox()
+        self.store_filter.addItem("Все магазины", "")
+        for store in resizer_stores():
+            self.store_filter.addItem(store, store)
+        self.store_filter.currentIndexChanged.connect(self.refresh_names)
+        side.addWidget(self.store_filter)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Поиск артикула…")
+        self.search.textChanged.connect(self.filter_names)
+        side.addWidget(self.search)
+        self.names = QListWidget()
+        self.names.setObjectName("printArticleList")
+        self.names.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.names.currentTextChanged.connect(self.show_sizes)
+        side.addWidget(self.names, 1)
+        self.count = label("", "muted")
+        side.addWidget(self.count)
+        splitter.addWidget(sidebar)
+
+        details = QFrame()
+        details.setObjectName("softPanel")
+        detail_layout = QVBoxLayout(details)
+        self.title = label("Выберите артикул слева", "detailTitle")
+        detail_layout.addWidget(self.title)
+        self.hint = label("Здесь будут показаны сохранённые размеры принта.", "muted")
+        detail_layout.addWidget(self.hint)
+        self.sizes = QTableWidget(0, 6)
+        self.sizes.setObjectName("printSizesTable")
+        self.sizes.setHorizontalHeaderLabels(("Размер", "Ширина", "Высота", "Магазин", "Тип", "Расположение"))
+        self.sizes.verticalHeader().setVisible(False)
+        self.sizes.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.sizes.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.sizes.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        detail_layout.addWidget(self.sizes, 1)
+        splitter.addWidget(details)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        root.addWidget(splitter)
+        self.refresh_names()
+
+    def refresh_names(self) -> None:
+        selected = self.names.currentItem().text() if self.names.currentItem() else ""
+        names = print_names(self.store_filter.currentData())
+        self.names.blockSignals(True)
+        self.names.clear()
+        self.names.addItems(names)
+        self.names.blockSignals(False)
+        self.count.setText(f"Артикулов: {len(names)}")
+        self.filter_names()
+        matches = self.names.findItems(selected, Qt.MatchFlag.MatchExactly) if selected else []
+        if matches:
+            self.names.setCurrentItem(matches[0])
+        elif self.names.count():
+            self.names.setCurrentRow(0)
+        else:
+            self.show_sizes("")
+
+    def filter_names(self) -> None:
+        query = self.search.text().strip().casefold()
+        visible = 0
+        for index in range(self.names.count()):
+            item = self.names.item(index)
+            hidden = query not in item.text().casefold()
+            item.setHidden(hidden)
+            visible += not hidden
+        total = self.names.count()
+        self.count.setText(f"Артикулов: {visible}" if visible == total else f"Показано: {visible} из {total}")
+
+    def show_sizes(self, article: str) -> None:
+        self.sizes.setRowCount(0)
+        if not article:
+            self.title.setText("Выберите артикул слева")
+            self.hint.setText("Здесь будут показаны сохранённые размеры принта.")
+            return
+        rows = print_sizes(article)
+        self.title.setText(article)
+        self.hint.setText(f"Сохранённых размеров: {len(rows)}")
+        self.sizes.setRowCount(len(rows))
+        for row_index, row in enumerate(rows):
+            values = (row["size"], row["width"], row["height"], row["store"], row["type"], row["placement"])
+            for column, value in enumerate(values):
+                self.sizes.setItem(row_index, column, QTableWidgetItem("" if value is None else str(value)))
+
+
+class ResizerPreviewDialog(QDialog):
+    def __init__(self, data: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Предпросмотр: {data['name']}")
+        self.resize(900, 560)
+        root = QHBoxLayout(self)
+        preview = QLabel()
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview.setMinimumSize(390, 390)
+        preview.setObjectName("imagePreview")
+        pixmap = QPixmap(data["path"])
+        if pixmap.isNull():
+            preview.setText("Не удалось открыть изображение")
+        else:
+            preview.setPixmap(pixmap.scaled(430, 480, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        root.addWidget(preview, 1)
+        info = QFrame()
+        info.setObjectName("softPanel")
+        info.setFixedWidth(430)
+        info_layout = QVBoxLayout(info)
+        info_layout.addWidget(label(data["name"], "detailTitle"))
+        if not pixmap.isNull():
+            info_layout.addWidget(label(f"{pixmap.width()} × {pixmap.height()} px", "muted"))
+            info_layout.addWidget(label(f"При 300 PPI: {pixmap.width() / 300 * 2.54:.1f} × {pixmap.height() / 300 * 2.54:.1f} см", "muted"))
+        info_layout.addWidget(label("Данные из базы принтов", "sectionTitle"))
+        database_rows = print_sizes(data["base"])
+        database_table = QTableWidget(len(database_rows), 6)
+        database_table.setObjectName("previewDatabaseTable")
+        database_table.setHorizontalHeaderLabels(("Размер", "Ш", "В", "Магазин", "Тип", "Расп."))
+        database_table.verticalHeader().setVisible(False)
+        database_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        database_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        database_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        for row_index, row in enumerate(database_rows):
+            for column, value in enumerate((row["size"], row["width"], row["height"], row["store"], row["type"], row["placement"])):
+                database_table.setItem(row_index, column, QTableWidgetItem("" if value is None else str(value)))
+        if database_rows:
+            info_layout.addWidget(database_table, 1)
+        else:
+            database_table.hide()
+            info_layout.addWidget(label("Для этого принта в базе пока нет сохранённых данных.", "muted"))
+            info_layout.addStretch()
+        root.addWidget(info)
+
+
+class ResizerPage(QWidget):
+    settings_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.files: list[dict] = []
+        self.folder_paths: list[str] = []
+        self.resize_service = ResizeService(self)
+        self.resize_service.item_finished.connect(self._item_finished)
+        self.resize_service.batch_finished.connect(self._batch_finished)
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 18)
         root.setSpacing(10)
@@ -935,45 +1095,232 @@ class ResizerPage(QWidget):
         toolbar_layout = QHBoxLayout(toolbar)
         toolbar_layout.setContentsMargins(10, 9, 10, 9)
         toolbar_layout.setSpacing(8)
-        for text in ("▣  База принтов", "📂  Загрузить файлы", "▶  Обработать пачку"):
-            action = button(text, "articlesToolButton")
-            action.clicked.connect(self._demo)
-            toolbar_layout.addWidget(action)
+        database_action = button("▣  База принтов", "articlesToolButton")
+        database_action.clicked.connect(self.show_database)
+        toolbar_layout.addWidget(database_action)
+        load_action = button("📂  Загрузить файлы", "articlesToolButton")
+        load_action.clicked.connect(self.load_files)
+        toolbar_layout.addWidget(load_action)
+        clear_action = button("⌫  Очистить", "articlesToolButton")
+        clear_action.clicked.connect(self.clear)
+        toolbar_layout.addWidget(clear_action)
         toolbar_layout.addStretch()
+        self.process_action = button("▶  Обработать пачку", "primaryButton")
+        self.process_action.clicked.connect(self.process)
+        toolbar_layout.addWidget(self.process_action)
         root.addWidget(toolbar)
 
         body = QHBoxLayout()
         body.setSpacing(14)
         folders = QFrame()
         folders.setObjectName("panel")
-        folders.setMinimumWidth(240)
-        folders.setMaximumWidth(310)
+        folders.setFixedWidth(190)
         folders_layout = QVBoxLayout(folders)
         folders_layout.addWidget(label("Папки", "sectionTitle"))
-        folder_list = QListWidget()
-        folder_list.addItems(("Resize · Kristabell · 8", "Resize · Lika Dress · 12", "Ручная · DStrend · 4"))
-        folder_list.setCurrentRow(0)
-        folders_layout.addWidget(folder_list)
-        folders_layout.addWidget(button("Убрать выбранную", "ghostButton"))
+        self.folder_list = QListWidget()
+        self.folder_list.addItem("Отдельные файлы")
+        self.folder_list.setCurrentRow(0)
+        folders_layout.addWidget(self.folder_list)
+        remove_folder = button("Убрать выбранную", "ghostButton")
+        remove_folder.clicked.connect(self.remove_selected_folder)
+        folders_layout.addWidget(remove_folder)
         body.addWidget(folders)
         files = QFrame()
         files.setObjectName("panel")
         files_layout = QVBoxLayout(files)
-        table = QTableWidget(5, 7)
-        table.setHorizontalHeaderLabels(("Файл", "Размер", "Магазин", "Тип", "Ширина", "Высота", "Статус"))
-        for row in range(5):
-            values = (f"print_{row + 1:02d}.png", "L", "Kristabell", "Грудь", "28 см", "34 см", "Готов")
-            for column, value in enumerate(values):
-                table.setItem(row, column, QTableWidgetItem(value))
-        table.verticalHeader().setVisible(False)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        table.setAlternatingRowColors(True)
-        files_layout.addWidget(table)
+        self.table = QTableWidget(0, 8)
+        self.table.setObjectName("resizerTable")
+        self.table.setHorizontalHeaderLabels(("", "Файл", "Размер", "Магазин", "Тип", "Расположение", "Ширина", "Высота"))
+        self.table.verticalHeader().setVisible(False)
+        table_header = self.table.horizontalHeader()
+        table_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        table_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        table_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        table_header.resizeSection(0, 42)
+        for column, width in ((2, 76), (3, 125), (4, 125), (5, 135), (6, 80), (7, 80)):
+            table_header.resizeSection(column, width)
+        self.table.verticalHeader().setDefaultSectionSize(36)
+        self.table.setShowGrid(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.itemChanged.connect(self._cell_changed)
+        files_layout.addWidget(self.table)
         body.addWidget(files, 1)
         root.addLayout(body, 1)
+        self.status = label("Перетащите изображения или папку в окно", "muted")
+        root.addWidget(self.status)
 
-    def _demo(self) -> None:
-        QMessageBox.information(self, "Макет", "Функциональность RexResizer будет подключена позже.")
+    def load_files(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self, "Выберите изображения", "", "Images (*.png *.jpg *.jpeg *.bmp *.webp)")
+        self.add_paths(paths)
+
+    def add_paths(self, paths) -> int:
+        candidates = []
+        for raw in paths:
+            path = Path(raw)
+            if path.is_dir():
+                self.folder_paths.append(str(path.resolve()))
+                candidates.extend(sorted((item for item in path.iterdir() if item.is_file()), key=lambda item: item.name.casefold()))
+            else:
+                candidates.append(path)
+        known = {item["path"] for item in self.files}
+        added = 0
+        for path in candidates:
+            if path.suffix.casefold() not in IMAGE_EXTENSIONS:
+                continue
+            resolved = str(path.resolve())
+            if resolved in known:
+                continue
+            self.files.append(build_image_data(resolved))
+            known.add(resolved)
+            added += 1
+        self._refresh_folders()
+        self._render()
+        self.status.setText(f"Загружено изображений: {len(self.files)}")
+        return added
+
+    def _refresh_folders(self) -> None:
+        self.folder_list.clear()
+        self.folder_list.addItem(f"Все файлы · {len(self.files)}")
+        for path in dict.fromkeys(self.folder_paths):
+            count = sum(Path(item["path"]).parent == Path(path) for item in self.files)
+            self.folder_list.addItem(f"{Path(path).name} · {count}")
+            self.folder_list.item(self.folder_list.count() - 1).setData(Qt.ItemDataRole.UserRole, path)
+        self.folder_list.setCurrentRow(0)
+
+    def _render(self) -> None:
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(self.files))
+        for row, data in enumerate(self.files):
+            preview = button("", "thumbnailButton")
+            preview.setToolTip("Открыть миниатюру")
+            preview.setIcon(QIcon(data["path"]))
+            preview.setIconSize(QSize(28, 28))
+            preview.clicked.connect(lambda _checked=False, current=data: ResizerPreviewDialog(current, self).exec())
+            self.table.setCellWidget(row, 0, preview)
+            name_item = QTableWidgetItem(str(data["name"]))
+            name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.table.setItem(row, 1, name_item)
+            size_input = self._cell_input(data["size"])
+            size_input.editingFinished.connect(lambda current_row=row, field=size_input: self._field_edited(current_row, "size", field.text()))
+            self.table.setCellWidget(row, 2, size_input)
+            store_combo = QComboBox()
+            store_combo.setObjectName("resizerCellCombo")
+            store_combo.addItems([""] + resizer_stores())
+            store_combo.setCurrentText(data["store"])
+            store_combo.currentTextChanged.connect(lambda value, current_row=row: self._combo_changed(current_row, "store", value))
+            self.table.setCellWidget(row, 3, store_combo)
+            type_combo = QComboBox()
+            type_combo.setObjectName("resizerCellCombo")
+            type_combo.addItems([""] + resizer_store_types(data["store"]))
+            type_combo.setCurrentText(data["type"])
+            type_combo.currentTextChanged.connect(lambda value, current_row=row: self._combo_changed(current_row, "type", value))
+            self.table.setCellWidget(row, 4, type_combo)
+            place_combo = QComboBox()
+            place_combo.setObjectName("resizerCellCombo")
+            place_combo.addItems([""] + resizer_store_placements(data["store"]))
+            place_combo.setCurrentText(data["placement"])
+            place_combo.currentTextChanged.connect(lambda value, current_row=row: self._combo_changed(current_row, "placement", value))
+            self.table.setCellWidget(row, 5, place_combo)
+            width_input = self._cell_input(data["width"])
+            width_input.editingFinished.connect(lambda current_row=row, field=width_input: self._field_edited(current_row, "width", field.text()))
+            self.table.setCellWidget(row, 6, width_input)
+            height_input = self._cell_input(data["height"])
+            height_input.editingFinished.connect(lambda current_row=row, field=height_input: self._field_edited(current_row, "height", field.text()))
+            self.table.setCellWidget(row, 7, height_input)
+        self.table.blockSignals(False)
+
+    @staticmethod
+    def _cell_input(value) -> QLineEdit:
+        field = QLineEdit(str(value))
+        field.setObjectName("resizerCellInput")
+        field.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        return field
+
+    def _field_edited(self, row: int, key: str, value: str) -> None:
+        if row >= len(self.files):
+            return
+        self.files[row][key] = value.strip()
+        if key == "size":
+            apply_preset(self.files[row], clear_if_missing=True)
+            self._render()
+
+    def _combo_changed(self, row: int, key: str, value: str) -> None:
+        if row >= len(self.files) or self.files[row].get(key) == value:
+            return
+        source = self.files[row]
+        for data in self.files:
+            if data["base"] == source["base"]:
+                data[key] = value
+                apply_preset(data, clear_if_missing=True)
+        self._render()
+
+    def _cell_changed(self, item: QTableWidgetItem) -> None:
+        if item.row() >= len(self.files):
+            return
+        keys = {1: "name"}
+        key = keys.get(item.column())
+        if not key:
+            return
+        self.files[item.row()][key] = item.text().strip()
+
+    def process(self) -> None:
+        tasks = []
+        history = []
+        for row, data in enumerate(self.files):
+            try:
+                width = float(data["width"]) if str(data["width"]).strip() else None
+                height = float(data["height"]) if str(data["height"]).strip() else None
+                if not width and not height:
+                    raise ValueError
+            except ValueError:
+                data["status"] = "Укажите размер"
+                continue
+            output_dir = Path(data["path"]).parent / OUTPUT_FOLDER
+            output_dir.mkdir(parents=True, exist_ok=True)
+            destination = output_dir / f"{Path(data['path']).stem}_print_300dpi{Path(data['path']).suffix}"
+            tasks.append({"path": data["path"], "width": width, "height": height, "output": str(destination), "source_row": row})
+            history.append((data.get("store", ""), data["base"], data["size"], width, height, data["store"], data["placement"], data["type"]))
+            data["status"] = "Обработка…"
+        if not tasks:
+            self._render()
+            QMessageBox.warning(self, "RexResizer", "Нет файлов с указанной шириной или высотой.")
+            return
+        save_history(history)
+        self._task_rows = [task.pop("source_row") for task in tasks]
+        self.process_action.setEnabled(False)
+        self._render()
+        self.resize_service.process(tasks)
+
+    def _item_finished(self, task_index: int, success: bool, error: str) -> None:
+        row = self._task_rows[task_index]
+        self.files[row]["status"] = "Готово" if success else f"Ошибка: {error}"
+        self._render()
+
+    def _batch_finished(self) -> None:
+        self.process_action.setEnabled(True)
+        completed = sum(item["status"] == "Готово" for item in self.files)
+        self.status.setText(f"Обработка завершена · готово {completed} из {len(self.files)}")
+
+    def clear(self) -> None:
+        self.files.clear()
+        self.folder_paths.clear()
+        self._refresh_folders()
+        self._render()
+        self.status.setText("Список очищен")
+
+    def remove_selected_folder(self) -> None:
+        item = self.folder_list.currentItem()
+        path = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if not path:
+            return
+        self.files = [value for value in self.files if Path(value["path"]).parent != Path(path)]
+        self.folder_paths = [value for value in self.folder_paths if value != path]
+        self._refresh_folders()
+        self._render()
+
+    def show_database(self) -> None:
+        PrintDatabaseDialog(self).exec()
 
 
 class FinalProcessingPage(QWidget):
@@ -1499,6 +1846,170 @@ class RexArticlesSettingsWidget(QWidget):
         self._select_store(self.selected_store)
 
 
+class RexResizerSettingsWidget(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.config = load_resizer_config()
+        self.current_store = ""
+        root = QHBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(12)
+        side = QFrame()
+        side.setObjectName("softPanel")
+        side.setFixedWidth(225)
+        side_layout = QVBoxLayout(side)
+        side_layout.addWidget(label("Магазины", "sectionTitle"))
+        self.store_list = QListWidget()
+        self.store_list.currentTextChanged.connect(self.select_store)
+        side_layout.addWidget(self.store_list, 1)
+        add_store = button("＋ Добавить магазин", "secondaryButton")
+        add_store.clicked.connect(self.add_store)
+        side_layout.addWidget(add_store)
+        remove_store = button("Удалить магазин", "dangerButton")
+        remove_store.clicked.connect(self.remove_store)
+        side_layout.addWidget(remove_store)
+        root.addWidget(side)
+
+        content = QFrame()
+        content.setObjectName("softPanel")
+        layout = QVBoxLayout(content)
+        self.title = label("Настройки RexResizer", "detailTitle")
+        layout.addWidget(self.title)
+        selectors = QHBoxLayout()
+        self.type_combo = QComboBox()
+        self.place_combo = QComboBox()
+        self.type_combo.currentTextChanged.connect(self.load_sizes)
+        self.place_combo.currentTextChanged.connect(self.load_sizes)
+        selectors.addWidget(label("Тип:", "muted"))
+        selectors.addWidget(self.type_combo, 1)
+        add_type = button("＋", "compactButton")
+        add_type.clicked.connect(lambda: self.add_value("types", self.type_combo))
+        selectors.addWidget(add_type)
+        selectors.addWidget(label("Расположение:", "muted"))
+        selectors.addWidget(self.place_combo, 1)
+        add_place = button("＋", "compactButton")
+        add_place.clicked.connect(lambda: self.add_value("placements", self.place_combo))
+        selectors.addWidget(add_place)
+        layout.addLayout(selectors)
+        self.sizes = QTableWidget(0, 3)
+        self.sizes.setHorizontalHeaderLabels(("Размер футболки", "Ширина (см)", "Высота (см)"))
+        self.sizes.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.sizes, 1)
+        row_actions = QHBoxLayout()
+        add_size = button("＋ Добавить размер", "secondaryButton")
+        add_size.clicked.connect(self.add_size)
+        delete_size = button("Удалить выбранные", "ghostButton")
+        delete_size.clicked.connect(self.delete_sizes)
+        row_actions.addWidget(add_size)
+        row_actions.addWidget(delete_size)
+        row_actions.addStretch()
+        save = button("Сохранить пресет", "primaryButton")
+        save.clicked.connect(self.save_sizes)
+        row_actions.addWidget(save)
+        layout.addLayout(row_actions)
+        root.addWidget(content, 1)
+        self.refresh_stores()
+
+    def refresh_stores(self, selected: str = "") -> None:
+        self.config = load_resizer_config()
+        self.store_list.blockSignals(True)
+        self.store_list.clear()
+        self.store_list.addItems(list(self.config.get("stores", {})))
+        self.store_list.blockSignals(False)
+        if self.store_list.count():
+            matches = self.store_list.findItems(selected, Qt.MatchFlag.MatchExactly) if selected else []
+            self.store_list.setCurrentItem(matches[0] if matches else self.store_list.item(0))
+
+    def select_store(self, store: str) -> None:
+        if not store:
+            return
+        self.current_store = store
+        self.title.setText(f"Пресеты: {store}")
+        self.type_combo.blockSignals(True)
+        self.place_combo.blockSignals(True)
+        self.type_combo.clear()
+        self.place_combo.clear()
+        self.type_combo.addItems(resizer_store_types(store))
+        self.place_combo.addItems(resizer_store_placements(store))
+        self.type_combo.blockSignals(False)
+        self.place_combo.blockSignals(False)
+        self.load_sizes()
+
+    def load_sizes(self) -> None:
+        self.sizes.setRowCount(0)
+        if not self.current_store or not self.type_combo.currentText() or not self.place_combo.currentText():
+            return
+        values = load_resizer_config().get("stores", {}).get(self.current_store, {}).get("presets", {}).get(self.type_combo.currentText(), {}).get(self.place_combo.currentText(), {})
+        for size, dimensions in values.items():
+            row = self.sizes.rowCount()
+            self.sizes.insertRow(row)
+            for column, value in enumerate((size, dimensions[0], dimensions[1])):
+                self.sizes.setItem(row, column, QTableWidgetItem("" if value is None else str(value)))
+
+    def add_size(self) -> None:
+        row = self.sizes.rowCount()
+        self.sizes.insertRow(row)
+        for column in range(3):
+            self.sizes.setItem(row, column, QTableWidgetItem(""))
+
+    def delete_sizes(self) -> None:
+        for row in sorted({item.row() for item in self.sizes.selectedItems()}, reverse=True):
+            self.sizes.removeRow(row)
+
+    def save_sizes(self) -> None:
+        values = {}
+        try:
+            for row in range(self.sizes.rowCount()):
+                size = self.sizes.item(row, 0).text().strip()
+                width_text = self.sizes.item(row, 1).text().strip()
+                height_text = self.sizes.item(row, 2).text().strip()
+                if not size:
+                    continue
+                width = float(width_text) if width_text else None
+                height = float(height_text) if height_text else None
+                if width is None and height is None:
+                    raise ValueError(f"Для размера {size} не указаны значения")
+                values[size] = [width, height]
+        except (ValueError, AttributeError) as error:
+            QMessageBox.warning(self, "RexResizer", str(error))
+            return
+        save_resizer_preset(self.current_store, self.type_combo.currentText(), self.place_combo.currentText(), values)
+        QMessageBox.information(self, "RexResizer", "Пресет сохранён")
+
+    def add_store(self) -> None:
+        name, accepted = QInputDialog.getText(self, "Новый магазин", "Название:")
+        name = name.strip()
+        if not accepted or not name:
+            return
+        config = load_resizer_config()
+        config["stores"].setdefault(name, {"types": ["Обычные", "Дети", "Особенные"], "placements": ["Грудь", "Спина"], "presets": {}})
+        save_resizer_config(config)
+        self.refresh_stores(name)
+
+    def remove_store(self) -> None:
+        if not self.current_store:
+            return
+        config = load_resizer_config()
+        config.get("stores", {}).pop(self.current_store, None)
+        save_resizer_config(config)
+        self.current_store = ""
+        self.refresh_stores()
+
+    def add_value(self, key: str, combo: QComboBox) -> None:
+        if not self.current_store:
+            return
+        value, accepted = QInputDialog.getText(self, "Новое значение", "Название:")
+        value = value.strip()
+        if not accepted or not value:
+            return
+        config = load_resizer_config()
+        collection = config["stores"][self.current_store].setdefault(key, [])
+        if value not in collection:
+            collection.append(value)
+            save_resizer_config(config)
+        self.select_store(self.current_store)
+        combo.setCurrentText(value)
+
 class SettingsPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1511,6 +2022,7 @@ class SettingsPage(QWidget):
         tabs.addTab(self._routes_tab(), "Папки Яндекс Диска")
         tabs.addTab(self._stores_tab(), "Магазины")
         tabs.addTab(RexArticlesSettingsWidget(), "RexArticles")
+        tabs.addTab(RexResizerSettingsWidget(), "RexResizer")
         self.tabs = tabs
         root.addWidget(tabs, 1)
 
@@ -1763,28 +2275,40 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(PipelineLayoutPage())
         self.pages.addWidget(SettingsPage())
         self.articles_page = self.pages.widget(1)
+        self.resizer_page = self.pages.widget(2)
         self.settings_page = self.pages.widget(6)
         self.articles_page.settings_requested.connect(self.open_rexarticles_settings)
+        self.resizer_page.settings_requested.connect(self.open_rexresizer_settings)
         self.sidebar.page_selected.connect(self.pages.setCurrentIndex)
         layout.addWidget(self.sidebar)
         layout.addWidget(self.pages, 1)
 
     def dragEnterEvent(self, event) -> None:
-        if self.pages.currentIndex() not in (0, 1):
+        if self.pages.currentIndex() not in (0, 1, 2):
             event.ignore()
             return
         if event.mimeData().hasUrls():
             paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
-            if any(Path(path).is_dir() or Path(path).suffix.casefold() == ".pdf" for path in paths):
+            if self.pages.currentIndex() == 2:
+                valid = any(Path(path).is_dir() or Path(path).suffix.casefold() in IMAGE_EXTENSIONS for path in paths)
+            else:
+                valid = any(Path(path).is_dir() or Path(path).suffix.casefold() == ".pdf" for path in paths)
+            if valid:
                 event.acceptProposedAction()
                 return
         event.ignore()
 
     def dropEvent(self, event) -> None:
-        if self.pages.currentIndex() not in (0, 1):
+        if self.pages.currentIndex() not in (0, 1, 2):
             event.ignore()
             return
         paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        if self.pages.currentIndex() == 2:
+            if self.resizer_page.add_paths(paths):
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
         if collect_pdf_paths(paths):
             event.acceptProposedAction()
             if self.pages.currentIndex() == 1:
@@ -1804,6 +2328,11 @@ class MainWindow(QMainWindow):
         self.sidebar.buttons[6].setChecked(True)
         self.settings_page.tabs.setCurrentIndex(3)
 
+    def open_rexresizer_settings(self) -> None:
+        self.pages.setCurrentIndex(6)
+        self.sidebar.buttons[6].setChecked(True)
+        self.settings_page.tabs.setCurrentIndex(4)
+
 
 def create_application(argv=None) -> QApplication:
     app = QApplication.instance() or QApplication(argv or sys.argv)
@@ -1815,6 +2344,7 @@ def create_application(argv=None) -> QApplication:
 
 def run() -> int:
     migrate_legacy_settings()
+    migrate_resizer_data()
     app = create_application()
     window = MainWindow()
     window.show()

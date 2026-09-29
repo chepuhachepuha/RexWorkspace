@@ -212,6 +212,52 @@ QTreeWidget#rexArticlesTree {
 }
 QTreeWidget#rexArticlesTree::item { min-height: 30px; padding: 2px 6px; border-bottom: 1px solid #1f2630; }
 QTreeWidget#rexArticlesTree::item:hover { background: #19202a; }
+QTableWidget#resizerTable {
+    background: #141a22; alternate-background-color: #19202a;
+    border: 1px solid #262d38; border-radius: 10px;
+    padding: 4px; gridline-color: transparent; selection-background-color: #27304a;
+}
+QTableWidget#resizerTable::item {
+    background: transparent; border: 0; border-bottom: 1px solid #222936;
+    padding: 4px 7px; color: #d7dde6;
+}
+QTableWidget#resizerTable::item:selected { background: #27304a; color: white; }
+QComboBox#resizerCellCombo {
+    background: #202833; border: 1px solid #2b3543; border-radius: 6px;
+    min-height: 28px; max-height: 28px; padding: 0 22px 0 8px;
+}
+QComboBox#resizerCellCombo:hover { background: #27313e; border-color: #46536a; }
+QComboBox#resizerCellCombo:focus { background: #27313e; border-color: #6877dc; }
+QComboBox#resizerCellCombo::drop-down {
+    subcontrol-origin: padding; subcontrol-position: center right;
+    width: 20px; border: 0;
+}
+QComboBox#resizerCellCombo::down-arrow {
+    image: url(rex_workspace/assets/tree-chevron-down.svg); width: 10px; height: 10px;
+}
+QComboBox#resizerCellCombo QAbstractItemView {
+    background: #171d26; color: #e6eaf0; border: 1px solid #354050;
+    border-radius: 8px; outline: 0; padding: 4px;
+    selection-background-color: #27304a; selection-color: white;
+}
+QComboBox#resizerCellCombo QAbstractItemView::item { min-height: 30px; padding: 3px 8px; }
+QLineEdit#resizerCellInput {
+    background: #202833; color: #eef1f5; border: 1px solid #2b3543;
+    border-radius: 6px; min-height: 28px; max-height: 28px; padding: 0 6px;
+}
+QLineEdit#resizerCellInput:hover { background: #27313e; border-color: #46536a; }
+QLineEdit#resizerCellInput:focus { background: #27313e; border-color: #7c8cff; }
+QPushButton#thumbnailButton {
+    background: transparent; color: #aeb9ff; border: 0;
+    border-radius: 6px; min-width: 26px; max-width: 26px;
+    min-height: 26px; max-height: 26px; font-size: 14px;
+}
+QPushButton#thumbnailButton:hover { background: #2a3341; color: white; }
+QLabel#imagePreview { background: #0c1016; border: 1px solid #262d38; border-radius: 12px; }
+QTableWidget#previewDatabaseTable {
+    background: #151a22; alternate-background-color: #1a202a;
+    border: 1px solid #2b3441; border-radius: 8px;
+}
 QHeaderView::section {
     background: #11161d; color: #8e99a8; border: 0;
     border-bottom: 1px solid #262d38; padding: 9px; font-weight: 600;

@@ -7,10 +7,11 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import fitz
+from PIL import Image
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QGraphicsView, QPushButton, QTabWidget, QTreeWidgetItemIterator
+from PySide6.QtWidgets import QComboBox, QGraphicsView, QGroupBox, QLineEdit, QPushButton, QTabWidget, QTableWidget, QTreeWidgetItemIterator
 
-from rex_workspace.app import DeliveryReviewDialog, MainWindow, RoutePreviewDialog, collect_pdf_paths, create_application
+from rex_workspace.app import DeliveryReviewDialog, MainWindow, PrintDatabaseDialog, ResizerPreviewDialog, RoutePreviewDialog, collect_pdf_paths, create_application
 from rex_workspace.data import DEMO_DELIVERIES, DEMO_SUPPLIES
 from rex_workspace.parsing import ParsedArticle, ParsedDelivery, PdfIngestionService, parse_delivery
 from rex_workspace.rexarticles_settings import migrate_legacy_settings
@@ -22,6 +23,8 @@ from rex_workspace.rexarticles_engine import (
     SimpleMatcher,
     search_delivery,
 )
+from rex_workspace.rexresizer_engine import parse_filename as parse_resizer_filename, resize_to_cm
+from rex_workspace.rexresizer_settings import migrate_legacy_data
 
 
 class WorkspaceSmokeTests(unittest.TestCase):
@@ -141,9 +144,10 @@ class WorkspaceSmokeTests(unittest.TestCase):
         settings = self.window.pages.widget(6)
         tabs = settings.findChild(QTabWidget)
         self.assertIsNotNone(tabs)
-        self.assertEqual(tabs.count(), 4)
+        self.assertEqual(tabs.count(), 5)
         self.assertEqual(tabs.tabText(1), "Папки Яндекс Диска")
         self.assertEqual(tabs.tabText(3), "RexArticles")
+        self.assertEqual(tabs.tabText(4), "RexResizer")
 
     def test_rexarticles_keeps_original_work_layout(self):
         articles = self.window.pages.widget(1)
@@ -164,6 +168,41 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertTrue(any("Обработать пачку" in text for text in texts))
         self.assertTrue(all(widget.objectName() == "articlesToolButton" for widget in buttons[:3]))
         self.assertNotIn("Выбрать папку", texts)
+        self.assertFalse(any("Настройки" in text for text in texts))
+        self.assertEqual(resizer.table.columnCount(), 8)
+        self.assertTrue(resizer.table.alternatingRowColors())
+
+    def test_rexresizer_rows_have_preview_and_setting_dropdowns(self):
+        resizer = self.window.pages.widget(2)
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "new-print [XL Спина].png"
+            Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(source)
+            resizer.add_paths([str(source)])
+            self.assertEqual(resizer.table.cellWidget(0, 0).objectName(), "thumbnailButton")
+            self.assertIsInstance(resizer.table.cellWidget(0, 3), QComboBox)
+            self.assertIsInstance(resizer.table.cellWidget(0, 4), QComboBox)
+            self.assertIsInstance(resizer.table.cellWidget(0, 5), QComboBox)
+            self.assertIsInstance(resizer.table.cellWidget(0, 2), QLineEdit)
+            self.assertIsInstance(resizer.table.cellWidget(0, 6), QLineEdit)
+            self.assertIsInstance(resizer.table.cellWidget(0, 7), QLineEdit)
+
+    def test_rexresizer_preview_shows_all_database_information(self):
+        data = {"name": "ART.png", "path": "/missing.png", "base": "ART"}
+        rows = [{"size": "XL", "width": 28, "height": 36, "store": "Store", "type": "Обычные", "placement": "Грудь"}]
+        with patch("rex_workspace.app.print_sizes", return_value=rows):
+            dialog = ResizerPreviewDialog(data, self.window)
+            table = dialog.findChild(QTableWidget, "previewDatabaseTable")
+            self.assertIsNotNone(table)
+            self.assertEqual(table.columnCount(), 6)
+            self.assertEqual(table.item(0, 3).text(), "Store")
+            dialog.close()
+
+    def test_rexresizer_settings_hide_result_organization(self):
+        settings = self.window.pages.widget(6)
+        settings.tabs.setCurrentIndex(4)
+        rex_page = settings.tabs.currentWidget()
+        groups = [group.title() for group in rex_page.findChildren(QGroupBox)]
+        self.assertNotIn("Организация результатов", groups)
 
     def test_rexarticles_settings_keeps_original_sections(self):
         settings = self.window.pages.widget(6)
@@ -333,6 +372,47 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.assertEqual(result.error, "")
             self.assertEqual([item.status for item in result.articles], ["Найден", "Не найден"])
             self.assertEqual(result.articles[0].matched_path, str(matched))
+
+    def test_rexresizer_migrates_settings_and_database_once(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "old"
+            destination = root / "new"
+            source.mkdir()
+            (source / "settings.json").write_text('{"stores":{"Store":{"types":["Обычные"],"placements":["Грудь"],"presets":{}}}}', encoding="utf-8")
+            (source / "history.db").write_bytes(b"database")
+            self.assertTrue(migrate_legacy_data(destination, source))
+            self.assertEqual((destination / "history.db").read_bytes(), b"database")
+            (destination / "settings.json").write_text('{"kept":true}', encoding="utf-8")
+            self.assertFalse(migrate_legacy_data(destination, source))
+            self.assertEqual((destination / "settings.json").read_text(encoding="utf-8"), '{"kept":true}')
+
+    def test_rexresizer_parses_name_and_resizes_at_300_ppi(self):
+        parsed = parse_resizer_filename("01. Print [XL Спина].png", ["Грудь", "Спина"])
+        self.assertEqual(parsed, {"base": "Print", "size": "XL", "placement": "Спина"})
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "source.png"
+            destination = Path(directory) / "result.png"
+            Image.new("RGBA", (100, 50), (255, 0, 0, 128)).save(source)
+            resize_to_cm(str(source), 2.54, None, str(destination))
+            with Image.open(destination) as result:
+                self.assertEqual(result.size, (300, 150))
+                self.assertEqual(result.mode, "RGBA")
+                self.assertAlmostEqual(result.info["dpi"][0], 300, delta=1)
+
+    def test_rexresizer_database_uses_article_sidebar_and_size_details(self):
+        size_rows = [{"size": "XL", "width": 28, "height": 36, "store": "Store", "type": "Обычные", "placement": "Грудь"}]
+        with patch("rex_workspace.app.print_names", return_value=["ART-001", "ART-002"]), patch("rex_workspace.app.print_sizes", return_value=size_rows):
+            dialog = PrintDatabaseDialog(self.window)
+            self.assertEqual(dialog.names.objectName(), "printArticleList")
+            self.assertEqual(dialog.sizes.objectName(), "printSizesTable")
+            self.assertEqual(dialog.sizes.columnCount(), 6)
+            self.assertEqual(dialog.names.count(), 2)
+            dialog.names.setCurrentRow(0)
+            self.app.processEvents()
+            self.assertEqual(dialog.title.text(), "ART-001")
+            self.assertEqual(dialog.sizes.item(0, 0).text(), "XL")
+            dialog.close()
 
     def test_pipeline_layout_page_has_node_canvas(self):
         layout_page = self.window.pages.widget(5)
