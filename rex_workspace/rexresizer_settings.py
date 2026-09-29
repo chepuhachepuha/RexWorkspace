@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 
 
@@ -47,6 +48,8 @@ def _normalise(value: dict) -> dict:
         store.setdefault("types", DEFAULT_TYPES.copy())
         store.setdefault("placements", DEFAULT_PLACEMENTS.copy())
         store.setdefault("presets", {})
+        store.setdefault("size_ranges", [])
+        store.setdefault("range_presets", {})
     return result
 
 
@@ -76,21 +79,21 @@ def save_config(value: dict, path: Path = SETTINGS_FILE) -> None:
     _atomic_write(path, _normalise(value))
 
 
-def stores() -> list[str]:
-    return list(load_config().get("stores", {}))
+def stores(config: dict | None = None) -> list[str]:
+    return list((config or load_config()).get("stores", {}))
 
 
-def store_types(store: str) -> list[str]:
-    return load_config().get("stores", {}).get(store, {}).get("types", DEFAULT_TYPES.copy())
+def store_types(store: str, config: dict | None = None) -> list[str]:
+    return (config or load_config()).get("stores", {}).get(store, {}).get("types", DEFAULT_TYPES.copy())
 
 
-def store_placements(store: str) -> list[str]:
-    return load_config().get("stores", {}).get(store, {}).get("placements", DEFAULT_PLACEMENTS.copy())
+def store_placements(store: str, config: dict | None = None) -> list[str]:
+    return (config or load_config()).get("stores", {}).get(store, {}).get("placements", DEFAULT_PLACEMENTS.copy())
 
 
-def preset(store: str, image_type: str, placement: str, size: str):
+def preset(store: str, image_type: str, placement: str, size: str, config: dict | None = None):
     try:
-        value = load_config()["stores"][store]["presets"][image_type][placement][size]
+        value = (config or load_config())["stores"][store]["presets"][image_type][placement][size]
         return tuple(value[:2])
     except (KeyError, TypeError):
         return None
@@ -104,3 +107,112 @@ def save_preset(store: str, image_type: str, placement: str, sizes: dict) -> Non
     target.setdefault("presets", {}).setdefault(image_type, {})[placement] = sizes
     save_config(config)
 
+
+def normalise_size(value: str) -> str:
+    return " ".join(str(value or "").split()).casefold()
+
+
+def new_size_range(name: str = "", sizes=None) -> dict:
+    return {"id": uuid.uuid4().hex, "name": str(name).strip(), "sizes": list(sizes or [])}
+
+
+def store_ranges(store: str, config: dict | None = None) -> list[dict]:
+    config = config or load_config()
+    values = config.get("stores", {}).get(store, {}).get("size_ranges", [])
+    return [
+        {"id": str(value.get("id") or uuid.uuid4().hex), "name": str(value.get("name") or "").strip(), "sizes": [str(size).strip() for size in value.get("sizes", []) if str(size).strip()]}
+        for value in values if isinstance(value, dict)
+    ]
+
+
+def validate_ranges(ranges: list[dict]) -> None:
+    names: set[str] = set()
+    members: dict[str, str] = {}
+    for index, value in enumerate(ranges, 1):
+        name = str(value.get("name") or "").strip()
+        sizes = [str(size).strip() for size in value.get("sizes", []) if str(size).strip()]
+        name_key = normalise_size(name)
+        if not name:
+            raise ValueError(f"Диапазон {index}: не указано название")
+        if name_key in names:
+            raise ValueError(f"Диапазон «{name}» указан повторно")
+        if not sizes:
+            raise ValueError(f"Диапазон «{name}»: не указаны размеры")
+        names.add(name_key)
+        local: set[str] = set()
+        for size in sizes:
+            key = normalise_size(size)
+            if key in local:
+                raise ValueError(f"Диапазон «{name}»: размер «{size}» указан повторно")
+            if key in members:
+                raise ValueError(f"Размер «{size}» уже входит в диапазон «{members[key]}»")
+            local.add(key)
+            members[key] = name
+
+
+def save_store_ranges(store: str, ranges: list[dict]) -> None:
+    cleaned = [
+        {
+            "id": str(value.get("id") or uuid.uuid4().hex),
+            "name": str(value.get("name") or "").strip(),
+            "sizes": [str(size).strip() for size in value.get("sizes", []) if str(size).strip()],
+        }
+        for value in ranges
+    ]
+    validate_ranges(cleaned)
+    config = load_config()
+    config["stores"].setdefault(store, {
+        "types": DEFAULT_TYPES.copy(), "placements": DEFAULT_PLACEMENTS.copy(), "presets": {}
+    })["size_ranges"] = cleaned
+    save_config(config)
+
+
+def range_for_size(store: str, size: str, config: dict | None = None) -> dict | None:
+    key = normalise_size(size)
+    for value in store_ranges(store, config):
+        if any(normalise_size(member) == key for member in value["sizes"]):
+            return value
+    return None
+
+
+def range_preset_info(
+    store: str,
+    image_type: str,
+    placement: str,
+    range_id: str,
+    config: dict | None = None,
+    allow_legacy: bool = True,
+) -> dict:
+    config = config or load_config()
+    store_data = config.get("stores", {}).get(store, {})
+    explicit = store_data.get("range_presets", {}).get(image_type, {}).get(placement, {}).get(range_id)
+    if isinstance(explicit, (list, tuple)) and len(explicit) >= 2:
+        return {"value": (explicit[0], explicit[1]), "source": "range", "conflict": False}
+    if not allow_legacy:
+        return {"value": None, "source": "missing", "conflict": False}
+    size_range = next((value for value in store_ranges(store, config) if value["id"] == range_id), None)
+    if not size_range:
+        return {"value": None, "source": "missing", "conflict": False}
+    legacy = store_data.get("presets", {}).get(image_type, {}).get(placement, {})
+    values = []
+    for member in size_range["sizes"]:
+        match = next((dims for size, dims in legacy.items() if normalise_size(size) == normalise_size(member)), None)
+        if isinstance(match, (list, tuple)) and len(match) >= 2:
+            values.append((match[0], match[1]))
+    unique = []
+    for value in values:
+        if value not in unique:
+            unique.append(value)
+    if len(values) == len(size_range["sizes"]) and len(unique) == 1:
+        return {"value": unique[0], "source": "legacy", "conflict": False}
+    return {"value": None, "source": "legacy" if values else "missing", "conflict": len(unique) > 1}
+
+
+def save_range_presets(store: str, image_type: str, placement: str, values: dict[str, list]) -> None:
+    config = load_config()
+    store_data = config["stores"].setdefault(store, {
+        "types": DEFAULT_TYPES.copy(), "placements": DEFAULT_PLACEMENTS.copy(), "presets": {}
+    })
+    target = store_data.setdefault("range_presets", {}).setdefault(image_type, {})
+    target[placement] = values
+    save_config(config)

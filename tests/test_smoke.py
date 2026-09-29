@@ -1,4 +1,5 @@
 import os
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -11,7 +12,7 @@ from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QComboBox, QGraphicsView, QGroupBox, QLineEdit, QPushButton, QTabWidget, QTableWidget, QTreeWidgetItemIterator
 
-from rex_workspace.app import DeliveryReviewDialog, MainWindow, PrintDatabaseDialog, ResizerPreviewDialog, RoutePreviewDialog, collect_pdf_paths, create_application
+from rex_workspace.app import DeliveryReviewDialog, MainWindow, PrintDatabaseDialog, ResizerPreviewDialog, RexResizerSettingsWidget, RoutePreviewDialog, collect_pdf_paths, create_application
 from rex_workspace.data import DEMO_DELIVERIES, DEMO_SUPPLIES
 from rex_workspace.parsing import ParsedArticle, ParsedDelivery, PdfIngestionService, parse_delivery
 from rex_workspace.rexarticles_settings import migrate_legacy_settings
@@ -23,8 +24,16 @@ from rex_workspace.rexarticles_engine import (
     SimpleMatcher,
     search_delivery,
 )
-from rex_workspace.rexresizer_engine import parse_filename as parse_resizer_filename, resize_to_cm
-from rex_workspace.rexresizer_settings import migrate_legacy_data
+from rex_workspace.rexresizer_engine import (
+    calculate_special_sizes,
+    parse_filename as parse_resizer_filename,
+    print_sizes as resizer_print_sizes,
+    range_deltas,
+    reference_candidates,
+    resize_to_cm,
+    save_history,
+)
+from rex_workspace.rexresizer_settings import migrate_legacy_data, range_preset_info, store_ranges, validate_ranges
 
 
 class WorkspaceSmokeTests(unittest.TestCase):
@@ -146,8 +155,23 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertIsNotNone(tabs)
         self.assertEqual(tabs.count(), 5)
         self.assertEqual(tabs.tabText(1), "Папки Яндекс Диска")
+        self.assertEqual(tabs.tabText(2), "Общее")
         self.assertEqual(tabs.tabText(3), "RexArticles")
         self.assertEqual(tabs.tabText(4), "RexResizer")
+
+    def test_general_settings_contains_shared_working_path(self):
+        settings = self.window.pages.widget(6)
+        settings.tabs.setCurrentIndex(2)
+        general = settings.tabs.currentWidget()
+        parent_path = general.findChild(QLineEdit, "workingParentPath")
+        working_path = general.findChild(QLineEdit, "workingFolderPath")
+        choose = next((widget for widget in general.findChildren(QPushButton) if widget.text() == "Выбрать папку"), None)
+        self.assertIsNotNone(parent_path)
+        self.assertTrue(parent_path.isReadOnly())
+        self.assertIsNotNone(working_path)
+        self.assertTrue(working_path.text().endswith("/Найденные_принты_все"))
+        self.assertIsNotNone(choose)
+        self.assertNotIn("Магазины", [settings.tabs.tabText(index) for index in range(settings.tabs.count())])
 
     def test_rexarticles_keeps_original_work_layout(self):
         articles = self.window.pages.widget(1)
@@ -177,7 +201,8 @@ class WorkspaceSmokeTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             source = Path(directory) / "new-print [XL Спина].png"
             Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(source)
-            resizer.add_paths([str(source)])
+            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
+                resizer.add_paths([str(source)])
             self.assertEqual(resizer.table.cellWidget(0, 0).objectName(), "thumbnailButton")
             self.assertIsInstance(resizer.table.cellWidget(0, 3), QComboBox)
             self.assertIsInstance(resizer.table.cellWidget(0, 4), QComboBox)
@@ -186,6 +211,21 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.assertIsInstance(resizer.table.cellWidget(0, 6), QLineEdit)
             self.assertIsInstance(resizer.table.cellWidget(0, 7), QLineEdit)
 
+    def test_rexresizer_parameter_change_keeps_existing_row_widgets(self):
+        resizer = self.window.pages.widget(2)
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "new-print [XL Спина].png"
+            Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(source)
+            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
+                resizer.add_paths([str(source)])
+            preview = resizer.table.cellWidget(0, 0)
+            placement = resizer.table.cellWidget(0, 5)
+            placement.setCurrentText("Грудь")
+            self.app.processEvents()
+            self.assertIs(resizer.table.cellWidget(0, 0), preview)
+            self.assertIs(resizer.table.cellWidget(0, 5), placement)
+            self.assertEqual(resizer.files[0]["placement"], "Грудь")
+
     def test_rexresizer_preview_shows_all_database_information(self):
         data = {"name": "ART.png", "path": "/missing.png", "base": "ART"}
         rows = [{"size": "XL", "width": 28, "height": 36, "store": "Store", "type": "Обычные", "placement": "Грудь"}]
@@ -193,7 +233,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
             dialog = ResizerPreviewDialog(data, self.window)
             table = dialog.findChild(QTableWidget, "previewDatabaseTable")
             self.assertIsNotNone(table)
-            self.assertEqual(table.columnCount(), 6)
+            self.assertEqual(table.columnCount(), 7)
             self.assertEqual(table.item(0, 3).text(), "Store")
             dialog.close()
 
@@ -203,6 +243,50 @@ class WorkspaceSmokeTests(unittest.TestCase):
         rex_page = settings.tabs.currentWidget()
         groups = [group.title() for group in rex_page.findChildren(QGroupBox)]
         self.assertNotIn("Организация результатов", groups)
+        texts = [widget.text() for widget in rex_page.findChildren(QPushButton)]
+        self.assertIn("Диапазоны размеров", texts)
+        preset_tables = [table for table in rex_page.findChildren(QTableWidget) if table.columnCount() == 5]
+        self.assertTrue(preset_tables)
+        self.assertEqual(preset_tables[0].horizontalHeaderItem(3).text(), "Δ ширины")
+
+    def test_rexresizer_preset_target_can_be_range_or_custom_size(self):
+        config = self._range_config()
+        store = config["stores"]["Настя"]
+        store["range_presets"] = {"Обычные": {"Грудь": {"r2": [28, 36]}}}
+        store["presets"] = {"Обычные": {"Грудь": {"7XL особый": [31, 39]}}}
+        with (
+            patch("rex_workspace.app.load_resizer_config", return_value=config),
+            patch("rex_workspace.app.resizer_store_types", return_value=store["types"]),
+            patch("rex_workspace.app.resizer_store_placements", return_value=store["placements"]),
+            patch("rex_workspace.app.resizer_store_ranges", return_value=store["size_ranges"]),
+        ):
+            widget = RexResizerSettingsWidget(self.window)
+            self.assertEqual(widget.sizes.rowCount(), 2)
+            range_selector = widget.sizes.cellWidget(0, 0)
+            custom_selector = widget.sizes.cellWidget(1, 0)
+            self.assertIsInstance(range_selector, QComboBox)
+            self.assertTrue(range_selector.isEditable())
+            self.assertEqual(range_selector.currentText(), "XL-4XL")
+            self.assertEqual(custom_selector.currentText(), "7XL особый")
+            self.assertGreater(range_selector.count(), 3)
+            with (
+                patch("rex_workspace.app.save_range_presets") as save_ranges,
+                patch("rex_workspace.app.save_resizer_preset") as save_sizes,
+                patch("rex_workspace.app.QMessageBox.information"),
+            ):
+                widget.save_sizes()
+            save_ranges.assert_called_once_with("Настя", "Обычные", "Грудь", {"r2": [28.0, 36.0]})
+            save_sizes.assert_called_once_with("Настя", "Обычные", "Грудь", {"7XL особый": [31.0, 39.0]})
+            widget.close()
+
+    def test_rexresizer_unselected_ranges_are_not_inserted_or_applied(self):
+        config = self._range_config()
+        config["stores"]["Настя"]["range_presets"] = {}
+        config["stores"]["Настя"]["presets"] = {
+            "Обычные": {"Грудь": {size: [25, 33] for size in ("XS", "S", "M", "L")}}
+        }
+        deltas = range_deltas("Настя", "Обычные", "Грудь", config)
+        self.assertTrue(all(item["width"] is None and item["height"] is None for item in deltas))
 
     def test_rexarticles_settings_keeps_original_sections(self):
         settings = self.window.pages.widget(6)
@@ -387,6 +471,92 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.assertFalse(migrate_legacy_data(destination, source))
             self.assertEqual((destination / "settings.json").read_text(encoding="utf-8"), '{"kept":true}')
 
+    def test_rexresizer_ranges_reject_duplicates_and_overlaps(self):
+        with self.assertRaisesRegex(ValueError, "указан повторно"):
+            validate_ranges([
+                {"id": "a", "name": "XS-XL", "sizes": ["XS", "S"]},
+                {"id": "b", "name": " xs-xl ", "sizes": ["M", "L"]},
+            ])
+        with self.assertRaisesRegex(ValueError, "уже входит"):
+            validate_ranges([
+                {"id": "a", "name": "XS-XL", "sizes": ["XS", " S "]},
+                {"id": "b", "name": "2XL-6XL", "sizes": ["s", "2XL"]},
+            ])
+
+    def test_rexresizer_ranges_are_isolated_by_store(self):
+        config = self._range_config()
+        config["stores"]["Другой"] = {
+            "types": ["Обычные", "Особенные"], "placements": ["Грудь"],
+            "presets": {}, "size_ranges": [], "range_presets": {},
+        }
+        self.assertEqual(len(store_ranges("Настя", config)), 3)
+        self.assertEqual(store_ranges("Другой", config), [])
+        self.assertEqual(reference_candidates("Другой", "Грудь", "XL", 28, 36, config), [])
+
+    def test_rexresizer_keeps_each_adjacent_range_delta(self):
+        deltas = range_deltas("Настя", "Обычные", "Грудь", self._range_config())
+        self.assertEqual([(item["width"], item["height"]) for item in deltas], [(3.0, 3.0), (2.0, 2.0)])
+
+    def test_rexresizer_calculates_special_ranges_forward_and_backward(self):
+        config = self._range_config()
+        plan = calculate_special_sizes("Настя", "Грудь", "XL", 27, 35, "Обычные", config)
+        for size in ("XS", "S", "M", "L"):
+            self.assertEqual(plan.sizes[size], (24.0, 32.0))
+        for size in ("XL", "2XL", "3XL", "4XL"):
+            self.assertEqual(plan.sizes[size], (27.0, 35.0))
+        for size in ("5XL", "6XL"):
+            self.assertEqual(plan.sizes[size], (29.0, 37.0))
+        self.assertEqual(plan.warnings, ())
+
+    def test_rexresizer_calculates_width_and_height_independently(self):
+        config = self._range_config()
+        width_only = calculate_special_sizes("Настя", "Грудь", "XL", 30, None, "Обычные", config)
+        self.assertEqual(width_only.sizes["XS"], (27.0, None))
+        self.assertEqual(width_only.sizes["5XL"], (32.0, None))
+        height_only = calculate_special_sizes("Настя", "Грудь", "XL", None, 40, "Обычные", config)
+        self.assertEqual(height_only.sizes["XS"], (None, 37.0))
+        self.assertEqual(height_only.sizes["5XL"], (None, 42.0))
+
+    def test_rexresizer_reference_match_prefers_exact_and_reports_tie(self):
+        config = self._range_config()
+        exact = reference_candidates("Настя", "Грудь", "XL", 28, 36, config)
+        self.assertEqual(exact[0], ("Обычные", 0.0))
+        tied = reference_candidates("Настя", "Грудь", "XL", 19.5, None, config)
+        self.assertEqual(tied[:2], [("Бок", 8.5), ("Обычные", 8.5)])
+        self.assertNotIn("Особенные", [name for name, _distance in exact])
+
+    def test_rexresizer_legacy_range_suggestion_requires_consistent_members(self):
+        config = self._range_config()
+        store = config["stores"]["Настя"]
+        store["range_presets"] = {}
+        store["presets"] = {"Обычные": {"Грудь": {size: [25, 33] for size in ("XS", "S", "M", "L")}}}
+        suggestion = range_preset_info("Настя", "Обычные", "Грудь", "r1", config)
+        self.assertEqual(suggestion, {"value": (25, 33), "source": "legacy", "conflict": False})
+        store["presets"]["Обычные"]["Грудь"]["L"] = [26, 33]
+        conflict = range_preset_info("Настя", "Обычные", "Грудь", "r1", config)
+        self.assertIsNone(conflict["value"])
+        self.assertTrue(conflict["conflict"])
+
+    def test_rexresizer_database_migrates_and_saves_reference_type(self):
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "history.db"
+            with sqlite3.connect(database) as connection:
+                connection.execute("""
+                    CREATE TABLE print_sizes (
+                        store_scope TEXT NOT NULL DEFAULT '', base_name TEXT NOT NULL,
+                        size_code TEXT NOT NULL, width REAL, height REAL, store TEXT NOT NULL DEFAULT '',
+                        placement TEXT NOT NULL DEFAULT '', image_type TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (store_scope, base_name, size_code)
+                    )
+                """)
+            save_history([("Настя", "ART-1", "XL", 27, 35, "Настя", "Грудь", "Особенные", "Обычные")], database)
+            rows = resizer_print_sizes("ART-1", database)
+            self.assertEqual(rows[0]["type"], "Особенные")
+            self.assertEqual(rows[0]["reference_type"], "Обычные")
+            with sqlite3.connect(database) as connection:
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(print_sizes)")}
+            self.assertIn("reference_type", columns)
+
     def test_rexresizer_parses_name_and_resizes_at_300_ppi(self):
         parsed = parse_resizer_filename("01. Print [XL Спина].png", ["Грудь", "Спина"])
         self.assertEqual(parsed, {"base": "Print", "size": "XL", "placement": "Спина"})
@@ -406,7 +576,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
             dialog = PrintDatabaseDialog(self.window)
             self.assertEqual(dialog.names.objectName(), "printArticleList")
             self.assertEqual(dialog.sizes.objectName(), "printSizesTable")
-            self.assertEqual(dialog.sizes.columnCount(), 6)
+            self.assertEqual(dialog.sizes.columnCount(), 7)
             self.assertEqual(dialog.names.count(), 2)
             dialog.names.setCurrentRow(0)
             self.app.processEvents()
@@ -425,6 +595,27 @@ class WorkspaceSmokeTests(unittest.TestCase):
         buttons = [button.text() for button in dialog.findChildren(QPushButton)]
         self.assertIn("Подтвердить и отправить", buttons)
         dialog.close()
+
+    @staticmethod
+    def _range_config():
+        return {
+            "stores": {
+                "Настя": {
+                    "types": ["Обычные", "Бок", "Особенные"],
+                    "placements": ["Грудь"],
+                    "presets": {},
+                    "size_ranges": [
+                        {"id": "r1", "name": "XS-L", "sizes": ["XS", "S", "M", "L"]},
+                        {"id": "r2", "name": "XL-4XL", "sizes": ["XL", "2XL", "3XL", "4XL"]},
+                        {"id": "r3", "name": "5XL-6XL", "sizes": ["5XL", "6XL"]},
+                    ],
+                    "range_presets": {
+                        "Обычные": {"Грудь": {"r1": [25, 33], "r2": [28, 36], "r3": [30, 38]}},
+                        "Бок": {"Грудь": {"r1": [9, 14], "r2": [11, 16], "r3": [12, 17]}},
+                    },
+                }
+            }
+        }
 
     @staticmethod
     def _folder_item(supplies, path):

@@ -27,6 +27,9 @@ QFrame#cloudStatus, QFrame#panel, QFrame#softPanel {
     background: #151a22; border: 1px solid #262d38; border-radius: 14px;
 }
 QFrame#softPanel { background: #1a202a; border-radius: 11px; }
+QFrame#workingPathUsage {
+    background: #141920; border: 1px solid #29313d; border-radius: 9px;
+}
 QLabel#cloudTitle { font-size: 11px; }
 QLabel#muted, QLabel#cardMeta, QLabel#detailMeta { color: #8e99a8; }
 QLabel#pageTitle { font-size: 20px; font-weight: 600; }
@@ -222,25 +225,25 @@ QTableWidget#resizerTable::item {
     padding: 4px 7px; color: #d7dde6;
 }
 QTableWidget#resizerTable::item:selected { background: #27304a; color: white; }
-QComboBox#resizerCellCombo {
+QComboBox#resizerCellCombo, QComboBox#resizerPresetTarget {
     background: #202833; border: 1px solid #2b3543; border-radius: 6px;
     min-height: 28px; max-height: 28px; padding: 0 22px 0 8px;
 }
-QComboBox#resizerCellCombo:hover { background: #27313e; border-color: #46536a; }
-QComboBox#resizerCellCombo:focus { background: #27313e; border-color: #6877dc; }
-QComboBox#resizerCellCombo::drop-down {
+QComboBox#resizerCellCombo:hover, QComboBox#resizerPresetTarget:hover { background: #27313e; border-color: #46536a; }
+QComboBox#resizerCellCombo:focus, QComboBox#resizerPresetTarget:focus { background: #27313e; border-color: #6877dc; }
+QComboBox#resizerCellCombo::drop-down, QComboBox#resizerPresetTarget::drop-down {
     subcontrol-origin: padding; subcontrol-position: center right;
     width: 20px; border: 0;
 }
-QComboBox#resizerCellCombo::down-arrow {
+QComboBox#resizerCellCombo::down-arrow, QComboBox#resizerPresetTarget::down-arrow {
     image: url(rex_workspace/assets/tree-chevron-down.svg); width: 10px; height: 10px;
 }
-QComboBox#resizerCellCombo QAbstractItemView {
+QComboBox#resizerCellCombo QAbstractItemView, QComboBox#resizerPresetTarget QAbstractItemView {
     background: #171d26; color: #e6eaf0; border: 1px solid #354050;
     border-radius: 8px; outline: 0; padding: 4px;
     selection-background-color: #27304a; selection-color: white;
 }
-QComboBox#resizerCellCombo QAbstractItemView::item { min-height: 30px; padding: 3px 8px; }
+QComboBox#resizerCellCombo QAbstractItemView::item, QComboBox#resizerPresetTarget QAbstractItemView::item { min-height: 30px; padding: 3px 8px; }
 QLineEdit#resizerCellInput {
     background: #202833; color: #eef1f5; border: 1px solid #2b3543;
     border-radius: 6px; min-height: 28px; max-height: 28px; padding: 0 6px;
