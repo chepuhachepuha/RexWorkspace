@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import hashlib
+import os
+import shutil
+import tempfile
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
 
 from .rexresizer_settings import (
     DATABASE_FILE,
+    PREVIEWS_DIR,
     load_config,
     normalise_size,
     preset,
@@ -79,6 +85,17 @@ def _connect(path: Path = DATABASE_FILE):
             PRIMARY KEY (store_scope, base_name, size_code)
         )
     """)
+    try:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS print_previews (
+                store TEXT NOT NULL, base_name TEXT NOT NULL,
+                file_name TEXT NOT NULL, source_name TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (store, base_name)
+            )
+        """)
+    except sqlite3.OperationalError:
+        pass
     columns = {row[1] for row in connection.execute("PRAGMA table_info(print_sizes)")}
     if "reference_type" not in columns:
         try:
@@ -160,6 +177,158 @@ def save_history(rows: list[tuple], path: Path = DATABASE_FILE) -> None:
                     width=excluded.width,height=excluded.height,store=excluded.store,
                     placement=excluded.placement,image_type=excluded.image_type
                 """, [row[:8] for row in expanded])
+
+
+def _preview_file_name(store: str, base: str) -> str:
+    digest = hashlib.sha256(f"{store}\0{base}".encode("utf-8")).hexdigest()
+    return f"{digest}.webp"
+
+
+def create_print_preview(
+    source: str,
+    store: str,
+    base: str,
+    path: Path = DATABASE_FILE,
+    previews_dir: Path = PREVIEWS_DIR,
+) -> dict:
+    if not store.strip():
+        raise ValueError("не указан магазин")
+    if not base.strip():
+        raise ValueError("не указан артикул")
+    previews_dir.mkdir(parents=True, exist_ok=True)
+    file_name = _preview_file_name(store, base)
+    destination = previews_dir / file_name
+    descriptor, temporary_name = tempfile.mkstemp(prefix=".preview-", suffix=".tmp", dir=previews_dir)
+    os.close(descriptor)
+    temporary = Path(temporary_name)
+    try:
+        with Image.open(source) as opened:
+            image = ImageOps.exif_transpose(opened).convert("RGBA")
+            image.thumbnail((640, 640), Image.Resampling.LANCZOS)
+            image.save(temporary, format="WEBP", quality=60, method=4)
+        os.replace(temporary, destination)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+    updated_at = datetime.now(timezone.utc).isoformat()
+    with _connect(path) as connection:
+        with connection:
+            connection.execute("""
+                INSERT INTO print_previews(store,base_name,file_name,source_name,updated_at)
+                VALUES(?,?,?,?,?) ON CONFLICT(store,base_name) DO UPDATE SET
+                file_name=excluded.file_name,source_name=excluded.source_name,
+                updated_at=excluded.updated_at
+            """, (store, base, file_name, Path(source).name, updated_at))
+    return {"store": store, "base": base, "path": str(destination), "source_name": Path(source).name, "updated_at": updated_at}
+
+
+def print_preview(base: str, store: str, path: Path = DATABASE_FILE, previews_dir: Path = PREVIEWS_DIR) -> dict | None:
+    if not base or not store:
+        return None
+    try:
+        with _connect(path) as connection:
+            row = connection.execute(
+                "SELECT file_name,source_name,updated_at FROM print_previews WHERE store=? AND base_name=?",
+                (store, base),
+            ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if not row:
+        return None
+    return {
+        "store": store,
+        "base": base,
+        "path": str(previews_dir / row["file_name"]),
+        "source_name": row["source_name"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _copy_or_move_preview(connection, base: str, old_store: str, new_store: str, previews_dir: Path) -> None:
+    if not old_store or not new_store or old_store == new_store:
+        return
+    row = connection.execute(
+        "SELECT file_name,source_name,updated_at FROM print_previews WHERE store=? AND base_name=?",
+        (old_store, base),
+    ).fetchone()
+    if not row:
+        return
+    target = connection.execute(
+        "SELECT 1 FROM print_previews WHERE store=? AND base_name=?", (new_store, base)
+    ).fetchone()
+    old_path = previews_dir / row["file_name"]
+    new_name = _preview_file_name(new_store, base)
+    new_path = previews_dir / new_name
+    old_still_used = connection.execute(
+        "SELECT 1 FROM print_sizes WHERE base_name=? AND store=? LIMIT 1", (base, old_store)
+    ).fetchone()
+    if not target and old_path.is_file():
+        previews_dir.mkdir(parents=True, exist_ok=True)
+        if old_still_used:
+            shutil.copy2(old_path, new_path)
+        else:
+            os.replace(old_path, new_path)
+        connection.execute(
+            "INSERT INTO print_previews(store,base_name,file_name,source_name,updated_at) VALUES(?,?,?,?,?)",
+            (new_store, base, new_name, row["source_name"], datetime.now(timezone.utc).isoformat()),
+        )
+    if not old_still_used:
+        connection.execute("DELETE FROM print_previews WHERE store=? AND base_name=?", (old_store, base))
+        if old_path != new_path:
+            old_path.unlink(missing_ok=True)
+
+
+def update_print_size(
+    base: str,
+    original_size: str,
+    values: dict,
+    path: Path = DATABASE_FILE,
+    previews_dir: Path = PREVIEWS_DIR,
+) -> dict:
+    size = str(values.get("size") or "").strip()
+    if not size:
+        raise ValueError("Размер не может быть пустым")
+    try:
+        width = float(values["width"]) if str(values.get("width") or "").strip() else None
+        height = float(values["height"]) if str(values.get("height") or "").strip() else None
+    except (TypeError, ValueError):
+        raise ValueError("Ширина и высота должны быть числами") from None
+    if width is None and height is None:
+        raise ValueError("Укажите ширину или высоту")
+    store = str(values.get("store") or "").strip()
+    image_type = str(values.get("type") or "").strip()
+    reference_type = str(values.get("reference_type") or "").strip()
+    placement = str(values.get("placement") or "").strip()
+    with _connect(path) as connection:
+        rows = connection.execute(
+            "SELECT * FROM print_sizes WHERE base_name=? AND size_code=?", (base, original_size)
+        ).fetchall()
+        if not rows:
+            raise ValueError("Запись больше не существует")
+        if normalise_size(size) != normalise_size(original_size):
+            existing_sizes = connection.execute(
+                "SELECT DISTINCT size_code FROM print_sizes WHERE base_name=?", (base,)
+            ).fetchall()
+            if any(normalise_size(row["size_code"]) == normalise_size(size) for row in existing_sizes):
+                raise ValueError(f"Размер «{size}» уже существует у этого артикула")
+        old_stores = {str(row["store"] or "") for row in rows}
+        with connection:
+            connection.execute("DELETE FROM print_sizes WHERE base_name=? AND size_code=?", (base, original_size))
+            for row in rows:
+                scope = "" if not row["store_scope"] else store
+                connection.execute("""
+                    INSERT INTO print_sizes(store_scope,base_name,size_code,width,height,store,placement,image_type,reference_type)
+                    VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(store_scope,base_name,size_code) DO UPDATE SET
+                    width=excluded.width,height=excluded.height,store=excluded.store,
+                    placement=excluded.placement,image_type=excluded.image_type,
+                    reference_type=excluded.reference_type
+                """, (scope, base, size, width, height, store, placement, image_type, reference_type))
+            for old_store in old_stores:
+                _copy_or_move_preview(connection, base, old_store, store, previews_dir)
+    return {
+        "size": size, "width": width, "height": height, "store": store,
+        "type": image_type, "reference_type": reference_type, "placement": placement,
+    }
 
 
 def build_image_data(path: str, store_scope: str = "") -> dict:
@@ -305,7 +474,14 @@ class _ResizeWorker(QRunnable):
     def run(self):
         try:
             resize_to_cm(self.task["path"], self.task["width"], self.task["height"], self.task["output"])
-            self.signals.finished.emit(self.index, True, "")
+            warning = ""
+            try:
+                create_print_preview(
+                    self.task["path"], self.task.get("store", ""), self.task.get("base", "")
+                )
+            except Exception as error:
+                warning = f"миниатюра не сохранена: {error}"
+            self.signals.finished.emit(self.index, True, warning)
         except Exception as error:
             self.signals.finished.emit(self.index, False, str(error))
 

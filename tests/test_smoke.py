@@ -26,12 +26,15 @@ from rex_workspace.rexarticles_engine import (
 )
 from rex_workspace.rexresizer_engine import (
     calculate_special_sizes,
+    create_print_preview,
     parse_filename as parse_resizer_filename,
     print_sizes as resizer_print_sizes,
+    print_preview as resizer_print_preview,
     range_deltas,
     reference_candidates,
     resize_to_cm,
     save_history,
+    update_print_size,
 )
 from rex_workspace.rexresizer_settings import migrate_legacy_data, range_preset_info, store_ranges, validate_ranges
 
@@ -572,7 +575,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
 
     def test_rexresizer_database_uses_article_sidebar_and_size_details(self):
         size_rows = [{"size": "XL", "width": 28, "height": 36, "store": "Store", "type": "Обычные", "placement": "Грудь"}]
-        with patch("rex_workspace.app.print_names", return_value=["ART-001", "ART-002"]), patch("rex_workspace.app.print_sizes", return_value=size_rows):
+        with patch("rex_workspace.app.print_names", return_value=["ART-001", "ART-002"]), patch("rex_workspace.app.print_sizes", return_value=size_rows), patch("rex_workspace.app.print_preview", return_value=None):
             dialog = PrintDatabaseDialog(self.window)
             self.assertEqual(dialog.names.objectName(), "printArticleList")
             self.assertEqual(dialog.sizes.objectName(), "printSizesTable")
@@ -582,7 +585,73 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.app.processEvents()
             self.assertEqual(dialog.title.text(), "ART-001")
             self.assertEqual(dialog.sizes.item(0, 0).text(), "XL")
+            self.assertIsInstance(dialog.sizes.cellWidget(0, 0), QLineEdit)
+            self.assertIsInstance(dialog.sizes.cellWidget(0, 3), QComboBox)
+            self.assertEqual(dialog.preview.objectName(), "printDatabasePreview")
+            updated_row = {**size_rows[0], "width": 29, "reference_type": ""}
+            with patch("rex_workspace.app.update_print_size", return_value=updated_row) as update:
+                width = dialog.sizes.cellWidget(0, 1)
+                width.setText("29")
+                width.editingFinished.emit()
+            update.assert_called_once()
+            self.assertEqual(dialog.rows[0]["width"], 29)
             dialog.close()
+
+    def test_rexresizer_preview_is_compact_and_replaces_same_store_article(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "history.db"
+            previews = root / "previews"
+            first = root / "first.png"
+            second = root / "second.png"
+            Image.new("RGBA", (1200, 800), (255, 0, 0, 120)).save(first)
+            Image.new("RGBA", (800, 1200), (0, 0, 255, 180)).save(second)
+            first_result = create_print_preview(str(first), "Store", "ART", database, previews)
+            second_result = create_print_preview(str(second), "Store", "ART", database, previews)
+            self.assertEqual(first_result["path"], second_result["path"])
+            self.assertEqual(len(list(previews.glob("*.webp"))), 1)
+            other_store = create_print_preview(str(first), "Other", "ART", database, previews)
+            self.assertNotEqual(second_result["path"], other_store["path"])
+            self.assertEqual(len(list(previews.glob("*.webp"))), 2)
+            with Image.open(second_result["path"]) as preview:
+                self.assertLessEqual(max(preview.size), 640)
+                self.assertEqual(preview.format, "WEBP")
+            stored = resizer_print_preview("ART", "Store", database, previews)
+            self.assertEqual(stored["source_name"], "second.png")
+
+    def test_rexresizer_database_edit_updates_scopes_and_preview_store(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "history.db"
+            previews = root / "previews"
+            source = root / "source.png"
+            Image.new("RGBA", (100, 80), (0, 255, 0, 255)).save(source)
+            save_history([("Old", "ART", "XL", 28, 36, "Old", "Грудь", "Обычные", "")], database)
+            create_print_preview(str(source), "Old", "ART", database, previews)
+            updated = update_print_size("ART", "XL", {
+                "size": "2XL", "width": "29", "height": "37", "store": "New",
+                "type": "Особенные", "reference_type": "Обычные", "placement": "Спина",
+            }, database, previews)
+            self.assertEqual(updated["size"], "2XL")
+            rows = resizer_print_sizes("ART", database)
+            self.assertEqual(rows[0]["store"], "New")
+            self.assertEqual(rows[0]["reference_type"], "Обычные")
+            self.assertIsNone(resizer_print_preview("ART", "Old", database, previews))
+            self.assertTrue(Path(resizer_print_preview("ART", "New", database, previews)["path"]).is_file())
+
+    def test_rexresizer_database_edit_rejects_duplicate_size(self):
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "history.db"
+            save_history([
+                ("Store", "ART", "XL", 28, 36, "Store", "Грудь", "Обычные", ""),
+                ("Store", "ART", "2XL", 30, 38, "Store", "Грудь", "Обычные", ""),
+            ], database)
+            with self.assertRaisesRegex(ValueError, "уже существует"):
+                update_print_size("ART", "XL", {
+                    "size": " 2xl ", "width": "29", "height": "37", "store": "Store",
+                    "type": "Обычные", "reference_type": "", "placement": "Грудь",
+                }, database, Path(directory) / "previews")
+            self.assertEqual({row["size"] for row in resizer_print_sizes("ART", database)}, {"XL", "2XL"})
 
     def test_pipeline_layout_page_has_node_canvas(self):
         layout_page = self.window.pages.widget(5)

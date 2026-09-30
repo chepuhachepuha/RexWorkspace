@@ -3,7 +3,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal, QTimer
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QTreeWidget,
     QTreeWidgetItem,
     QTreeWidgetItemIterator,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -59,10 +60,12 @@ from .rexresizer_engine import (
     build_image_data,
     calculate_special_sizes,
     print_names,
+    print_preview,
     print_sizes,
     range_deltas,
     reference_candidates,
     save_history,
+    update_print_size,
 )
 from .rexresizer_settings import (
     load_config as load_resizer_config,
@@ -946,11 +949,46 @@ class ArticlesPage(QWidget):
                 child.setText(3, status)
         self._restart_delivery(path)
 
+class AspectImageLabel(QLabel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._source_pixmap = QPixmap()
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setObjectName("printDatabasePreview")
+        self.setMinimumHeight(190)
+
+    def set_preview(self, path: str = "", missing_text: str = "Изображение появится после обработки артикула") -> bool:
+        self._source_pixmap = QPixmap(path) if path else QPixmap()
+        if self._source_pixmap.isNull():
+            self.clear()
+            self.setText("Миниатюра недоступна" if path else missing_text)
+            return False
+        self.setText("")
+        self._update_pixmap()
+        return True
+
+    def _update_pixmap(self) -> None:
+        if self._source_pixmap.isNull():
+            return
+        target = self.size() - QSize(20, 20)
+        if target.width() > 0 and target.height() > 0:
+            self.setPixmap(self._source_pixmap.scaled(
+                target, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            ))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_pixmap()
+
+
 class PrintDatabaseDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("База принтов RexResizer")
-        self.resize(1050, 680)
+        self.resize(1180, 760)
+        self.current_article = ""
+        self.rows: list[dict] = []
+        self._loading_rows = False
         root = QVBoxLayout(self)
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
@@ -992,8 +1030,25 @@ class PrintDatabaseDialog(QDialog):
         self.sizes.verticalHeader().setVisible(False)
         self.sizes.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.sizes.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.sizes.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.sizes.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        detail_layout.addWidget(self.sizes, 1)
+        self.sizes.currentCellChanged.connect(self._selected_database_row)
+        detail_splitter = QSplitter(Qt.Orientation.Vertical)
+        detail_splitter.addWidget(self.sizes)
+        preview_panel = QFrame()
+        preview_panel.setObjectName("databasePreviewPanel")
+        preview_layout = QVBoxLayout(preview_panel)
+        preview_layout.setContentsMargins(10, 10, 10, 8)
+        self.preview = AspectImageLabel()
+        preview_layout.addWidget(self.preview, 1)
+        self.preview_meta = label("", "muted")
+        self.preview_meta.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview_layout.addWidget(self.preview_meta)
+        detail_splitter.addWidget(preview_panel)
+        detail_splitter.setStretchFactor(0, 1)
+        detail_splitter.setStretchFactor(1, 1)
+        detail_splitter.setSizes([310, 300])
+        detail_layout.addWidget(detail_splitter, 1)
         splitter.addWidget(details)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
@@ -1029,19 +1084,170 @@ class PrintDatabaseDialog(QDialog):
         self.count.setText(f"Артикулов: {visible}" if visible == total else f"Показано: {visible} из {total}")
 
     def show_sizes(self, article: str) -> None:
+        self.current_article = article
+        self._loading_rows = True
         self.sizes.setRowCount(0)
         if not article:
+            self.rows = []
             self.title.setText("Выберите артикул слева")
             self.hint.setText("Здесь будут показаны сохранённые размеры принта.")
+            self.preview.set_preview()
+            self.preview_meta.setText("")
+            self._loading_rows = False
             return
         rows = print_sizes(article)
+        self.rows = [dict(row) for row in rows]
         self.title.setText(article)
         self.hint.setText(f"Сохранённых размеров: {len(rows)}")
         self.sizes.setRowCount(len(rows))
         for row_index, row in enumerate(rows):
-            values = (row["size"], row["width"], row["height"], row["store"], row["type"], row.get("reference_type", ""), row["placement"])
+            self._build_database_row(row_index, row)
+        self._loading_rows = False
+        if rows:
+            self.sizes.setCurrentCell(0, 0)
+            self._show_database_preview(0)
+        else:
+            self.preview.set_preview()
+            self.preview_meta.setText("")
+
+    @staticmethod
+    def _database_input(value) -> QLineEdit:
+        field = QLineEdit("" if value is None else str(value))
+        field.setObjectName("resizerCellInput")
+        field.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        return field
+
+    @staticmethod
+    def _database_combo(values: list[str], current: str, allow_empty: bool = False) -> QComboBox:
+        combo = QComboBox()
+        combo.setObjectName("resizerCellCombo")
+        choices = ([""] if allow_empty else []) + list(values)
+        if current and current not in choices:
+            choices.append(current)
+        combo.addItems(choices)
+        combo.setCurrentText(current)
+        return combo
+
+    def _build_database_row(self, row_index: int, row: dict) -> None:
+        config = load_resizer_config()
+        store = str(row.get("store") or "")
+        values = (row["size"], row["width"], row["height"], store, row["type"], row.get("reference_type", ""), row["placement"])
+        for column, value in enumerate(values):
+            hidden_item = QTableWidgetItem("" if value is None else str(value))
+            hidden_item.setFlags(hidden_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.sizes.setItem(row_index, column, hidden_item)
+        for column, key in ((0, "size"), (1, "width"), (2, "height")):
+            field = self._database_input(row.get(key))
+            field.editingFinished.connect(lambda current_row=row_index: self._commit_database_row(current_row))
+            self.sizes.setCellWidget(row_index, column, field)
+        store_combo = self._database_combo(resizer_stores(config), store, allow_empty=True)
+        type_combo = self._database_combo(resizer_store_types(store, config), str(row.get("type") or ""), allow_empty=True)
+        source_combo = self._database_combo(resizer_store_types(store, config), str(row.get("reference_type") or ""), allow_empty=True)
+        placement_combo = self._database_combo(resizer_store_placements(store, config), str(row.get("placement") or ""), allow_empty=True)
+        for column, combo in ((3, store_combo), (4, type_combo), (5, source_combo), (6, placement_combo)):
+            self.sizes.setCellWidget(row_index, column, combo)
+            combo.currentTextChanged.connect(lambda _value, current_row=row_index: self._commit_database_row(current_row))
+
+    def _database_values(self, row: int) -> dict:
+        def text(column: int) -> str:
+            widget = self.sizes.cellWidget(row, column)
+            if isinstance(widget, QLineEdit):
+                return widget.text().strip()
+            if isinstance(widget, QComboBox):
+                return widget.currentText().strip()
+            return ""
+        return {
+            "size": text(0), "width": text(1), "height": text(2), "store": text(3),
+            "type": text(4), "reference_type": text(5), "placement": text(6),
+        }
+
+    def _commit_database_row(self, row: int) -> None:
+        if self._loading_rows or row >= len(self.rows):
+            return
+        previous = self.rows[row]
+        values = self._database_values(row)
+        if values["store"] != previous.get("store", ""):
+            config = load_resizer_config()
+            available_types = resizer_store_types(values["store"], config)
+            available_placements = resizer_store_placements(values["store"], config)
+            if values["type"] not in available_types:
+                values["type"] = ""
+            if values["reference_type"] not in available_types:
+                values["reference_type"] = ""
+            if values["placement"] not in available_placements:
+                values["placement"] = ""
+        comparable = {key: "" if value is None else str(value) for key, value in previous.items() if key in values}
+        if comparable == values:
+            return
+        try:
+            updated = update_print_size(self.current_article, previous["size"], values)
+        except (OSError, ValueError) as error:
+            point = self.sizes.mapToGlobal(self.sizes.rect().center())
+            self.show_sizes(self.current_article)
+            QToolTip.showText(point, str(error), self.sizes)
+            return
+        old_store = previous.get("store", "")
+        self.rows[row] = updated
+        self._sync_database_row(row, updated, store_changed=old_store != updated["store"])
+        self.sizes.setCurrentCell(row, 0)
+        self._show_database_preview(row)
+        if self.store_filter.currentData() and old_store != updated["store"]:
+            QTimer.singleShot(0, self.refresh_names)
+
+    def _sync_database_row(self, row: int, data: dict, store_changed: bool = False) -> None:
+        self._loading_rows = True
+        try:
+            values = (data["size"], data["width"], data["height"], data["store"], data["type"], data.get("reference_type", ""), data["placement"])
             for column, value in enumerate(values):
-                self.sizes.setItem(row_index, column, QTableWidgetItem("" if value is None else str(value)))
+                item = self.sizes.item(row, column)
+                if item:
+                    item.setText("" if value is None else str(value))
+            for column, key in ((0, "size"), (1, "width"), (2, "height")):
+                field = self.sizes.cellWidget(row, column)
+                if isinstance(field, QLineEdit):
+                    field.setText("" if data.get(key) is None else str(data.get(key)))
+            config = load_resizer_config()
+            combos = {
+                3: (resizer_stores(config), data["store"]),
+                4: (resizer_store_types(data["store"], config), data["type"]),
+                5: (resizer_store_types(data["store"], config), data.get("reference_type", "")),
+                6: (resizer_store_placements(data["store"], config), data["placement"]),
+            }
+            for column, (choices, current) in combos.items():
+                combo = self.sizes.cellWidget(row, column)
+                if not isinstance(combo, QComboBox):
+                    continue
+                combo.blockSignals(True)
+                if store_changed or column == 3:
+                    values = [""] + list(choices)
+                    if current and current not in values:
+                        values.append(current)
+                    combo.clear()
+                    combo.addItems(values)
+                combo.setCurrentText(current)
+                combo.blockSignals(False)
+        finally:
+            self._loading_rows = False
+
+    def _selected_database_row(self, row: int, _column: int, _previous_row: int, _previous_column: int) -> None:
+        if row >= 0:
+            self._show_database_preview(row)
+
+    def _show_database_preview(self, row: int) -> None:
+        if row < 0 or row >= len(self.rows) or not self.current_article:
+            self.preview.set_preview()
+            self.preview_meta.setText("")
+            return
+        store = str(self.rows[row].get("store") or "")
+        data = print_preview(self.current_article, store)
+        if not data:
+            self.preview.set_preview()
+            self.preview_meta.setText(store)
+            return
+        available = self.preview.set_preview(data["path"])
+        self.preview_meta.setText(
+            f"{store} · {data['source_name']}" if available else f"{store} · файл миниатюры недоступен"
+        )
 
 
 class ResizerPreviewDialog(QDialog):
@@ -1396,7 +1602,11 @@ class ResizerPage(QWidget):
             output_dir = Path(data["path"]).parent / OUTPUT_FOLDER
             output_dir.mkdir(parents=True, exist_ok=True)
             destination = output_dir / f"{Path(data['path']).stem}_print_300dpi{Path(data['path']).suffix}"
-            tasks.append({"path": data["path"], "width": width, "height": height, "output": str(destination), "source_row": row})
+            tasks.append({
+                "path": data["path"], "width": width, "height": height,
+                "output": str(destination), "source_row": row,
+                "store": data.get("store", ""), "base": data.get("base", ""),
+            })
             if data.get("manual") and data.get("generated_sizes"):
                 rows = [
                     (data.get("store", ""), data["base"], size, dimensions[0], dimensions[1], data["store"], data["placement"], "Особенные", data.get("reference_type", ""))
@@ -1420,7 +1630,7 @@ class ResizerPage(QWidget):
 
     def _item_finished(self, task_index: int, success: bool, error: str) -> None:
         row = self._task_rows[task_index]
-        self.files[row]["status"] = "Готово" if success else f"Ошибка: {error}"
+        self.files[row]["status"] = (f"Готово · {error}" if error else "Готово") if success else f"Ошибка: {error}"
         if success and task_index < len(self._pending_history):
             save_history(self._pending_history[task_index])
         self._render()

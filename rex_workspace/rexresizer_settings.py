@@ -14,6 +14,7 @@ APP_DIR = Path.home() / "Library" / "Application Support" / "Rex Workspace" / "R
 LEGACY_DIR = Path.home() / "Library" / "Application Support" / "RexResizer"
 SETTINGS_FILE = APP_DIR / "settings.json"
 DATABASE_FILE = APP_DIR / "history.db"
+PREVIEWS_DIR = APP_DIR / "previews"
 DEFAULT_TYPES = ["Обычные", "Дети", "Особенные"]
 DEFAULT_PLACEMENTS = ["Грудь", "Спина"]
 DEFAULT_CONFIG = {

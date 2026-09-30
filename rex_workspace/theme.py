@@ -257,6 +257,12 @@ QPushButton#thumbnailButton {
 }
 QPushButton#thumbnailButton:hover { background: #2a3341; color: white; }
 QLabel#imagePreview { background: #0c1016; border: 1px solid #262d38; border-radius: 12px; }
+QFrame#databasePreviewPanel {
+    background: #11161d; border: 1px solid #29313d; border-radius: 10px;
+}
+QLabel#printDatabasePreview {
+    background: #0c1016; color: #778291; border: 0; border-radius: 8px;
+}
 QTableWidget#previewDatabaseTable {
     background: #151a22; alternate-background-color: #1a202a;
     border: 1px solid #2b3441; border-radius: 8px;
