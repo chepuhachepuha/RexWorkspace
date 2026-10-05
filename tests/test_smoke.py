@@ -10,9 +10,23 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import fitz
 from PIL import Image
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QComboBox, QGraphicsView, QGroupBox, QLineEdit, QPushButton, QTabWidget, QTableWidget, QTreeWidgetItemIterator
+from PySide6.QtWidgets import QComboBox, QGraphicsView, QGroupBox, QLabel, QLineEdit, QPushButton, QTabWidget, QTableWidget, QTreeWidgetItemIterator
 
-from rex_workspace.app import DeliveryReviewDialog, MainWindow, PrintDatabaseDialog, ResizerPreviewDialog, RexResizerSettingsWidget, RoutePreviewDialog, collect_pdf_paths, create_application
+from rex_workspace.app import (
+    DeliveryReviewDialog,
+    MainWindow,
+    PipelineCanvas,
+    PipelineTemplateEditor,
+    PrintDatabaseDialog,
+    ResizerPreviewDialog,
+    RexResizerSettingsWidget,
+    RoutePreviewDialog,
+    collect_pdf_paths,
+    create_application,
+    evaluate_pipeline_rule,
+    pipeline_period,
+    render_pipeline_segments,
+)
 from rex_workspace.data import DEMO_DELIVERIES, DEMO_SUPPLIES
 from rex_workspace.parsing import ParsedArticle, ParsedDelivery, PdfIngestionService, parse_delivery
 from rex_workspace.rexarticles_settings import migrate_legacy_settings
@@ -184,6 +198,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertIn("⌫  Очистить", buttons)
         self.assertIn("⚙  Настройки", buttons)
         self.assertFalse(any("Рабочий стол" in text for text in buttons))
+        self.assertFalse(any("Перетащите PDF" in widget.text() for widget in articles.findChildren(QLabel)))
         self.assertEqual(articles.tree.columnCount(), 5)
 
     def test_rexresizer_uses_articles_toolbar_without_output_path(self):
@@ -195,6 +210,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertTrue(any("Обработать пачку" in text for text in texts))
         self.assertTrue(all(widget.objectName() == "articlesToolButton" for widget in buttons[:3]))
         self.assertNotIn("Выбрать папку", texts)
+        self.assertFalse(any("Перетащите изображения" in widget.text() for widget in resizer.findChildren(QLabel)))
         self.assertFalse(any("Настройки" in text for text in texts))
         self.assertEqual(resizer.table.columnCount(), 8)
         self.assertTrue(resizer.table.alternatingRowColors())
@@ -236,7 +252,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
             dialog = ResizerPreviewDialog(data, self.window)
             table = dialog.findChild(QTableWidget, "previewDatabaseTable")
             self.assertIsNotNone(table)
-            self.assertEqual(table.columnCount(), 7)
+            self.assertEqual(table.columnCount(), 6)
             self.assertEqual(table.item(0, 3).text(), "Store")
             dialog.close()
 
@@ -579,18 +595,23 @@ class WorkspaceSmokeTests(unittest.TestCase):
             dialog = PrintDatabaseDialog(self.window)
             self.assertEqual(dialog.names.objectName(), "printArticleList")
             self.assertEqual(dialog.sizes.objectName(), "printSizesTable")
-            self.assertEqual(dialog.sizes.columnCount(), 7)
+            self.assertEqual(dialog.sizes.columnCount(), 6)
             self.assertEqual(dialog.names.count(), 2)
             dialog.names.setCurrentRow(0)
             self.app.processEvents()
+            self.assertEqual(dialog.names.item(0).text(), "ART-001")
             self.assertEqual(dialog.title.text(), "ART-001")
             self.assertEqual(dialog.sizes.item(0, 0).text(), "XL")
-            self.assertIsInstance(dialog.sizes.cellWidget(0, 0), QLineEdit)
-            self.assertIsInstance(dialog.sizes.cellWidget(0, 3), QComboBox)
+            size_editor = dialog.sizes.cellWidget(0, 0).findChild(QLineEdit)
+            self.assertIsInstance(size_editor, QLineEdit)
+            self.assertEqual(size_editor.focusPolicy(), Qt.FocusPolicy.ClickFocus)
+            self.assertEqual(dialog.sizes.rowHeight(0), 36)
+            self.assertIsInstance(dialog.sizes.cellWidget(0, 3).findChild(QComboBox), QComboBox)
+            self.assertNotIn("Источник", [dialog.sizes.horizontalHeaderItem(index).text() for index in range(dialog.sizes.columnCount())])
             self.assertEqual(dialog.preview.objectName(), "printDatabasePreview")
             updated_row = {**size_rows[0], "width": 29, "reference_type": ""}
             with patch("rex_workspace.app.update_print_size", return_value=updated_row) as update:
-                width = dialog.sizes.cellWidget(0, 1)
+                width = dialog.sizes.cellWidget(0, 1).findChild(QLineEdit)
                 width.setText("29")
                 width.editingFinished.emit()
             update.assert_called_once()
@@ -658,6 +679,289 @@ class WorkspaceSmokeTests(unittest.TestCase):
         canvas = layout_page.findChild(QGraphicsView, "pipelineCanvas")
         self.assertIsNotNone(canvas)
         self.assertGreaterEqual(len(canvas.scene().items()), 6)
+
+    def test_pipeline_profiles_have_fixed_entry_and_marketplace_outputs(self):
+        layout_page = self.window.pages.widget(5)
+        self.assertEqual(layout_page.profile_list.count(), 4)
+        canvas = layout_page.current_canvas()
+        self.assertTrue(canvas.nodes["entry"].locked)
+        marketplace = next(node for node in canvas.nodes.values() if node.node_type == "marketplace")
+        self.assertEqual(marketplace.outputs, ("WB", "Ozon", "Не определено"))
+        sorting = layout_page.canvases["sorting"]
+        classifier = next(node for node in sorting.nodes.values() if node.node_type == "classifier")
+        self.assertEqual(classifier.outputs, ("orders", "stickers", "Не определено"))
+
+    def test_pipeline_yandex_folder_ends_branch(self):
+        layout_page = self.window.pages.widget(5)
+        canvas = layout_page.current_canvas()
+        added = canvas.add_node("articles")
+        self.assertFalse(canvas.connect_nodes("result", "Далее", added.key))
+        self.assertEqual(canvas.nodes["result"].outputs, ())
+
+    def test_pipeline_parallel_move_is_marked_invalid(self):
+        layout_page = self.window.pages.widget(5)
+        canvas = layout_page.current_canvas()
+        moving = canvas.add_node("folder", config={"storage": "Локально", "action": "Переместить", "path": "{working}"})
+        self.assertTrue(canvas.connect_nodes("entry", "PDF", moving.key))
+        self.assertTrue(moving.invalid)
+
+    def test_pipeline_undo_redo_restores_added_node(self):
+        layout_page = self.window.pages.widget(5)
+        canvas = layout_page.current_canvas()
+        initial = len(canvas.nodes)
+        added = canvas.add_node("manual")
+        self.assertIn(added.key, canvas.nodes)
+        canvas.undo()
+        self.assertEqual(len(canvas.nodes), initial)
+        canvas.redo()
+        self.assertIn(added.key, canvas.nodes)
+
+    def test_pipeline_live_connection_and_test_path(self):
+        layout_page = self.window.pages.widget(5)
+        canvas = layout_page.current_canvas()
+        added = canvas.add_node("manual", (300, 560))
+        before = len(canvas.edges)
+        canvas.begin_connection(canvas.nodes["entry"], "PDF")
+        canvas.update_pending_connection(added.input_scene_position())
+        canvas.finish_connection_at(added.input_scene_position())
+        self.assertEqual(len(canvas.edges), before + 1)
+        path = canvas.edges[-1].path()
+        self.assertGreaterEqual(path.elementCount(), 4)
+        points = [(path.elementAt(index).x, path.elementAt(index).y) for index in range(path.elementCount())]
+        self.assertTrue(all(first[0] == second[0] or first[1] == second[1] for first, second in zip(points, points[1:])))
+        canvas.set_test_mode(True)
+        canvas.test_select_node(canvas.nodes["market"])
+        self.assertEqual(canvas.nodes["entry"].test_state, "visited")
+        self.assertEqual(canvas.nodes["market"].test_state, "current")
+
+    def test_pipeline_nodes_snap_to_small_grid(self):
+        canvas = self.window.pages.widget(5).current_canvas()
+        node = canvas.add_node("manual", (317, 559))
+        self.assertEqual((node.pos().x(), node.pos().y()), (320, 560))
+        node.setPos(333, 571)
+        self.assertEqual((node.pos().x(), node.pos().y()), (336, 576))
+
+    def test_pipeline_except_groups_create_dynamic_outputs(self):
+        layout_page = self.window.pages.widget(5)
+        layout_page.profile_list.setCurrentRow(1)
+        canvas = layout_page.current_canvas()
+        node = canvas.nodes["except"]
+        layout_page._add_except_group(node)
+        self.assertEqual(node.outputs, ("group-1", "group-2", "Остальное"))
+        canvas.undo()
+        self.assertEqual(canvas.nodes["except"].outputs, ("group-1", "Остальное"))
+
+    def test_pipeline_test_mode_parses_pdf_without_file_operations(self):
+        with TemporaryDirectory() as directory:
+            pdf = Path(directory) / "test-delivery.pdf"
+            document = fitz.open()
+            page = document.new_page()
+            page.insert_font(fontname="arialu", fontfile="/System/Library/Fonts/Supplemental/Arial Unicode.ttf")
+            page.insert_text((50, 50), "Магазин: Test Store\nФутболка\nM\nчерный\nART001\nWB", fontsize=12, fontname="arialu")
+            document.save(pdf)
+            document.close()
+            canvas = self.window.pages.widget(5).current_canvas()
+            results = []
+            canvas.test_result_ready.connect(results.append)
+            canvas.set_test_mode(True)
+            canvas.run_test_pdf(str(pdf))
+            self.assertEqual(results[-1]["parsed"].store, "Test Store")
+            self.assertEqual(results[-1]["parsed"].marketplace, "WB")
+            self.assertTrue(results[-1]["steps"])
+            self.assertTrue(pdf.is_file())
+
+    def test_pipeline_palette_contains_universal_sorting_nodes(self):
+        layout_page = self.window.pages.widget(5)
+        labels = {
+            layout_page.node_palette.item(index).data(Qt.ItemDataRole.UserRole)
+            for index in range(layout_page.node_palette.count())
+        }
+        self.assertTrue({"classifier", "condition", "tag", "batch"}.issubset(labels))
+        palette = layout_page.node_palette
+        palette.resize(1000, 36)
+        self.app.processEvents()
+        self.assertEqual(palette.count(), 10)
+        self.assertFalse(palette.isWrapping())
+        self.assertGreaterEqual(palette.gridSize().width() * palette.count(), palette.viewport().width() - 10)
+        self.assertTrue(all(palette.item(index).toolTip() for index in range(palette.count())))
+
+    def test_pipeline_classifier_has_editable_outputs(self):
+        canvas = self.window.pages.widget(5).current_canvas()
+        node = canvas.add_node("classifier", config=PipelineCanvas.default_config("classifier"))
+        self.assertEqual(node.outputs, ("orders", "stickers", "Не определено"))
+        node.config["categories"].append({"id": "custom", "name": "Особый формат", "mode": "all", "rules": []})
+        node.refresh()
+        self.assertEqual(node.output_label("custom"), "Особый формат")
+
+    def test_pipeline_rules_support_fields_operators_and_boolean_modes(self):
+        context = {
+            "extension": ".pdf",
+            "file_name": "Настя Кружки день стики 05.10.pdf",
+            "page_width_mm": 58.0,
+            "page_height_mm": 40.0,
+            "marketplace": "WB",
+            "tags": ["Кардсон"],
+        }
+        any_group = {
+            "mode": "any",
+            "rules": [
+                {"field": "file_name", "operator": "contains", "value": "стики"},
+                {"field": "marketplace", "operator": "equals", "value": "Ozon"},
+            ],
+        }
+        all_group = {
+            "mode": "all",
+            "rules": [
+                {"field": "extension", "operator": "equals", "value": ".pdf"},
+                {"field": "tags", "operator": "contains", "value": "Кардсон"},
+                {"field": "page_width_mm", "operator": "less_than", "value": "100"},
+            ],
+        }
+        self.assertTrue(evaluate_pipeline_rule(any_group, context))
+        self.assertTrue(evaluate_pipeline_rule(all_group, context))
+        self.assertFalse(evaluate_pipeline_rule({"mode": "all", "rules": [{"field": "file_name", "operator": "contains", "value": ""}]}, context))
+
+    def test_pipeline_period_ranges_are_profile_configurable(self):
+        periods = [
+            {"name": "Ночь", "start": "00:00", "end": "06:00"},
+            {"name": "Первая смена", "start": "06:00", "end": "14:30"},
+            {"name": "Вторая смена", "start": "14:30", "end": "24:00"},
+        ]
+        self.assertEqual(pipeline_period(5, 59, periods), "Ночь")
+        self.assertEqual(pipeline_period(6, 0, periods), "Первая смена")
+        self.assertEqual(pipeline_period(20, 0, periods), "Вторая смена")
+        self.assertEqual(pipeline_period(8, 0, [{"name": "Пусто", "start": "08:00", "end": "08:00"}]), "")
+
+    def test_pipeline_template_editor_uses_visual_variable_tokens(self):
+        editor = PipelineTemplateEditor([
+            {"type": "variable", "value": "month"},
+            {"type": "text", "value": "/"},
+            {"type": "variable", "value": "date"},
+        ])
+        try:
+            self.assertEqual(editor.segments()[0], {"type": "variable", "value": "month"})
+            self.assertIn("Месяц", editor.visible_text())
+            self.assertNotIn("{", editor.visible_text())
+            rendered, unresolved = render_pipeline_segments(editor.segments(), {"month": "Октябрь", "date": "05.10"})
+            self.assertEqual(rendered, "Октябрь/05.10")
+            self.assertEqual(unresolved, [])
+            editor.segment_list.setCurrentRow(0)
+            self.assertEqual(editor.remove_button.text(), "Удалить")
+            editor.remove_button.click()
+            self.assertEqual(len(editor.segments()), 2)
+        finally:
+            editor.deleteLater()
+
+    def test_pipeline_test_mode_accepts_a_batch(self):
+        with TemporaryDirectory() as directory:
+            paths = []
+            for index in range(2):
+                path = Path(directory) / f"delivery-{index}.pdf"
+                document = fitz.open()
+                page = document.new_page()
+                page.insert_text((50, 50), f"Store {index} WB ART{index}")
+                document.save(path)
+                document.close()
+                paths.append(str(path))
+            text_path = Path(directory) / "notes.txt"
+            text_path.write_text("custom workflow", encoding="utf-8")
+            canvas = self.window.pages.widget(5).current_canvas()
+            results = []
+            canvas.test_result_ready.connect(results.append)
+            canvas.set_test_mode(True)
+            canvas.run_test_paths([directory])
+            self.assertEqual(results[-1]["kind"], "batch")
+            self.assertEqual(len(results[-1]["results"]), 3)
+            self.assertEqual(results[-1]["results"][-1]["context"]["extension"], ".txt")
+            visible = " ".join(widget.text() for widget in self.window.pages.widget(5).properties_content.findChildren(QLabel))
+            self.assertIn("delivery-0.pdf", visible)
+            self.assertIn("delivery-1.pdf", visible)
+            self.assertIn("notes.txt", visible)
+
+    def test_pipeline_allows_multiple_copy_destinations(self):
+        canvas = self.window.pages.widget(5).current_canvas()
+        first = canvas.add_node("folder", config={"storage": "Локально", "action": "Копировать", "path": "/one"})
+        second = canvas.add_node("folder", config={"storage": "Локально", "action": "Копировать", "path": "/two"})
+        self.assertTrue(canvas.connect_nodes("entry", "PDF", first.key))
+        self.assertTrue(canvas.connect_nodes("entry", "PDF", second.key))
+        self.assertFalse(first.invalid)
+        self.assertFalse(second.invalid)
+
+    def test_pipeline_classifier_routes_a4_and_sticker_pages(self):
+        profile = {
+            "nodes": (
+                ("entry", "entry", 0, 0, {}),
+                ("classifier", "classifier", 220, 0, PipelineCanvas.default_config("classifier")),
+                ("orders", "folder", 440, 0, {"storage": "Локально", "action": "Копировать", "path": "/orders"}),
+                ("stickers", "folder", 440, 180, {"storage": "Локально", "action": "Копировать", "path": "/stickers"}),
+                ("review", "folder", 440, 360, {"storage": "Локально", "action": "Копировать", "path": "/review"}),
+            ),
+            "edges": (
+                ("entry", "PDF", "classifier"),
+                ("classifier", "orders", "orders"),
+                ("classifier", "stickers", "stickers"),
+                ("classifier", "Не определено", "review"),
+            ),
+        }
+        canvas = PipelineCanvas(profile)
+        try:
+            with TemporaryDirectory() as directory:
+                results = []
+                for name, width, height in (
+                    ("orders.pdf", 595, 842),
+                    ("orders-landscape.pdf", 842, 595),
+                    ("stickers.pdf", 164, 113),
+                ):
+                    path = Path(directory) / name
+                    document = fitz.open()
+                    document.new_page(width=width, height=height).insert_text((20, 20), name)
+                    document.save(path)
+                    document.close()
+                    results.append(canvas.run_test_pdf(str(path), emit_result=False))
+            destinations = [item["endpoints"] for item in results]
+            self.assertTrue(any("/orders" in item for item in destinations[0]))
+            self.assertTrue(any("/orders" in item for item in destinations[1]))
+            self.assertTrue(any("/stickers" in item for item in destinations[2]))
+            self.assertTrue(all(any("Копировать" in item for item in endpoint) for endpoint in destinations))
+            self.assertEqual(results[0]["context"]["category"], "Лист заказов")
+            self.assertEqual(results[1]["context"]["category"], "Лист заказов")
+            self.assertEqual(results[2]["context"]["category"], "Стикеры")
+        finally:
+            canvas.deleteLater()
+
+    def test_pipeline_profile_can_be_duplicated_in_memory(self):
+        layout_page = self.window.pages.widget(5)
+        initial = layout_page.profile_list.count()
+        layout_page.duplicate_current_profile()
+        self.assertEqual(layout_page.profile_list.count(), initial + 1)
+        self.assertIn("копия", layout_page.profile_list.currentItem().text().lower())
+
+    def test_pipeline_profiles_can_be_created_and_renamed(self):
+        layout_page = self.window.pages.widget(5)
+        layout_page.rename_current_profile("Основной маршрут")
+        current_key = layout_page.profile_list.currentItem().data(Qt.ItemDataRole.UserRole)
+        current_profile = next(item for item in layout_page.profiles if item["key"] == current_key)
+        self.assertEqual(current_profile["title"], "Основной маршрут")
+        self.assertTrue(layout_page.profile_list.currentItem().text().startswith("Основной маршрут"))
+        layout_page.create_empty_profile("Кружки и стикеры")
+        self.assertTrue(layout_page.profile_list.currentItem().text().startswith("Кружки и стикеры"))
+
+    def test_pipeline_user_guide_documents_profiles_and_nodes(self):
+        guide = Path(__file__).resolve().parents[1] / "docs" / "pipeline-editor-guide.md"
+        text = guide.read_text(encoding="utf-8")
+        self.assertIn("Создание профиля", text)
+        self.assertIn("Добавление и соединение узлов", text)
+        self.assertIn("Тест пути", text)
+
+    def test_pipeline_profile_accepts_multiple_custom_assignments(self):
+        layout_page = self.window.pages.widget(5)
+        initial = layout_page.assignment_list.count()
+        layout_page.add_assignment("Новый магазин · Кружки")
+        layout_page.add_assignment("Другой магазин · Стикеры")
+        self.assertEqual(layout_page.assignment_list.count(), initial + 2)
+        profile = next(item for item in layout_page.profiles if item["key"] == layout_page.profile_list.currentItem().data(Qt.ItemDataRole.UserRole))
+        self.assertIn("Новый магазин · Кружки", profile["assignments"])
+        self.assertIn("Другой магазин · Стикеры", profile["assignments"])
 
     def test_route_preview_requires_explicit_action(self):
         dialog = RoutePreviewDialog(self.window)

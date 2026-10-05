@@ -1,10 +1,15 @@
+import copy
+import re
 import sys
+from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QMimeData, QPointF, QSize, Qt, Signal, QTimer
+from PySide6.QtGui import QColor, QDrag, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
+import fitz
+
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -49,7 +54,7 @@ from PySide6.QtWidgets import (
 )
 
 from .data import DEMO_DELIVERIES, DEMO_RULES, DEMO_SUPPLIES, DeliveryPdf, Supply, subtype_names
-from .parsing import ParsedDelivery, PdfIngestionService
+from .parsing import ParsedDelivery, PdfIngestionService, parse_delivery
 from .rexarticles_engine import DeliverySearchResult, RexArticlesSearchService, apply_manual_override
 from .rexarticles_settings import load_config as load_rex_config, load_overrides, load_stores, migrate_legacy_settings, rebuild_local_index, save_overrides, save_stores
 from .rexresizer_engine import (
@@ -59,12 +64,15 @@ from .rexresizer_engine import (
     apply_preset,
     build_image_data,
     calculate_special_sizes,
+    consolidate_print_ranges,
     print_names,
     print_preview,
     print_sizes,
     range_deltas,
     reference_candidates,
     save_history,
+    sync_article_range_dimensions,
+    sync_database_range_dimensions,
     update_print_size,
 )
 from .rexresizer_settings import (
@@ -72,6 +80,7 @@ from .rexresizer_settings import (
     migrate_legacy_data as migrate_resizer_data,
     new_size_range,
     normalise_size as normalise_resizer_size,
+    range_for_size as resizer_range_for_size,
     range_preset_info,
     save_config as save_resizer_config,
     save_preset as save_resizer_preset,
@@ -135,6 +144,35 @@ def collect_pdf_paths(paths) -> list[str]:
             if key not in seen:
                 seen.add(key)
                 collected.append(key)
+    return collected
+
+
+def collect_pipeline_test_paths(paths) -> list[str]:
+    """Collect arbitrary files for a side-effect-free pipeline preview."""
+    collected: list[str] = []
+    seen: set[str] = set()
+    for raw_path in paths:
+        path = Path(raw_path)
+        if path.is_dir():
+            try:
+                candidates = sorted(
+                    (item for item in path.rglob("*") if item.is_file() and not any(part.startswith(".") for part in item.relative_to(path).parts)),
+                    key=lambda item: str(item).casefold(),
+                )
+            except OSError:
+                candidates = []
+        else:
+            candidates = [path]
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            try:
+                resolved = str(candidate.resolve())
+            except OSError:
+                resolved = str(candidate.absolute())
+            if resolved not in seen:
+                seen.add(resolved)
+                collected.append(resolved)
     return collected
 
 
@@ -800,8 +838,8 @@ class ArticlesPage(QWidget):
             header.resizeSection(column, width)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         root.addWidget(self.tree, 1)
-        self.status = label("Перетащите PDF в окно или нажмите «Загрузить»", "muted")
-        root.addWidget(self.status)
+        self.status = label("", "muted")
+        self.status.hide()
 
     @staticmethod
     def _separator() -> QFrame:
@@ -1011,7 +1049,7 @@ class PrintDatabaseDialog(QDialog):
         self.names = QListWidget()
         self.names.setObjectName("printArticleList")
         self.names.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.names.currentTextChanged.connect(self.show_sizes)
+        self.names.currentItemChanged.connect(self._article_selected)
         side.addWidget(self.names, 1)
         self.count = label("", "muted")
         side.addWidget(self.count)
@@ -1024,14 +1062,24 @@ class PrintDatabaseDialog(QDialog):
         detail_layout.addWidget(self.title)
         self.hint = label("Здесь будут показаны сохранённые размеры принта.", "muted")
         detail_layout.addWidget(self.hint)
-        self.sizes = QTableWidget(0, 7)
+        self.sizes = QTableWidget(0, 6)
         self.sizes.setObjectName("printSizesTable")
-        self.sizes.setHorizontalHeaderLabels(("Размер", "Ширина", "Высота", "Магазин", "Тип", "Источник", "Расположение"))
+        self.sizes.setHorizontalHeaderLabels(("Размер", "Ширина", "Высота", "Магазин", "Тип", "Расположение"))
         self.sizes.verticalHeader().setVisible(False)
+        self.sizes.verticalHeader().setDefaultSectionSize(36)
+        self.sizes.verticalHeader().setMinimumSectionSize(36)
+        self.sizes.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         self.sizes.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.sizes.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.sizes.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.sizes.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table_header = self.sizes.horizontalHeader()
+        table_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for column, width in ((0, 115), (1, 90), (2, 90)):
+            table_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+            table_header.resizeSection(column, width)
+        for column in (3, 4, 5):
+            table_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
+        table_header.setMinimumSectionSize(90)
         self.sizes.currentCellChanged.connect(self._selected_database_row)
         detail_splitter = QSplitter(Qt.Orientation.Vertical)
         detail_splitter.addWidget(self.sizes)
@@ -1054,30 +1102,41 @@ class PrintDatabaseDialog(QDialog):
         splitter.setStretchFactor(1, 1)
         root.addWidget(splitter)
         self.refresh_names()
+        self.names.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def refresh_names(self) -> None:
-        selected = self.names.currentItem().text() if self.names.currentItem() else ""
+        selected = self.names.currentItem().data(Qt.ItemDataRole.UserRole) if self.names.currentItem() else ""
         names = print_names(self.store_filter.currentData())
         self.names.blockSignals(True)
         self.names.clear()
-        self.names.addItems(names)
+        selected_item = None
+        for article in names:
+            item = QListWidgetItem(article)
+            item.setData(Qt.ItemDataRole.UserRole, article)
+            item.setToolTip(article)
+            self.names.addItem(item)
+            if article == selected:
+                selected_item = item
         self.names.blockSignals(False)
         self.count.setText(f"Артикулов: {len(names)}")
         self.filter_names()
-        matches = self.names.findItems(selected, Qt.MatchFlag.MatchExactly) if selected else []
-        if matches:
-            self.names.setCurrentItem(matches[0])
+        if selected_item:
+            self.names.setCurrentItem(selected_item)
         elif self.names.count():
             self.names.setCurrentRow(0)
         else:
             self.show_sizes("")
+
+    def _article_selected(self, current: QListWidgetItem | None, _previous: QListWidgetItem | None) -> None:
+        self.show_sizes(current.data(Qt.ItemDataRole.UserRole) if current else "")
 
     def filter_names(self) -> None:
         query = self.search.text().strip().casefold()
         visible = 0
         for index in range(self.names.count()):
             item = self.names.item(index)
-            hidden = query not in item.text().casefold()
+            article = str(item.data(Qt.ItemDataRole.UserRole) or "")
+            hidden = query not in article.casefold()
             item.setHidden(hidden)
             visible += not hidden
         total = self.names.count()
@@ -1098,10 +1157,13 @@ class PrintDatabaseDialog(QDialog):
         rows = print_sizes(article)
         self.rows = [dict(row) for row in rows]
         self.title.setText(article)
-        self.hint.setText(f"Сохранённых размеров: {len(rows)}")
+        self.hint.setText(f"Сохранённых диапазонов и размеров: {len(rows)}")
         self.sizes.setRowCount(len(rows))
         for row_index, row in enumerate(rows):
             self._build_database_row(row_index, row)
+        for column in (3, 4, 5):
+            width = max(120, self.sizes.sizeHintForColumn(column) + 34)
+            self.sizes.setColumnWidth(column, width)
         self._loading_rows = False
         if rows:
             self.sizes.setCurrentCell(0, 0)
@@ -1115,23 +1177,46 @@ class PrintDatabaseDialog(QDialog):
         field = QLineEdit("" if value is None else str(value))
         field.setObjectName("resizerCellInput")
         field.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        field.setFixedHeight(28)
+        field.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        field.setToolTip(field.text())
         return field
 
     @staticmethod
     def _database_combo(values: list[str], current: str, allow_empty: bool = False) -> QComboBox:
         combo = QComboBox()
         combo.setObjectName("resizerCellCombo")
+        combo.setFixedHeight(28)
         choices = ([""] if allow_empty else []) + list(values)
         if current and current not in choices:
             choices.append(current)
         combo.addItems(choices)
+        for index, value in enumerate(choices):
+            combo.setItemData(index, value, Qt.ItemDataRole.ToolTipRole)
         combo.setCurrentText(current)
+        combo.setToolTip(current)
         return combo
+
+    @staticmethod
+    def _centered_database_editor(editor: QWidget) -> QWidget:
+        container = QWidget()
+        container.setObjectName("databaseCellContainer")
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(0)
+        layout.addWidget(editor)
+        return container
+
+    def _database_editor(self, row: int, column: int, editor_type):
+        container = self.sizes.cellWidget(row, column)
+        if isinstance(container, editor_type):
+            return container
+        return container.findChild(editor_type) if container else None
 
     def _build_database_row(self, row_index: int, row: dict) -> None:
         config = load_resizer_config()
         store = str(row.get("store") or "")
-        values = (row["size"], row["width"], row["height"], store, row["type"], row.get("reference_type", ""), row["placement"])
+        values = (row["size"], row["width"], row["height"], store, row["type"], row["placement"])
         for column, value in enumerate(values):
             hidden_item = QTableWidgetItem("" if value is None else str(value))
             hidden_item.setFlags(hidden_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
@@ -1139,18 +1224,19 @@ class PrintDatabaseDialog(QDialog):
         for column, key in ((0, "size"), (1, "width"), (2, "height")):
             field = self._database_input(row.get(key))
             field.editingFinished.connect(lambda current_row=row_index: self._commit_database_row(current_row))
-            self.sizes.setCellWidget(row_index, column, field)
+            self.sizes.setCellWidget(row_index, column, self._centered_database_editor(field))
         store_combo = self._database_combo(resizer_stores(config), store, allow_empty=True)
         type_combo = self._database_combo(resizer_store_types(store, config), str(row.get("type") or ""), allow_empty=True)
-        source_combo = self._database_combo(resizer_store_types(store, config), str(row.get("reference_type") or ""), allow_empty=True)
         placement_combo = self._database_combo(resizer_store_placements(store, config), str(row.get("placement") or ""), allow_empty=True)
-        for column, combo in ((3, store_combo), (4, type_combo), (5, source_combo), (6, placement_combo)):
-            self.sizes.setCellWidget(row_index, column, combo)
+        for column, combo in ((3, store_combo), (4, type_combo), (5, placement_combo)):
+            self.sizes.setCellWidget(row_index, column, self._centered_database_editor(combo))
             combo.currentTextChanged.connect(lambda _value, current_row=row_index: self._commit_database_row(current_row))
 
     def _database_values(self, row: int) -> dict:
         def text(column: int) -> str:
-            widget = self.sizes.cellWidget(row, column)
+            widget = self._database_editor(row, column, QLineEdit)
+            if not widget:
+                widget = self._database_editor(row, column, QComboBox)
             if isinstance(widget, QLineEdit):
                 return widget.text().strip()
             if isinstance(widget, QComboBox):
@@ -1158,7 +1244,7 @@ class PrintDatabaseDialog(QDialog):
             return ""
         return {
             "size": text(0), "width": text(1), "height": text(2), "store": text(3),
-            "type": text(4), "reference_type": text(5), "placement": text(6),
+            "type": text(4), "placement": text(5),
         }
 
     def _commit_database_row(self, row: int) -> None:
@@ -1166,18 +1252,24 @@ class PrintDatabaseDialog(QDialog):
             return
         previous = self.rows[row]
         values = self._database_values(row)
+        values["reference_type"] = str(previous.get("reference_type") or "")
+        values["range_id"] = str(previous.get("range_id") or "")
+        values["range_members"] = list(previous.get("range_members") or [])
+        values["original_store"] = str(previous.get("store") or "")
+        values["original_type"] = str(previous.get("type") or "")
+        values["original_placement"] = str(previous.get("placement") or "")
         if values["store"] != previous.get("store", ""):
             config = load_resizer_config()
             available_types = resizer_store_types(values["store"], config)
             available_placements = resizer_store_placements(values["store"], config)
             if values["type"] not in available_types:
                 values["type"] = ""
-            if values["reference_type"] not in available_types:
-                values["reference_type"] = ""
             if values["placement"] not in available_placements:
                 values["placement"] = ""
-        comparable = {key: "" if value is None else str(value) for key, value in previous.items() if key in values}
-        if comparable == values:
+        editable_keys = ("size", "width", "height", "store", "type", "placement", "reference_type", "range_id")
+        comparable = {key: "" if previous.get(key) is None else str(previous.get(key)) for key in editable_keys}
+        submitted = {key: "" if values.get(key) is None else str(values.get(key)) for key in editable_keys}
+        if comparable == submitted:
             return
         try:
             updated = update_print_size(self.current_article, previous["size"], values)
@@ -1186,35 +1278,58 @@ class PrintDatabaseDialog(QDialog):
             self.show_sizes(self.current_article)
             QToolTip.showText(point, str(error), self.sizes)
             return
+        config = load_resizer_config()
+        size_range = resizer_range_for_size(updated["store"], updated["size"], config)
+        synced = 0
+        if size_range:
+            synced = sync_article_range_dimensions(
+                self.current_article,
+                updated["store"],
+                updated["type"],
+                updated["placement"],
+                size_range["sizes"],
+                updated["width"],
+                updated["height"],
+            )
         old_store = previous.get("store", "")
-        self.rows[row] = updated
-        self._sync_database_row(row, updated, store_changed=old_store != updated["store"])
-        self.sizes.setCurrentCell(row, 0)
-        self._show_database_preview(row)
+        if synced:
+            self.show_sizes(self.current_article)
+            selected_row = next(
+                (index for index, item in enumerate(self.rows) if normalise_resizer_size(item["size"]) == normalise_resizer_size(updated["size"])),
+                min(row, max(0, len(self.rows) - 1)),
+            )
+            if self.rows:
+                self.sizes.setCurrentCell(selected_row, 0)
+                self._show_database_preview(selected_row)
+        else:
+            self.rows[row] = updated
+            self._sync_database_row(row, updated, store_changed=old_store != updated["store"])
+            self.sizes.setCurrentCell(row, 0)
+            self._show_database_preview(row)
         if self.store_filter.currentData() and old_store != updated["store"]:
             QTimer.singleShot(0, self.refresh_names)
 
     def _sync_database_row(self, row: int, data: dict, store_changed: bool = False) -> None:
         self._loading_rows = True
         try:
-            values = (data["size"], data["width"], data["height"], data["store"], data["type"], data.get("reference_type", ""), data["placement"])
+            values = (data["size"], data["width"], data["height"], data["store"], data["type"], data["placement"])
             for column, value in enumerate(values):
                 item = self.sizes.item(row, column)
                 if item:
                     item.setText("" if value is None else str(value))
             for column, key in ((0, "size"), (1, "width"), (2, "height")):
-                field = self.sizes.cellWidget(row, column)
+                field = self._database_editor(row, column, QLineEdit)
                 if isinstance(field, QLineEdit):
                     field.setText("" if data.get(key) is None else str(data.get(key)))
+                    field.setToolTip(field.text())
             config = load_resizer_config()
             combos = {
                 3: (resizer_stores(config), data["store"]),
                 4: (resizer_store_types(data["store"], config), data["type"]),
-                5: (resizer_store_types(data["store"], config), data.get("reference_type", "")),
-                6: (resizer_store_placements(data["store"], config), data["placement"]),
+                5: (resizer_store_placements(data["store"], config), data["placement"]),
             }
             for column, (choices, current) in combos.items():
-                combo = self.sizes.cellWidget(row, column)
+                combo = self._database_editor(row, column, QComboBox)
                 if not isinstance(combo, QComboBox):
                     continue
                 combo.blockSignals(True)
@@ -1224,7 +1339,10 @@ class PrintDatabaseDialog(QDialog):
                         values.append(current)
                     combo.clear()
                     combo.addItems(values)
+                    for index, value in enumerate(values):
+                        combo.setItemData(index, value, Qt.ItemDataRole.ToolTipRole)
                 combo.setCurrentText(current)
+                combo.setToolTip(current)
                 combo.blockSignals(False)
         finally:
             self._loading_rows = False
@@ -1276,15 +1394,15 @@ class ResizerPreviewDialog(QDialog):
             info_layout.addWidget(label(f"При 300 PPI: {pixmap.width() / 300 * 2.54:.1f} × {pixmap.height() / 300 * 2.54:.1f} см", "muted"))
         info_layout.addWidget(label("Данные из базы принтов", "sectionTitle"))
         database_rows = print_sizes(data["base"])
-        database_table = QTableWidget(len(database_rows), 7)
+        database_table = QTableWidget(len(database_rows), 6)
         database_table.setObjectName("previewDatabaseTable")
-        database_table.setHorizontalHeaderLabels(("Размер", "Ш", "В", "Магазин", "Тип", "Источник", "Расп."))
+        database_table.setHorizontalHeaderLabels(("Размер", "Ш", "В", "Магазин", "Тип", "Расп."))
         database_table.verticalHeader().setVisible(False)
         database_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         database_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         database_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         for row_index, row in enumerate(database_rows):
-            for column, value in enumerate((row["size"], row["width"], row["height"], row["store"], row["type"], row.get("reference_type", ""), row["placement"])):
+            for column, value in enumerate((row["size"], row["width"], row["height"], row["store"], row["type"], row["placement"])):
                 database_table.setItem(row_index, column, QTableWidgetItem("" if value is None else str(value)))
         if database_rows:
             info_layout.addWidget(database_table, 1)
@@ -1306,13 +1424,20 @@ class ResizerPage(QWidget):
         self.resize_service.item_finished.connect(self._item_finished)
         self.resize_service.batch_finished.connect(self._batch_finished)
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 18)
-        root.setSpacing(10)
+        root.setContentsMargins(0, 0, 0, 0)
+        self.views = QStackedWidget()
+        root.addWidget(self.views)
+
+        workspace = QWidget()
+        workspace_root = QVBoxLayout(workspace)
+        workspace_root.setContentsMargins(18, 16, 18, 18)
+        workspace_root.setSpacing(10)
+        self.views.addWidget(workspace)
 
         heading = QVBoxLayout()
         heading.setSpacing(2)
         heading.addWidget(label("RexResizer", "pageTitle"))
-        root.addLayout(heading)
+        workspace_root.addLayout(heading)
 
         toolbar = QFrame()
         toolbar.setObjectName("articlesToolbar")
@@ -1332,7 +1457,7 @@ class ResizerPage(QWidget):
         self.process_action = button("▶  Обработать пачку", "primaryButton")
         self.process_action.clicked.connect(self.process)
         toolbar_layout.addWidget(self.process_action)
-        root.addWidget(toolbar)
+        workspace_root.addWidget(toolbar)
 
         body = QHBoxLayout()
         body.setSpacing(14)
@@ -1370,9 +1495,25 @@ class ResizerPage(QWidget):
         self.table.itemChanged.connect(self._cell_changed)
         files_layout.addWidget(self.table)
         body.addWidget(files, 1)
-        root.addLayout(body, 1)
-        self.status = label("Перетащите изображения или папку в окно", "muted")
-        root.addWidget(self.status)
+        workspace_root.addLayout(body, 1)
+        self.status = label("", "muted")
+        self.status.hide()
+
+        database_page = QWidget()
+        database_root = QVBoxLayout(database_page)
+        database_root.setContentsMargins(18, 16, 18, 18)
+        database_root.setSpacing(10)
+        database_header = QHBoxLayout()
+        back = button("←  Назад", "articlesToolButton")
+        self.database_back = back
+        back.clicked.connect(lambda: self.views.setCurrentIndex(0))
+        database_header.addWidget(back)
+        database_header.addWidget(label("База принтов", "pageTitle"))
+        database_header.addStretch()
+        database_root.addLayout(database_header)
+        self.database_root = database_root
+        self.database = None
+        self.views.addWidget(database_page)
 
     def load_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "Выберите изображения", "", "Images (*.png *.jpg *.jpeg *.bmp *.webp)")
@@ -1658,7 +1799,12 @@ class ResizerPage(QWidget):
         self._render()
 
     def show_database(self) -> None:
-        PrintDatabaseDialog(self).exec()
+        if self.database is None:
+            self.database = PrintDatabaseDialog(self)
+            self.database.setWindowFlags(Qt.WindowType.Widget)
+            self.database_root.addWidget(self.database, 1)
+        self.database.refresh_names()
+        self.views.setCurrentIndex(1)
 
 
 class FinalProcessingPage(QWidget):
@@ -1788,115 +1934,2010 @@ class HistoryPage(QWidget):
         root.addWidget(panel, 1)
 
 
+PIPELINE_NODE_SPECS = {
+    "entry": ("Вход файлов", "Файл · пачка · папка", "#6f7ee8", ("PDF",)),
+    "classifier": ("Классификатор", "Пользовательские категории", "#d39a55", ("Не определено",)),
+    "condition": ("Условие", "Гибкие правила И / ИЛИ", "#d39a55", ("Остальное",)),
+    "tag": ("Метка", "Добавляет свойства", "#49a6a0", ("Далее",)),
+    "batch": ("Сборка партии", "Группировка файлов", "#8b6dd1", ("Далее",)),
+    "folder": ("Папка", "Локально · Копировать", "#4fa979", ("Далее",)),
+    "except": ("Кроме", "Ключевые слова", "#d39a55", ("Совпало", "Остальное")),
+    "marketplace": ("WB / Ozon", "Распределение Parser", "#5b8def", ("WB", "Ozon", "Не определено")),
+    "articles": ("RexArticles", "Поиск принтов", "#5b8def", ("Далее",)),
+    "resizer": ("RexResizer", "Пресет назначения", "#8b6dd1", ("Далее",)),
+    "manual": ("Ручная работа", "Внешняя обработка", "#c4778d", ("Далее",)),
+}
+
+
+PIPELINE_VARIABLES = {
+    "date": "Дата",
+    "month": "Месяц",
+    "period": "Период",
+    "store": "Магазин",
+    "marketplace": "Маркетплейс",
+    "category": "Категория",
+    "tag": "Метка",
+    "file_name": "Название исходного файла",
+    "delivery": "Название поставки",
+    "suffix": "Суффикс",
+}
+
+PIPELINE_FIELDS = {
+    "page_format": "Формат страницы",
+    "page_width_mm": "Ширина страницы, мм",
+    "page_height_mm": "Высота страницы, мм",
+    "extension": "Расширение",
+    "file_name": "Имя файла",
+    "source_path": "Исходный путь",
+    "text": "Текст PDF",
+    "store": "Магазин",
+    "marketplace": "Маркетплейс",
+    "date": "Дата",
+    "period": "Период",
+    "category": "Категория",
+    "tags": "Метки",
+}
+
+PIPELINE_OPERATORS = {
+    "equals": "Равно",
+    "contains": "Содержит",
+    "not_contains": "Не содержит",
+    "starts_with": "Начинается с",
+    "regex": "Регулярное выражение",
+    "less_than": "Меньше",
+    "greater_than": "Больше",
+}
+
+DEFAULT_PIPELINE_PERIODS = (
+    {"name": "Утро", "start": "00:00", "end": "12:00"},
+    {"name": "День", "start": "12:00", "end": "17:00"},
+    {"name": "Вечер", "start": "17:00", "end": "24:00"},
+)
+
+_LEGACY_PIPELINE_TOKENS = {
+    "working": "Рабочая папка",
+    "result_route": "Маршрут результата",
+    "manual_input": "Папка ручной работы",
+    "manual_ready": "Папка готовых раскладок",
+}
+
+
+def pipeline_template_segments(value) -> list[dict[str, str]]:
+    if isinstance(value, (list, tuple)):
+        return [dict(item) for item in value if isinstance(item, dict) and item.get("type") in {"text", "variable"}]
+    parts = re.split(r"(\{[a-zA-Z0-9_]+\})", str(value or ""))
+    segments = []
+    for part in parts:
+        if not part:
+            continue
+        match = re.fullmatch(r"\{([a-zA-Z0-9_]+)\}", part)
+        segments.append({"type": "variable", "value": match.group(1)} if match else {"type": "text", "value": part})
+    return segments
+
+
+def render_pipeline_segments(segments, context: dict) -> tuple[str, list[str]]:
+    rendered = []
+    unresolved = []
+    for segment in pipeline_template_segments(segments):
+        value = str(segment.get("value", ""))
+        if segment.get("type") == "variable":
+            resolved = context.get(value)
+            if isinstance(resolved, (list, tuple, set)):
+                resolved = ", ".join(str(item) for item in resolved)
+            if resolved in (None, ""):
+                unresolved.append(value)
+                rendered.append(f"[{PIPELINE_VARIABLES.get(value, value)}]")
+            else:
+                rendered.append(str(resolved))
+        else:
+            rendered.append(value)
+    return "".join(rendered), unresolved
+
+
+def evaluate_pipeline_rule(group: dict, context: dict) -> bool:
+    results = []
+    for rule in group.get("rules", ()):
+        actual = context.get(str(rule.get("field", "")), "")
+        expected = str(rule.get("value", ""))
+        operator = str(rule.get("operator", "contains"))
+        values = actual if isinstance(actual, (list, tuple, set)) else [actual]
+        actual_text = " ".join(str(item) for item in values)
+        left, right = actual_text.casefold(), expected.casefold()
+        if not expected.strip():
+            results.append(False)
+            continue
+        try:
+            if operator == "equals":
+                matched = any(str(item).casefold() == right for item in values)
+            elif operator == "not_contains":
+                matched = right not in left
+            elif operator == "starts_with":
+                matched = left.startswith(right)
+            elif operator == "regex":
+                matched = bool(re.search(expected, actual_text, re.IGNORECASE))
+            elif operator == "less_than":
+                matched = float(actual) < float(expected)
+            elif operator == "greater_than":
+                matched = float(actual) > float(expected)
+            else:
+                matched = right in left
+        except (ValueError, TypeError, re.error):
+            matched = False
+        results.append(matched)
+    if not results:
+        return False
+    return all(results) if group.get("mode", "all") == "all" else any(results)
+
+
+def pipeline_period(hour: int, minute: int, periods=None) -> str:
+    current = max(0, min(1439, int(hour) * 60 + int(minute)))
+
+    def as_minutes(value: str) -> int:
+        hours, minutes = (int(part) for part in str(value).split(":", 1))
+        return max(0, min(1440, hours * 60 + minutes))
+
+    for period in periods or DEFAULT_PIPELINE_PERIODS:
+        try:
+            start = as_minutes(period.get("start", "00:00"))
+            end = as_minutes(period.get("end", "24:00"))
+        except (TypeError, ValueError):
+            continue
+        if start == end:
+            matches = False
+        else:
+            matches = start <= current < end if start < end else current >= start or current < end
+        if matches:
+            return str(period.get("name", "")).strip()
+    return ""
+
+
+def humanize_pipeline_path(value: str) -> str:
+    result = str(value or "")
+    for key, title in {**_LEGACY_PIPELINE_TOKENS, **PIPELINE_VARIABLES}.items():
+        result = result.replace(f"{{{key}}}", f"[{title}]")
+    return result
+
+
+def internalize_pipeline_path(value: str) -> str:
+    result = str(value or "")
+    for key, title in {**_LEGACY_PIPELINE_TOKENS, **PIPELINE_VARIABLES}.items():
+        result = result.replace(f"[{title}]", f"{{{key}}}")
+    return result
+
+
+class PipelineTemplateEditor(QFrame):
+    segments_changed = Signal(object)
+
+    def __init__(self, segments=None, parent=None):
+        super().__init__(parent)
+        self.setObjectName("pipelineTemplateEditor")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(7, 7, 7, 7)
+        layout.setSpacing(6)
+        self.segment_list = QListWidget()
+        self.segment_list.setObjectName("pipelineTemplateTokens")
+        self.segment_list.setFlow(QListWidget.Flow.LeftToRight)
+        self.segment_list.setWrapping(True)
+        self.segment_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.segment_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.segment_list.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.segment_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.segment_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.segment_list.setFixedHeight(112)
+        self.segment_list.itemChanged.connect(lambda _item: self.segments_changed.emit(self.segments()))
+        self.segment_list.model().rowsMoved.connect(lambda *_args: self.segments_changed.emit(self.segments()))
+        layout.addWidget(self.segment_list)
+        controls = QHBoxLayout()
+        add_text = button("＋ Текст", "ghostButton")
+        add_text.clicked.connect(self.add_text)
+        controls.addWidget(add_text)
+        self.variable_picker = QComboBox()
+        self.variable_picker.setObjectName("pipelineVariablePicker")
+        self.variable_picker.addItem("＋ Переменная", "")
+        for key, title in PIPELINE_VARIABLES.items():
+            self.variable_picker.addItem(title, key)
+        self.variable_picker.activated.connect(self._variable_selected)
+        controls.addWidget(self.variable_picker, 1)
+        self.remove_button = button("Удалить", "ghostButton")
+        self.remove_button.setToolTip("Удалить выбранный текст или переменную")
+        self.remove_button.clicked.connect(self.remove_selected)
+        controls.addWidget(self.remove_button)
+        layout.addLayout(controls)
+        self.delete_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.segment_list)
+        self.delete_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self.delete_shortcut.activated.connect(self.remove_selected)
+        self.backspace_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Backspace), self.segment_list)
+        self.backspace_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self.backspace_shortcut.activated.connect(self.remove_selected)
+        for segment in pipeline_template_segments(segments):
+            self._append_segment(segment)
+
+    def _append_segment(self, segment: dict) -> None:
+        kind = str(segment.get("type", "text"))
+        value = str(segment.get("value", ""))
+        title = PIPELINE_VARIABLES.get(value, value) if kind == "variable" else value
+        item = QListWidgetItem(title or "Текст")
+        item.setData(Qt.ItemDataRole.UserRole, kind)
+        item.setData(Qt.ItemDataRole.UserRole + 1, value)
+        if kind == "text":
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+        else:
+            item.setBackground(QColor("#2b3658"))
+            item.setForeground(QColor("#dfe4ff"))
+        if kind == "variable":
+            width = max(82, min(175, 50 + len(title) * 8))
+        else:
+            width = 24 if not title.strip() else max(34, min(150, 28 + len(title) * 8))
+        item.setSizeHint(QSize(width, 30))
+        self.segment_list.addItem(item)
+
+    def _variable_selected(self, index: int) -> None:
+        key = str(self.variable_picker.itemData(index) or "")
+        if key:
+            self._append_segment({"type": "variable", "value": key})
+            self.segments_changed.emit(self.segments())
+        self.variable_picker.setCurrentIndex(0)
+
+    def add_text(self) -> None:
+        self._append_segment({"type": "text", "value": "Текст"})
+        self.segment_list.setCurrentRow(self.segment_list.count() - 1)
+        self.segment_list.editItem(self.segment_list.currentItem())
+        self.segments_changed.emit(self.segments())
+
+    def remove_selected(self) -> None:
+        row = self.segment_list.currentRow()
+        if row >= 0:
+            self.segment_list.takeItem(row)
+            self.segments_changed.emit(self.segments())
+
+    def segments(self) -> list[dict[str, str]]:
+        result = []
+        for index in range(self.segment_list.count()):
+            item = self.segment_list.item(index)
+            kind = str(item.data(Qt.ItemDataRole.UserRole))
+            value = item.text() if kind == "text" else str(item.data(Qt.ItemDataRole.UserRole + 1))
+            result.append({"type": kind, "value": value})
+        return result
+
+    def visible_text(self) -> str:
+        return "".join(self.segment_list.item(index).text() for index in range(self.segment_list.count()))
+
+
+class YandexFolderPickerDialog(QDialog):
+    def __init__(self, current_path: str = "", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Папка Яндекс Диска")
+        self.resize(440, 520)
+        layout = QVBoxLayout(self)
+        layout.addWidget(label("Выберите папку Яндекс Диска", "dialogTitle"))
+        self.tree = QTreeWidget()
+        self.tree.setObjectName("yandexFolderTree")
+        self.tree.setHeaderHidden(True)
+        self.tree.setIndentation(24)
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        layout.addWidget(self.tree, 1)
+        selected_item = None
+        for root_path, folders in SuppliesPage.ROOT_FOLDERS.items():
+            root_item = self._item(root_path, root_path)
+            self.tree.addTopLevelItem(root_item)
+            if root_path == current_path:
+                selected_item = root_item
+            for folder_name, children in folders.items():
+                folder_path = f"{root_path}/{folder_name}"
+                folder_item = self._item(folder_name, folder_path)
+                root_item.addChild(folder_item)
+                if folder_path == current_path:
+                    selected_item = folder_item
+                for child in children:
+                    child_path = f"{folder_path}/{child}"
+                    child_item = self._item(child, child_path)
+                    folder_item.addChild(child_item)
+                    if child_path == current_path:
+                        selected_item = child_item
+                folder_item.setExpanded(True)
+            root_item.setExpanded(True)
+        if selected_item:
+            self.tree.setCurrentItem(selected_item)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        cancel = button("Отмена", "ghostButton")
+        cancel.clicked.connect(self.reject)
+        actions.addWidget(cancel)
+        choose = button("Выбрать", "primaryButton")
+        choose.clicked.connect(self.accept)
+        actions.addWidget(choose)
+        layout.addLayout(actions)
+
+    @staticmethod
+    def _item(title: str, path: str) -> QTreeWidgetItem:
+        item = QTreeWidgetItem([title])
+        item.setData(0, Qt.ItemDataRole.UserRole, path)
+        item.setIcon(0, QApplication.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon))
+        return item
+
+    def selected_path(self) -> str:
+        item = self.tree.currentItem()
+        return str(item.data(0, Qt.ItemDataRole.UserRole)) if item else ""
+
+
+class PipelineNodePalette(QListWidget):
+    MIME_TYPE = "application/x-rex-pipeline-node"
+
+    def __init__(self, labels: dict[str, str], parent=None):
+        super().__init__(parent)
+        self.setObjectName("pipelineNodePalette")
+        self.setFlow(QListWidget.Flow.LeftToRight)
+        self.setWrapping(False)
+        self.setDragEnabled(True)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setFixedHeight(36)
+        for node_type, title in labels.items():
+            item = QListWidgetItem(title)
+            item.setData(Qt.ItemDataRole.UserRole, node_type)
+            item.setToolTip(title)
+            self.addItem(item)
+        self._sync_item_widths()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_item_widths()
+
+    def _sync_item_widths(self) -> None:
+        if not self.count():
+            return
+        cell_width = max(1, self.viewport().width() // self.count())
+        self.setGridSize(QSize(cell_width, 34))
+        for index in range(self.count()):
+            self.item(index).setSizeHint(QSize(cell_width, 32))
+
+    def startDrag(self, _supported_actions) -> None:
+        item = self.currentItem()
+        if not item:
+            return
+        mime = QMimeData()
+        mime.setData(self.MIME_TYPE, str(item.data(Qt.ItemDataRole.UserRole)).encode("utf-8"))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.DropAction.CopyAction)
+
+
+class PipelineEdge(QGraphicsPathItem):
+    def __init__(self, source, source_port: str, target):
+        super().__init__()
+        self.source = source
+        self.source_port = source_port
+        self.target = target
+        self.test_active = False
+        self.setZValue(-2)
+        source.edges.append(self)
+        target.edges.append(self)
+        self.update_style()
+        self.update_path()
+
+    def update_path(self) -> None:
+        start = self.source.output_scene_position(self.source_port)
+        end = self.target.input_scene_position()
+        self.setPath(self.orthogonal_path(start, end, self.source, self.target))
+
+    @staticmethod
+    def _snap(value: float) -> float:
+        return round(value / PipelineCanvas.GRID_SIZE) * PipelineCanvas.GRID_SIZE
+
+    @classmethod
+    def orthogonal_path(cls, start, end, source=None, target=None) -> QPainterPath:
+        path = QPainterPath(start)
+        if end.x() >= start.x() + PipelineCanvas.GRID_SIZE * 2:
+            middle_x = cls._snap((start.x() + end.x()) / 2)
+            path.lineTo(middle_x, start.y())
+            path.lineTo(middle_x, end.y())
+        else:
+            start_stub = cls._snap(start.x() + PipelineCanvas.GRID_SIZE * 2)
+            end_stub = cls._snap(end.x() - PipelineCanvas.GRID_SIZE * 2)
+            top = min(source.sceneBoundingRect().top() if source else start.y(), target.sceneBoundingRect().top() if target else end.y())
+            lane_y = cls._snap(top - PipelineCanvas.GRID_SIZE * 3)
+            path.lineTo(start_stub, start.y())
+            path.lineTo(start_stub, lane_y)
+            path.lineTo(end_stub, lane_y)
+            path.lineTo(end_stub, end.y())
+        path.lineTo(end)
+        return path
+
+    def update_style(self) -> None:
+        self.setPen(QPen(QColor("#7c8cff") if self.test_active else QColor("#596474"), 3 if self.test_active else 2))
+
+
 class PipelineNode(QGraphicsRectItem):
-    def __init__(self, title: str, detail: str, accent: str):
-        super().__init__(0, 0, 170, 88)
-        self.title = title
-        self.detail = detail
+    WIDTH = 192
+
+    def __init__(self, canvas, key: str, node_type: str, config: dict | None = None, locked: bool = False):
+        self.canvas = canvas
+        self.key = key
+        self.node_type = node_type
+        self.config = dict(config or {})
+        if node_type == "except" and "groups" not in self.config:
+            words = [word.strip() for word in str(self.config.pop("keywords", "кружка, кружки")).split(",") if word.strip()]
+            self.config["groups"] = [{"id": "group-1", "name": "Совпало", "keywords": words}]
+        if node_type == "folder" and "template_segments" not in self.config:
+            self.config["template_segments"] = pipeline_template_segments(self.config.pop("template", ""))
+        self.locked = locked
+        self.edges: list[PipelineEdge] = []
+        self.invalid = False
+        self.test_state = ""
+        self._drag_start_snapshot = None
+        self.title, self.detail, accent, _outputs = PIPELINE_NODE_SPECS[node_type]
         self.accent = QColor(accent)
-        self.setFlags(QGraphicsItem.GraphicsItemFlag.ItemIsMovable | QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
+        self.outputs = self._outputs()
+        height = self._height()
+        super().__init__(0, 0, self.WIDTH, height)
+        flags = QGraphicsItem.GraphicsItemFlag.ItemIsSelectable | QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges
+        if not locked:
+            flags |= QGraphicsItem.GraphicsItemFlag.ItemIsMovable
+        self.setFlags(flags)
+        self.setAcceptHoverEvents(True)
+        self.refresh()
+
+    def _outputs(self) -> tuple[str, ...]:
+        if self.node_type == "folder" and self.config.get("storage") == "Яндекс Диск":
+            return ()
+        if self.node_type == "except":
+            return tuple(group["id"] for group in self.config.get("groups", ())) + ("Остальное",)
+        if self.node_type == "classifier":
+            return tuple(item["id"] for item in self.config.get("categories", ())) + ("Не определено",)
+        if self.node_type == "condition":
+            return tuple(item["id"] for item in self.config.get("groups", ())) + ("Остальное",)
+        return PIPELINE_NODE_SPECS[self.node_type][3]
+
+    def _height(self) -> int:
+        needed = 80 + len(self.outputs) * 32
+        return max(96, ((needed + 15) // 16) * 16)
+
+    def output_label(self, port: str) -> str:
+        if self.node_type == "entry" and port == "PDF":
+            return "Файлы"
+        if self.node_type == "except" and port != "Остальное":
+            group = next((item for item in self.config.get("groups", ()) if item["id"] == port), None)
+            return group["name"] if group else port
+        if self.node_type in {"classifier", "condition"} and port not in {"Не определено", "Остальное"}:
+            collection = self.config.get("categories" if self.node_type == "classifier" else "groups", ())
+            group = next((item for item in collection if item["id"] == port), None)
+            return group["name"] if group else port
+        return port
+
+    def refresh(self) -> None:
+        if self.node_type == "folder":
+            storage = self.config.get("storage", "Локально")
+            action = self.config.get("action", "Копировать")
+            self.detail = f"{storage} · {action}"
+        elif self.node_type == "except":
+            count = len(self.config.get("groups", ()))
+            self.detail = f"Групп исключений: {count}"
+        elif self.node_type == "classifier":
+            self.detail = f"Категорий: {len(self.config.get('categories', ()))}"
+        elif self.node_type == "condition":
+            self.detail = f"Веток: {len(self.config.get('groups', ()))}"
+        elif self.node_type == "tag":
+            tags = self.config.get("tags", ())
+            self.detail = ", ".join(tags) if tags else "Новая метка"
+        elif self.node_type == "batch":
+            fields = self.config.get("group_by", ())
+            self.detail = " · ".join(PIPELINE_VARIABLES.get(item, item) for item in fields) or "Без группировки"
+        elif self.node_type == "resizer":
+            self.detail = self.config.get("preset", "Параметр назначения")
+        elif self.node_type == "manual":
+            self.detail = self.config.get("input_path", "Папка ручной работы")
+        self.outputs = self._outputs()
+        height = self._height()
+        self.setRect(0, 0, self.WIDTH, height)
+        self.update()
+        for edge in self.edges:
+            edge.update_path()
+
+    def input_scene_position(self):
+        return self.mapToScene(0, 64)
+
+    def output_position(self, port: str):
+        try:
+            index = self.outputs.index(port)
+        except ValueError:
+            index = 0
+        return self.rect().width(), 64 + index * 32
+
+    def output_scene_position(self, port: str):
+        x, y = self.output_position(port)
+        return self.mapToScene(x, y)
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.GraphicsItemChange.ItemPositionChange and self.scene() and not self.canvas._restoring:
+            return QPointF(self.canvas.snap(value.x()), self.canvas.snap(value.y()))
+        result = super().itemChange(change, value)
+        if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
+            for edge in getattr(self, "edges", ()):
+                edge.update_path()
+        return result
+
+    def mousePressEvent(self, event) -> None:
+        if self.canvas.test_mode:
+            self.canvas.test_select_node(self)
+            event.accept()
+            return
+        for port in self.outputs:
+            x, y = self.output_position(port)
+            if abs(event.pos().x() - x) <= 14 and abs(event.pos().y() - y) <= 10:
+                self.canvas.begin_connection(self, port, event.scenePos())
+                event.accept()
+                return
+        self._drag_start_snapshot = self.canvas.graph_snapshot()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self.canvas.pending_connection and self.canvas.pending_connection[0] is self:
+            self.canvas.update_pending_connection(event.scenePos())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self.canvas.pending_connection and self.canvas.pending_connection[0] is self:
+            self.canvas.finish_connection_at(event.scenePos())
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+        if self._drag_start_snapshot is not None and self._drag_start_snapshot != self.canvas.graph_snapshot():
+            self.canvas.record_history()
+        self._drag_start_snapshot = None
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setBrush(QColor("#1a2029"))
-        painter.setPen(QPen(QColor("#6f7ee8") if self.isSelected() else QColor("#303a48"), 2 if self.isSelected() else 1))
-        painter.drawRoundedRect(self.rect(), 8, 8)
+        if self.test_state == "current":
+            border = QColor("#efb95d")
+        elif self.test_state == "visited":
+            border = QColor("#5ecb91")
+        else:
+            border = QColor("#d36969") if self.invalid else QColor("#6f7ee8") if self.isSelected() else QColor("#303a48")
+        painter.setPen(QPen(border, 2 if self.invalid or self.isSelected() else 1))
+        painter.drawRoundedRect(self.rect(), 9, 9)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(self.accent)
-        painter.drawRoundedRect(0, 0, 5, 88, 2, 2)
+        painter.drawRoundedRect(0, 0, 5, self.rect().height(), 2, 2)
         painter.setPen(QColor("#eef1f5"))
-        painter.setFont(QFont("", 12, QFont.Weight.DemiBold))
-        painter.drawText(15, 31, self.title)
+        painter.setFont(QFont("", 11, QFont.Weight.DemiBold))
+        painter.drawText(15, 27, self.title)
         painter.setPen(QColor("#8e99a8"))
-        painter.setFont(QFont("", 10))
-        painter.drawText(15, 59, self.detail)
+        painter.setFont(QFont("", 9))
+        painter.drawText(15, 46, self.detail[:31])
+        if self.node_type != "entry":
+            painter.setPen(QPen(QColor("#778396"), 1.5))
+            painter.setBrush(QColor("#10151c"))
+            painter.drawEllipse(-7, 57, 14, 14)
+        for port in self.outputs:
+            x, y = self.output_position(port)
+            painter.setPen(QPen(self.accent, 1.5))
+            painter.setBrush(QColor("#10151c"))
+            painter.drawEllipse(x - 7, y - 7, 14, 14)
+            painter.setPen(QColor("#aeb8c7"))
+            painter.setFont(QFont("", 8))
+            painter.drawText(15, y + 4, self.output_label(port)[:24])
+        if self.locked:
+            painter.setPen(QColor("#778396"))
+            painter.drawText(self.rect().width() - 42, 27, "вход")
 
 
 class PipelineCanvas(QGraphicsView):
-    """Movable demonstration canvas for the future routing editor."""
+    GRID_SIZE = 16
+    node_selected = Signal(object)
+    validation_changed = Signal(str, bool)
+    test_status_changed = Signal(str)
+    test_result_ready = Signal(object)
 
-    def __init__(self, parent=None):
+    def __init__(self, profile: dict, parent=None):
         super().__init__(parent)
+        self.profile = profile
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
         self.setObjectName("pipelineCanvas")
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
-        self.setSceneRect(0, 0, 980, 560)
-        self.scale(0.78, 0.78)
-        nodes = (
-            (50, 210, "PDF поставки", "Вход · WB / Ozon", "#6f7ee8"),
-            (270, 100, "RexArticles", "Поиск принтов", "#5b8def"),
-            (270, 320, "Папки поставок", "Яндекс Диск", "#4fa979"),
-            (510, 65, "Проверка типа", "PNG / PDF / TIFF", "#b7834d"),
-            (510, 255, "RexResizer", "Профиль магазина", "#8b6dd1"),
-            (750, 170, "Результат", "Печать / папка / API", "#4fa979"),
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setAcceptDrops(True)
+        self.setSceneRect(-50000, -50000, 100000, 100000)
+        self.scale(0.82, 0.82)
+        self.nodes: dict[str, PipelineNode] = {}
+        self.edges: list[PipelineEdge] = []
+        self.pending_connection: tuple[PipelineNode, str] | None = None
+        self.pending_edge: QGraphicsPathItem | None = None
+        self._panning = False
+        self._pan_position = None
+        self.test_mode = False
+        self.test_current: PipelineNode | None = None
+        self.test_visited: list[PipelineNode] = []
+        self._restoring = True
+        self._history: list[dict] = []
+        self._history_index = -1
+        self._counter = 0
+        self._needs_initial_center = True
+        self.test_overlay = QFrame(self.viewport())
+        self.test_overlay.setObjectName("pipelineTestDrop")
+        overlay_layout = QVBoxLayout(self.test_overlay)
+        overlay_layout.setContentsMargins(18, 14, 18, 14)
+        overlay_layout.addWidget(label("Перетащите файлы или папку", "sectionTitle"))
+        overlay_layout.addWidget(label("Можно проверить один файл или целую пачку", "muted"))
+        choose_row = QHBoxLayout()
+        choose_pdf = button("Выбрать файлы", "primaryButton")
+        choose_pdf.clicked.connect(self.choose_test_pdf)
+        choose_row.addWidget(choose_pdf)
+        choose_folder = button("Выбрать папку", "secondaryButton")
+        choose_folder.clicked.connect(self.choose_test_folder)
+        choose_row.addWidget(choose_folder)
+        overlay_layout.addLayout(choose_row)
+        self.test_overlay.setFixedSize(360, 132)
+        self.test_overlay.hide()
+        for key, node_type, x, y, config in profile["nodes"]:
+            self.add_node(node_type, (x, y), key=key, config=config, locked=node_type == "entry", record=False)
+        for source, port, target in profile["edges"]:
+            self.connect_nodes(source, port, target, record=False)
+        self.scene().selectionChanged.connect(self._selection_changed)
+        self._restoring = False
+        self.record_history()
+        self.validate_graph()
+
+    @classmethod
+    def snap(cls, value: float) -> float:
+        return round(value / cls.GRID_SIZE) * cls.GRID_SIZE
+
+    def center_content(self) -> None:
+        if self.nodes:
+            bounds = self.scene().itemsBoundingRect().adjusted(-80, -80, 80, 80)
+            self.resetTransform()
+            self.fitInView(bounds, Qt.AspectRatioMode.KeepAspectRatio)
+            fitted = self.transform().m11()
+            if fitted < 0.65 or fitted > 0.9:
+                self.resetTransform()
+                size = 0.65 if fitted < 0.65 else 0.9
+                self.scale(size, size)
+                self.centerOn(bounds.center())
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._needs_initial_center:
+            self._needs_initial_center = False
+            self.center_content()
+
+    def drawBackground(self, painter: QPainter, rect) -> None:
+        super().drawBackground(painter, rect)
+        grid = self.GRID_SIZE
+        painter.setPen(QPen(QColor("#1d2530"), 1))
+        left = int(rect.left()) - (int(rect.left()) % grid)
+        top = int(rect.top()) - (int(rect.top()) % grid)
+        for x in range(left, int(rect.right()) + grid, grid):
+            painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+        for y in range(top, int(rect.bottom()) + grid, grid):
+            painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.test_overlay.move(
+            max(12, (self.viewport().width() - self.test_overlay.width()) // 2),
+            max(12, (self.viewport().height() - self.test_overlay.height()) // 2),
         )
-        for start, end in ((0, 1), (0, 2), (1, 3), (3, 4), (2, 5), (4, 5)):
-            self._add_connection(nodes[start], nodes[end])
-        for node in nodes:
-            self._add_node(*node)
 
-    def _add_connection(self, start, end) -> None:
-        start_x, start_y = start[0] + 170, start[1] + 44
-        end_x, end_y = end[0], end[1] + 44
-        path = QPainterPath()
-        path.moveTo(start_x, start_y)
-        middle = (start_x + end_x) / 2
-        path.cubicTo(middle, start_y, middle, end_y, end_x, end_y)
-        edge = QGraphicsPathItem(path)
-        edge.setPen(QPen(QColor("#596474"), 2))
-        edge.setZValue(-1)
-        self.scene().addItem(edge)
+    def wheelEvent(self, event) -> None:
+        factor = 1.12 if event.angleDelta().y() > 0 else 1 / 1.12
+        current = self.transform().m11()
+        target = current * factor
+        if 0.38 <= target <= 2.4:
+            self.scale(factor, factor)
+        event.accept()
 
-    def _add_node(self, x: int, y: int, title: str, detail: str, accent: str) -> None:
-        node = PipelineNode(title, detail, accent)
-        node.setPos(x, y)
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.RightButton:
+            self._panning = True
+            self._pan_position = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._panning and self._pan_position is not None:
+            delta = event.position() - self._pan_position
+            self._pan_position = event.position()
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - int(delta.x()))
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - int(delta.y()))
+            event.accept()
+            return
+        if self.pending_connection:
+            self.update_pending_connection(self.mapToScene(event.position().toPoint()))
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.RightButton and self._panning:
+            self._panning = False
+            self._pan_position = None
+            self.unsetCursor()
+            event.accept()
+            return
+        if self.pending_connection:
+            self.finish_connection_at(self.mapToScene(event.position().toPoint()))
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def dragEnterEvent(self, event) -> None:
+        if self.test_mode and event.mimeData().hasUrls() and any(Path(url.toLocalFile()).exists() for url in event.mimeData().urls()):
+            event.acceptProposedAction()
+            return
+        if not self.test_mode and event.mimeData().hasFormat(PipelineNodePalette.MIME_TYPE):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:
+        if self.test_mode and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        if not self.test_mode and event.mimeData().hasFormat(PipelineNodePalette.MIME_TYPE):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event) -> None:
+        if self.test_mode and event.mimeData().hasUrls():
+            paths = collect_pipeline_test_paths(url.toLocalFile() for url in event.mimeData().urls())
+            if paths:
+                self.run_test_paths(paths)
+                event.acceptProposedAction()
+                return
+        if not self.test_mode and event.mimeData().hasFormat(PipelineNodePalette.MIME_TYPE):
+            node_type = bytes(event.mimeData().data(PipelineNodePalette.MIME_TYPE)).decode("utf-8")
+            point = self.mapToScene(event.position().toPoint())
+            self.add_node(node_type, (point.x(), point.y()), config=self.default_config(node_type))
+            event.acceptProposedAction()
+            return
+        super().dropEvent(event)
+
+    @staticmethod
+    def default_config(node_type: str) -> dict:
+        if node_type == "folder":
+            return {
+                "storage": "Локально",
+                "action": "Копировать",
+                "path": "{working}",
+                "template_segments": [
+                    {"type": "variable", "value": "store"},
+                    {"type": "text", "value": " "},
+                    {"type": "variable", "value": "date"},
+                ],
+            }
+        if node_type == "except":
+            return {"groups": [{"id": "group-1", "name": "Группа 1", "keywords": []}]}
+        if node_type == "classifier":
+            return {
+                "categories": [
+                    {
+                        "id": "orders",
+                        "name": "Лист заказов",
+                        "mode": "all",
+                        "rules": [
+                            {"field": "page_format", "operator": "equals", "value": "A4"},
+                        ],
+                    },
+                    {
+                        "id": "stickers",
+                        "name": "Стикеры",
+                        "mode": "all",
+                        "rules": [
+                            {"field": "page_width_mm", "operator": "less_than", "value": "120"},
+                            {"field": "page_height_mm", "operator": "less_than", "value": "180"},
+                        ],
+                    },
+                ]
+            }
+        if node_type == "condition":
+            return {
+                "groups": [{
+                    "id": "group-1",
+                    "name": "Совпало",
+                    "mode": "all",
+                    "rules": [{"field": "file_name", "operator": "contains", "value": ""}],
+                }]
+            }
+        if node_type == "tag":
+            return {"tags": ["Новая метка"]}
+        if node_type == "batch":
+            return {"group_by": ["date", "marketplace", "store"]}
+        return {}
+
+    def add_node(self, node_type: str, position=None, *, key: str | None = None, config=None, locked=False, record=True):
+        self._counter += 1
+        key = key or f"{node_type}-{self._counter}"
+        node = PipelineNode(self, key, node_type, config, locked)
+        if position is None:
+            position = (350 + (self._counter % 4) * 210, 90 + (self._counter % 3) * 145)
+        node.setPos(self.snap(position[0]), self.snap(position[1]))
+        self.nodes[key] = node
         self.scene().addItem(node)
+        self.scene().clearSelection()
+        node.setSelected(True)
+        self.validate_graph()
+        if record:
+            self.record_history()
+        return node
+
+    def connect_nodes(self, source_key: str, port: str, target_key: str, *, record=True) -> bool:
+        source, target = self.nodes[source_key], self.nodes[target_key]
+        if source is target or target.node_type == "entry" or port not in source.outputs:
+            return False
+        if source.node_type == "folder" and source.config.get("storage") == "Яндекс Диск":
+            self.validation_changed.emit("Папка Яндекс Диска завершает ветку", True)
+            return False
+        if any(edge.source is source and edge.source_port == port and edge.target is target for edge in self.edges):
+            return False
+        edge = PipelineEdge(source, port, target)
+        self.edges.append(edge)
+        self.scene().addItem(edge)
+        self.pending_connection = None
+        self.validate_graph()
+        if record:
+            self.record_history()
+        return True
+
+    def begin_connection(self, source: PipelineNode, port: str, position=None) -> None:
+        if self.test_mode:
+            return
+        self.cancel_pending_connection()
+        self.pending_connection = (source, port)
+        self.pending_edge = QGraphicsPathItem()
+        self.pending_edge.setZValue(-1)
+        self.pending_edge.setPen(QPen(QColor("#7c8cff"), 2, Qt.PenStyle.DashLine))
+        self.scene().addItem(self.pending_edge)
+        self.update_pending_connection(position or source.output_scene_position(port))
+        self.validation_changed.emit(f"Протяните выход «{port}» к нужному узлу", False)
+
+    def update_pending_connection(self, position) -> None:
+        if not self.pending_connection or not self.pending_edge:
+            return
+        source, port = self.pending_connection
+        end = QPointF(self.snap(position.x()), self.snap(position.y()))
+        self.pending_edge.setPath(PipelineEdge.orthogonal_path(source.output_scene_position(port), end, source, None))
+
+    def finish_connection_at(self, position) -> None:
+        if not self.pending_connection:
+            return
+        source, port = self.pending_connection
+        targets = [item for item in self.scene().items(position) if isinstance(item, PipelineNode)]
+        self.cancel_pending_connection()
+        if targets:
+            self.connect_nodes(source.key, port, targets[0].key)
+        else:
+            self.validate_graph()
+
+    def cancel_pending_connection(self) -> None:
+        if self.pending_edge is not None:
+            self.scene().removeItem(self.pending_edge)
+        self.pending_edge = None
+        self.pending_connection = None
+
+    def finish_connection(self, target: PipelineNode) -> None:
+        if not self.pending_connection:
+            return
+        source, port = self.pending_connection
+        self.cancel_pending_connection()
+        self.connect_nodes(source.key, port, target.key)
+
+    def remove_selected(self) -> None:
+        selected = [item for item in self.scene().selectedItems() if isinstance(item, PipelineNode) and not item.locked]
+        for node in selected:
+            for edge in list(node.edges):
+                if edge in edge.source.edges:
+                    edge.source.edges.remove(edge)
+                if edge in edge.target.edges:
+                    edge.target.edges.remove(edge)
+                if edge in self.edges:
+                    self.edges.remove(edge)
+                self.scene().removeItem(edge)
+            self.nodes.pop(node.key, None)
+            self.scene().removeItem(node)
+        self.validate_graph()
+        if selected:
+            self.record_history()
+
+    def remove_edge(self, edge: PipelineEdge) -> None:
+        if edge in edge.source.edges:
+            edge.source.edges.remove(edge)
+        if edge in edge.target.edges:
+            edge.target.edges.remove(edge)
+        if edge in self.edges:
+            self.edges.remove(edge)
+        self.scene().removeItem(edge)
+
+    def prune_invalid_edges(self, node: PipelineNode) -> None:
+        for edge in list(self.edges):
+            if edge.source is node and edge.source_port not in node.outputs:
+                self.remove_edge(edge)
+
+    def graph_snapshot(self) -> dict:
+        nodes = tuple(sorted((node.key, node.node_type, round(node.pos().x(), 2), round(node.pos().y(), 2), copy.deepcopy(node.config), node.locked) for node in self.nodes.values()))
+        edges = tuple(sorted((edge.source.key, edge.source_port, edge.target.key) for edge in self.edges))
+        return {"nodes": copy.deepcopy(nodes), "edges": edges}
+
+    def record_history(self) -> None:
+        if self._restoring:
+            return
+        snapshot = self.graph_snapshot()
+        if self._history_index >= 0 and self._history[self._history_index] == snapshot:
+            return
+        self._history = self._history[:self._history_index + 1]
+        self._history.append(snapshot)
+        self._history_index = len(self._history) - 1
+
+    def undo(self) -> None:
+        if self._history_index <= 0:
+            return
+        self._history_index -= 1
+        self.restore_snapshot(self._history[self._history_index])
+
+    def redo(self) -> None:
+        if self._history_index >= len(self._history) - 1:
+            return
+        self._history_index += 1
+        self.restore_snapshot(self._history[self._history_index])
+
+    def restore_snapshot(self, snapshot: dict) -> None:
+        self._restoring = True
+        self.cancel_pending_connection()
+        self.scene().clear()
+        self.nodes = {}
+        self.edges = []
+        for key, node_type, x, y, config_items, locked in snapshot["nodes"]:
+            self.add_node(node_type, (x, y), key=key, config=copy.deepcopy(config_items), locked=locked, record=False)
+        for source, port, target in snapshot["edges"]:
+            self.connect_nodes(source, port, target, record=False)
+        self._restoring = False
+        self.validate_graph()
+        self.node_selected.emit(None)
+
+    def set_test_mode(self, enabled: bool) -> None:
+        self.cancel_pending_connection()
+        self.test_mode = enabled
+        self.test_visited = []
+        self.test_current = self.nodes.get("entry") if enabled else None
+        for node in self.nodes.values():
+            node.test_state = "current" if node is self.test_current else ""
+            node.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, not enabled and not node.locked)
+            node.update()
+        for edge in self.edges:
+            edge.test_active = False
+            edge.update_style()
+        if enabled:
+            self.test_overlay.show()
+            self.test_overlay.raise_()
+            self.test_result_ready.emit(None)
+            self.test_status_changed.emit("Тест: загрузите PDF-поставку")
+        else:
+            self.test_overlay.hide()
+            self.test_status_changed.emit("Схема проверена")
+            self.validate_graph()
+
+    def choose_test_pdf(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self, "Выберите файлы", "", "Все файлы (*)")
+        if paths:
+            self.run_test_paths(paths)
+
+    def choose_test_folder(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Выберите папку с PDF")
+        if path:
+            self.run_test_paths([path])
+
+    def run_test_paths(self, paths) -> None:
+        files = collect_pipeline_test_paths(paths)
+        if not files:
+            self.test_status_changed.emit("В выбранных данных нет файлов")
+            return
+        if len(files) == 1:
+            self.run_test_pdf(files[0])
+            return
+        results = [self.run_test_pdf(path, emit_result=False) for path in files]
+        batch = {
+            "kind": "batch",
+            "results": results,
+            "warnings": list(dict.fromkeys(item for result in results for item in result["warnings"])),
+        }
+        self.test_result_ready.emit(batch)
+        endpoints = sum(len(result["endpoints"]) for result in results)
+        self.test_status_changed.emit(f"Тест пачки завершён · файлов: {len(results)} · назначений: {endpoints}")
+
+    def run_test_pdf(self, path: str, *, emit_result: bool = True) -> dict:
+        source = Path(path)
+        if source.suffix.casefold() == ".pdf":
+            parsed = parse_delivery(path)
+            try:
+                with fitz.open(path) as document:
+                    pdf_text = "\n".join(page.get_text() for page in document)
+                    page_sizes = [(page.rect.width * 25.4 / 72, page.rect.height * 25.4 / 72) for page in document]
+            except Exception as error:
+                pdf_text = ""
+                page_sizes = []
+                parse_warning = str(error)
+            else:
+                parse_warning = ""
+        else:
+            parsed = ParsedDelivery(str(source), "Не определено", "Не определён", (), "Готово")
+            page_sizes = []
+            try:
+                pdf_text = source.read_text(encoding="utf-8") if source.suffix.casefold() in {".txt", ".csv", ".json", ".md"} else ""
+            except (OSError, UnicodeError):
+                pdf_text = ""
+            parse_warning = ""
+        article_text = " ".join(f"{item.article} {item.size} {item.location}" for item in parsed.articles)
+        searchable = " ".join((Path(path).name, parsed.store, parsed.marketplace, pdf_text, article_text)).lower()
+        now = datetime.now(timezone(timedelta(hours=3)))
+        entry_periods = self.nodes.get("entry").config.get("periods", DEFAULT_PIPELINE_PERIODS) if self.nodes.get("entry") else DEFAULT_PIPELINE_PERIODS
+        suffix = pipeline_period(now.hour, now.minute, entry_periods)
+        first_width, first_height = page_sizes[0] if page_sizes else (0.0, 0.0)
+        short_side, long_side = sorted((first_width, first_height))
+        page_format = "A4" if 195 <= short_side <= 220 and 280 <= long_side <= 310 else "Другой"
+        variables = {
+            "store": parsed.store,
+            "marketplace": parsed.marketplace,
+            "date": now.strftime("%d.%m"),
+            "month": ("Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь")[now.month - 1],
+            "period": suffix,
+            "suffix": suffix,
+            "delivery": Path(path).stem,
+            "file_name": Path(path).name,
+            "source_path": str(Path(path).parent),
+            "extension": Path(path).suffix.casefold(),
+            "text": pdf_text,
+            "page_width_mm": round(first_width, 1),
+            "page_height_mm": round(first_height, 1),
+            "page_format": page_format,
+            "page_sizes": page_sizes,
+            "category": "",
+            "tag": "",
+            "tags": [],
+        }
+        observed_context = copy.deepcopy(variables)
+        for node in self.nodes.values():
+            node.test_state = ""
+            node.update()
+        for edge in self.edges:
+            edge.test_active = False
+            edge.update_style()
+        warnings = [value for value in (parsed.error, parse_warning) if value]
+        steps: list[str] = []
+        endpoints: list[str] = []
+
+        def render_folder(node: PipelineNode, context: dict) -> str:
+            folder_context = dict(context)
+            folder_context["date"] = {
+                "DD-MM": now.strftime("%d-%m"),
+                "YYYY-MM-DD": now.strftime("%Y-%m-%d"),
+            }.get(node.config.get("date_format", "DD.MM"), now.strftime("%d.%m"))
+            base = str(node.config.get("path", ""))
+            for key, value in folder_context.items():
+                if isinstance(value, str):
+                    base = base.replace(f"{{{key}}}", value)
+            template, unresolved = render_pipeline_segments(node.config.get("template_segments", ()), folder_context)
+            result = "/".join(part.strip("/") for part in (base, template) if part).strip()
+            if str(node.config.get("path", "")).startswith("/"):
+                result = "/" + result
+            if "{" in result or unresolved:
+                names = ", ".join(PIPELINE_VARIABLES.get(item, item) for item in unresolved)
+                warnings.append(f"Не разрешены переменные пути: {names or result}")
+            return result or "Путь не задан"
+
+        def walk(node: PipelineNode, ancestry: tuple[str, ...], context: dict) -> None:
+            if node.key in ancestry:
+                warnings.append(f"Обнаружен цикл у узла «{node.title}»")
+                return
+            node.test_state = "visited"
+            node.update()
+            detail = node.title
+            if node.node_type == "folder":
+                detail = f"{node.title} · {node.config.get('action', 'Копировать')}: {render_folder(node, context)}"
+            elif node.node_type == "tag":
+                context["tags"] = list(dict.fromkeys([*context.get("tags", ()), *node.config.get("tags", ())]))
+                context["tag"] = ", ".join(context["tags"])
+                observed_context["tags"] = list(dict.fromkeys([*observed_context.get("tags", ()), *context["tags"]]))
+                observed_context["tag"] = ", ".join(observed_context["tags"])
+                detail = f"{node.title}: {context['tag'] or 'не задана'}"
+            elif node.node_type == "batch":
+                values = [str(context.get(key, "")) for key in node.config.get("group_by", ())]
+                detail = f"{node.title}: {' · '.join(item for item in values if item) or 'общая'}"
+            steps.append(detail)
+            outgoing = [edge for edge in self.edges if edge.source is node]
+            if node.node_type == "folder" and node.config.get("storage") == "Яндекс Диск":
+                endpoints.append(detail)
+                return
+            if node.node_type == "marketplace":
+                wanted = "WB" if parsed.marketplace.upper() == "WB" else "Ozon" if parsed.marketplace.lower() == "ozon" else "Не определено"
+                allowed_ports = {wanted}
+            elif node.node_type == "except":
+                matched = {
+                    group["id"] for group in node.config.get("groups", ())
+                    if any(str(keyword).strip().lower() in searchable for keyword in group.get("keywords", ()) if str(keyword).strip())
+                }
+                allowed_ports = matched or {"Остальное"}
+            elif node.node_type == "classifier":
+                matched = [item for item in node.config.get("categories", ()) if evaluate_pipeline_rule(item, context)]
+                allowed_ports = {item["id"] for item in matched} or {"Не определено"}
+                context["category"] = ", ".join(item["name"] for item in matched)
+                observed_context["category"] = context["category"] or "Не определено"
+            elif node.node_type == "condition":
+                matched = [item for item in node.config.get("groups", ()) if evaluate_pipeline_rule(item, context)]
+                allowed_ports = {item["id"] for item in matched} or {"Остальное"}
+            else:
+                allowed_ports = {edge.source_port for edge in outgoing}
+            selected_edges = [edge for edge in outgoing if edge.source_port in allowed_ports]
+            if not selected_edges:
+                endpoints.append(detail)
+                if outgoing:
+                    warnings.append(f"Для узла «{node.title}» не найден подходящий выход")
+                return
+            for edge in selected_edges:
+                edge.test_active = True
+                edge.update_style()
+                walk(edge.target, ancestry + (node.key,), copy.deepcopy(context))
+
+        entry = self.nodes.get("entry")
+        if entry:
+            walk(entry, (), variables)
+        self.test_overlay.hide()
+        unique_warnings = list(dict.fromkeys(warnings))
+        result = {
+            "kind": "file",
+            "path": path,
+            "parsed": parsed,
+            "context": observed_context,
+            "steps": steps,
+            "endpoints": list(dict.fromkeys(endpoints)),
+            "warnings": unique_warnings,
+        }
+        self.test_current = None
+        if emit_result:
+            self.test_result_ready.emit(result)
+            self.test_status_changed.emit(f"Тест завершён · веток: {max(1, len(result['endpoints']))} · предупреждений: {len(unique_warnings)}")
+        return result
+
+    def test_select_node(self, node: PipelineNode) -> None:
+        if not self.test_mode or not self.test_current:
+            return
+        possible = [edge for edge in self.edges if edge.source is self.test_current and edge.target is node]
+        if not possible:
+            self.test_status_changed.emit("Этот узел не является следующим в выбранном маршруте")
+            return
+        edge = possible[0]
+        self.test_current.test_state = "visited"
+        self.test_current.update()
+        self.test_visited.append(self.test_current)
+        edge.test_active = True
+        edge.update_style()
+        self.test_current = node
+        node.test_state = "current"
+        node.update()
+        outgoing = [item for item in self.edges if item.source is node]
+        route = " → ".join(item.title for item in self.test_visited + [node])
+        if outgoing:
+            self.test_status_changed.emit(f"Тест: {route}. Выберите следующий узел")
+        else:
+            self.test_status_changed.emit(f"Маршрут завершён: {route}")
+
+    def _selection_changed(self) -> None:
+        selected = [item for item in self.scene().selectedItems() if isinstance(item, PipelineNode)]
+        self.node_selected.emit(selected[0] if selected else None)
+
+    def validate_graph(self) -> None:
+        for node in self.nodes.values():
+            node.invalid = False
+        errors = []
+        for source in self.nodes.values():
+            outgoing = [edge for edge in self.edges if edge.source is source]
+            for port in source.outputs:
+                port_edges = [edge for edge in outgoing if edge.source_port == port]
+                moving = [edge.target for edge in port_edges if edge.target.node_type == "folder" and edge.target.config.get("action") == "Переместить"]
+                if len(port_edges) <= 1:
+                    continue
+                if moving:
+                    moving[0].invalid = True
+                    errors.append("Перемещение нельзя использовать в параллельной ветке")
+            if source.node_type == "folder" and source.config.get("storage") == "Яндекс Диск" and outgoing:
+                source.invalid = True
+                errors.append("Яндекс Диск должен завершать ветку")
+        for node in self.nodes.values():
+            if node.node_type in {"marketplace", "except", "classifier", "condition"}:
+                connected = {edge.source_port for edge in self.edges if edge.source is node}
+                if any(port not in connected for port in node.outputs):
+                    node.invalid = True
+                    errors.append(f"Не все выходы узла «{node.title}» подключены")
+            if node.node_type == "folder" and not node.config.get("path"):
+                node.invalid = True
+                errors.append("У папки не задан основной путь")
+            node.update()
+        message = errors[0] if errors else "Схема проверена"
+        self.validation_changed.emit(message, bool(errors))
+
+
+PIPELINE_PROFILES = (
+    {
+        "key": "resize",
+        "title": "Resize и передача",
+        "assignments": ("Никита · Футболки", "Алекс · PNG"),
+        "nodes": (
+            ("entry", "entry", 35, 270, {}),
+            ("market", "marketplace", 260, 230, {}),
+            ("wb", "folder", 520, 70, {"storage": "Локально", "action": "Копировать", "path": "{working}/WB", "template": "{store} {suffix} {date}"}),
+            ("ozon", "folder", 520, 245, {"storage": "Локально", "action": "Копировать", "path": "{working}/Ozon", "template": "{store} {date}"}),
+            ("review", "manual", 520, 440, {"input_path": "Ручная проверка"}),
+            ("articles", "articles", 775, 175, {}),
+            ("resizer", "resizer", 1000, 175, {"preset": "Параметр назначения"}),
+            ("result", "folder", 1220, 175, {"storage": "Яндекс Диск", "action": "Копировать", "path": "{result_route}", "template": "{store} {date}"}),
+        ),
+        "edges": (("entry", "PDF", "market"), ("market", "WB", "wb"), ("market", "Ozon", "ozon"), ("market", "Не определено", "review"), ("wb", "Далее", "articles"), ("ozon", "Далее", "articles"), ("articles", "Далее", "resizer"), ("resizer", "Далее", "result")),
+    },
+    {
+        "key": "manual",
+        "title": "Ручная раскладка",
+        "assignments": ("Никита · Кружки", "Kristabell · PDF/TIFF"),
+        "nodes": (
+            ("entry", "entry", 45, 245, {}),
+            ("articles", "articles", 290, 245, {}),
+            ("except", "except", 525, 220, {"groups": ({"id": "group-1", "name": "Кружки", "keywords": ("кружка", "кружки")},)}),
+            ("manual", "manual", 790, 90, {"input_path": "{manual_input}"}),
+            ("resizer", "resizer", 790, 340, {"preset": "Параметр назначения"}),
+            ("manual_result", "folder", 1050, 90, {"storage": "Локально", "action": "Копировать", "path": "{manual_ready}", "template": "{store} {date}"}),
+            ("resize_result", "folder", 1050, 340, {"storage": "Яндекс Диск", "action": "Копировать", "path": "{result_route}", "template": "{date}"}),
+        ),
+        "edges": (("entry", "PDF", "articles"), ("articles", "Далее", "except"), ("except", "group-1", "manual"), ("except", "Остальное", "resizer"), ("manual", "Далее", "manual_result"), ("resizer", "Далее", "resize_result")),
+    },
+    {
+        "key": "direct",
+        "title": "Сразу на диск",
+        "assignments": ("DStrend · Готовые PNG",),
+        "nodes": (
+            ("entry", "entry", 90, 245, {}),
+            ("source", "folder", 330, 245, {"storage": "Локально", "action": "Копировать", "path": "{working}", "template": "{store} {date}"}),
+            ("articles", "articles", 570, 245, {}),
+            ("result", "folder", 810, 245, {"storage": "Яндекс Диск", "action": "Копировать", "path": "{result_route}", "template": "{store} {date}"}),
+        ),
+        "edges": (("entry", "PDF", "source"), ("source", "Далее", "articles"), ("articles", "Далее", "result")),
+    },
+    {
+        "key": "sorting",
+        "title": "Сортировка файлов",
+        "assignments": ("Универсальная заготовка",),
+        "nodes": (
+            ("entry", "entry", 32, 256, {}),
+            ("classifier", "classifier", 256, 208, PipelineCanvas.default_config("classifier")),
+            ("market", "marketplace", 512, 48, {}),
+            ("sticker_tag", "tag", 512, 304, {"tags": ["Стикеры"]}),
+            ("review", "manual", 512, 496, {"input_path": "Ручная проверка"}),
+            ("wb_batch", "batch", 752, 0, {"group_by": ["date", "period", "store"]}),
+            ("ozon_batch", "batch", 752, 144, {"group_by": ["date", "period", "store"]}),
+            ("market_review", "manual", 752, 288, {"input_path": "Ручная проверка"}),
+            ("wb_folder", "folder", 992, 0, {"storage": "Локально", "action": "Копировать", "path": "{working}/WB", "template": "{store} {date}"}),
+            ("ozon_folder", "folder", 992, 128, {"storage": "Локально", "action": "Копировать", "path": "{working}/Ozon", "template": "{store} {date}"}),
+            ("ozon_archive", "folder", 992, 256, {"storage": "Яндекс Диск", "action": "Копировать", "path": "/Листы подбора", "template": "{month}/{marketplace} {period} {date}"}),
+            ("stickers_folder", "folder", 752, 432, {"storage": "Локально", "action": "Копировать", "path": "{working}/Кардсон", "template": "{date}/{file_name}"}),
+        ),
+        "edges": (
+            ("entry", "PDF", "classifier"),
+            ("classifier", "orders", "market"),
+            ("classifier", "stickers", "sticker_tag"),
+            ("classifier", "Не определено", "review"),
+            ("market", "WB", "wb_batch"),
+            ("market", "Ozon", "ozon_batch"),
+            ("market", "Не определено", "market_review"),
+            ("wb_batch", "Далее", "wb_folder"),
+            ("ozon_batch", "Далее", "ozon_folder"),
+            ("ozon_batch", "Далее", "ozon_archive"),
+            ("sticker_tag", "Далее", "stickers_folder"),
+        ),
+    },
+)
 
 
 class PipelineLayoutPage(QWidget):
+    NODE_LABELS = {
+        "classifier": "Классификатор",
+        "condition": "Условие",
+        "tag": "Метка",
+        "batch": "Сборка партии",
+        "folder": "Папка",
+        "except": "Кроме",
+        "marketplace": "WB / Ozon",
+        "articles": "RexArticles",
+        "resizer": "RexResizer",
+        "manual": "Ручная работа",
+    }
+
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.profiles = copy.deepcopy(list(PIPELINE_PROFILES))
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 18)
         root.setSpacing(10)
         header = QHBoxLayout()
-        title_box = QVBoxLayout()
-        title_box.addWidget(label("Макет конвейера", "pageTitle"))
-        header.addLayout(title_box)
+        header.addWidget(label("Макет конвейера", "pageTitle"))
         header.addStretch()
-        header.addWidget(button("Сохранить макет", "primaryButton"))
+        self.validation = label("Схема проверена", "connectedChip")
+        header.addWidget(self.validation)
+        duplicate = button("Дублировать", "secondaryButton")
+        duplicate.clicked.connect(self.duplicate_current_profile)
+        header.addWidget(duplicate)
+        save = button("Сохранить макет", "primaryButton")
+        save.clicked.connect(lambda: QMessageBox.information(self, "Макет", "Сохранение профилей будет подключено позже."))
+        header.addWidget(save)
         root.addLayout(header)
+
         body = QHBoxLayout()
         body.setSpacing(12)
-        palette = QFrame()
-        palette.setObjectName("panel")
-        palette.setFixedWidth(190)
-        palette_layout = QVBoxLayout(palette)
-        palette_layout.addWidget(label("Узлы", "sectionTitle"))
-        palette_layout.addWidget(label("Перетащите нужный блок на холст", "muted"))
-        for title in ("PDF поставки", "RexArticles", "RexResizer", "Папка", "Яндекс Диск", "Условие"):
-            palette_layout.addWidget(button(f"＋  {title}", "nodePaletteButton"))
-        palette_layout.addStretch()
-        body.addWidget(palette)
-        body.addWidget(PipelineCanvas(), 1)
+        sidebar = QFrame()
+        sidebar.setObjectName("panel")
+        sidebar.setFixedWidth(235)
+        sidebar_layout = QVBoxLayout(sidebar)
+        sidebar_layout.setContentsMargins(12, 12, 12, 12)
+        sidebar_layout.addWidget(label("Профили", "sectionTitle"))
+        self.profile_list = QListWidget()
+        self.profile_list.setObjectName("pipelineProfileList")
+        for profile in self.profiles:
+            item = QListWidgetItem(f"{profile['title']}   ·   {len(profile['assignments'])}")
+            item.setData(Qt.ItemDataRole.UserRole, profile["key"])
+            self.profile_list.addItem(item)
+        sidebar_layout.addWidget(self.profile_list, 1)
+        rename_profile = button("Переименовать", "ghostButton")
+        rename_profile.clicked.connect(lambda: self.rename_current_profile())
+        sidebar_layout.addWidget(rename_profile)
+        new_profile = button("＋  Новый профиль", "secondaryButton")
+        new_profile.clicked.connect(lambda: self.create_empty_profile())
+        sidebar_layout.addWidget(new_profile)
+        sidebar_layout.addSpacing(8)
+        sidebar_layout.addWidget(label("Назначения", "sectionTitle"))
+        self.assignment_list = QListWidget()
+        self.assignment_list.setObjectName("pipelineAssignmentList")
+        self.assignment_list.setMaximumHeight(180)
+        sidebar_layout.addWidget(self.assignment_list)
+        add_assignment = button("＋  Добавить назначение", "ghostButton")
+        add_assignment.clicked.connect(lambda: self.add_assignment())
+        sidebar_layout.addWidget(add_assignment)
+        body.addWidget(sidebar)
+
+        center = QVBoxLayout()
+        center.setSpacing(8)
+        tools = QFrame()
+        tools.setObjectName("articlesToolbar")
+        tools_layout = QVBoxLayout(tools)
+        tools_layout.setContentsMargins(9, 7, 9, 7)
+        action_row = QHBoxLayout()
+        action_row.addWidget(label("Перетащите узел на холст", "muted"))
+        action_row.addStretch()
+        undo_button = button("↶", "compactButton")
+        undo_button.setToolTip("Отменить · Ctrl+Z")
+        undo_button.clicked.connect(lambda: self.current_canvas().undo())
+        action_row.addWidget(undo_button)
+        redo_button = button("↷", "compactButton")
+        redo_button.setToolTip("Вернуть · Ctrl+Shift+Z")
+        redo_button.clicked.connect(lambda: self.current_canvas().redo())
+        action_row.addWidget(redo_button)
+        remove_node = button("Удалить", "ghostButton")
+        remove_node.clicked.connect(lambda: self.current_canvas().remove_selected())
+        action_row.addWidget(remove_node)
+        self.test_button = button("▶ Тест пути", "secondaryButton")
+        self.test_button.setCheckable(True)
+        self.test_button.clicked.connect(self.toggle_test_mode)
+        action_row.addWidget(self.test_button)
+        tools_layout.addLayout(action_row)
+        self.node_palette = PipelineNodePalette(self.NODE_LABELS)
+        tools_layout.addWidget(self.node_palette)
+        center.addWidget(tools)
+        self.canvas_stack = QStackedWidget()
+        self.canvases: dict[str, PipelineCanvas] = {}
+        for profile in self.profiles:
+            canvas = PipelineCanvas(profile)
+            canvas.node_selected.connect(self.show_node_properties)
+            canvas.validation_changed.connect(self.show_validation)
+            canvas.test_status_changed.connect(self.show_test_status)
+            canvas.test_result_ready.connect(self.show_test_result)
+            self.canvases[profile["key"]] = canvas
+            self.canvas_stack.addWidget(canvas)
+        center.addWidget(self.canvas_stack, 1)
+        body.addLayout(center, 1)
+
         properties = QFrame()
         properties.setObjectName("panel")
-        properties.setFixedWidth(240)
+        properties.setFixedWidth(330)
         properties_layout = QVBoxLayout(properties)
-        properties_layout.addWidget(label("Параметры узла", "sectionTitle"))
-        properties_layout.addWidget(label("Выберите узел на холсте", "muted"))
-        properties_layout.addSpacing(12)
-        properties_layout.addWidget(label("МАРШРУТ", "eyebrow"))
-        properties_layout.addWidget(QLineEdit("/Поставки/{store}/{date}"))
-        properties_layout.addWidget(label("УСЛОВИЕ", "eyebrow"))
-        condition = QComboBox()
-        condition.addItems(("Магазин", "Тип файла", "Маркетплейс", "Результат"))
-        properties_layout.addWidget(condition)
-        properties_layout.addStretch()
+        properties_layout.setContentsMargins(14, 14, 14, 14)
+        properties_layout.addWidget(label("Параметры", "sectionTitle"))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        self.properties_content = QWidget()
+        self.properties_content.setObjectName("pipelineProperties")
+        self.properties_layout = QVBoxLayout(self.properties_content)
+        self.properties_layout.setContentsMargins(0, 8, 4, 0)
+        scroll.setWidget(self.properties_content)
+        properties_layout.addWidget(scroll, 1)
         body.addWidget(properties)
         root.addLayout(body, 1)
+
+        self.profile_list.currentItemChanged.connect(self.select_profile)
+        self.profile_list.itemDoubleClicked.connect(lambda _item: self.rename_current_profile())
+        self.assignment_list.currentItemChanged.connect(self.show_assignment)
+        self.delete_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), self)
+        self.delete_shortcut.activated.connect(lambda: self.current_canvas().remove_selected())
+        self.undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
+        self.undo_shortcut.activated.connect(lambda: self.current_canvas().undo())
+        self.redo_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+        self.redo_shortcut.activated.connect(lambda: self.current_canvas().redo())
+        self.profile_list.setCurrentRow(0)
+
+    def current_canvas(self) -> PipelineCanvas:
+        return self.canvas_stack.currentWidget()
+
+    def _unique_profile_key(self, prefix: str) -> str:
+        used = {profile["key"] for profile in self.profiles}
+        number = 1
+        key = prefix
+        while key in used:
+            number += 1
+            key = f"{prefix}-{number}"
+        return key
+
+    def _register_profile(self, profile: dict) -> None:
+        self.profiles.append(profile)
+        canvas = PipelineCanvas(profile)
+        canvas.node_selected.connect(self.show_node_properties)
+        canvas.validation_changed.connect(self.show_validation)
+        canvas.test_status_changed.connect(self.show_test_status)
+        canvas.test_result_ready.connect(self.show_test_result)
+        self.canvases[profile["key"]] = canvas
+        self.canvas_stack.addWidget(canvas)
+        item = QListWidgetItem(f"{profile['title']}   ·   {len(profile['assignments'])}")
+        item.setData(Qt.ItemDataRole.UserRole, profile["key"])
+        self.profile_list.addItem(item)
+        self.profile_list.setCurrentItem(item)
+
+    def duplicate_current_profile(self) -> None:
+        current = self.profile_list.currentItem()
+        if not current:
+            return
+        source_key = str(current.data(Qt.ItemDataRole.UserRole))
+        source_profile = next(profile for profile in self.profiles if profile["key"] == source_key)
+        snapshot = self.canvases[source_key].graph_snapshot()
+        key = self._unique_profile_key(f"{source_key}-copy")
+        profile = {
+            "key": key,
+            "title": f"{source_profile['title']} — копия",
+            "assignments": tuple(source_profile.get("assignments", ())),
+            "nodes": tuple((node_key, node_type, x, y, copy.deepcopy(config)) for node_key, node_type, x, y, config, _locked in snapshot["nodes"]),
+            "edges": tuple(snapshot["edges"]),
+        }
+        self._register_profile(profile)
+
+    def create_empty_profile(self, title: str | None = None) -> None:
+        if title is None:
+            title, accepted = QInputDialog.getText(self, "Новый профиль", "Название профиля", text="Новый профиль")
+            if not accepted:
+                return
+        title = str(title).strip()
+        if not title:
+            return
+        key = self._unique_profile_key("profile")
+        self._register_profile({
+            "key": key,
+            "title": title,
+            "assignments": (),
+            "nodes": (("entry", "entry", 48, 192, {}),),
+            "edges": (),
+        })
+
+    def rename_current_profile(self, title: str | None = None) -> None:
+        current = self.profile_list.currentItem()
+        if not current:
+            return
+        key = str(current.data(Qt.ItemDataRole.UserRole))
+        profile = next(item for item in self.profiles if item["key"] == key)
+        if title is None:
+            title, accepted = QInputDialog.getText(self, "Переименовать профиль", "Название профиля", text=profile["title"])
+            if not accepted:
+                return
+        title = str(title).strip()
+        if not title:
+            return
+        profile["title"] = title
+        current.setText(f"{title}   ·   {len(profile.get('assignments', ()))}")
+
+    def add_assignment(self, value: str | None = None) -> None:
+        current = self.profile_list.currentItem()
+        if not current:
+            return
+        if value is None:
+            value, accepted = QInputDialog.getText(self, "Назначение профиля", "Магазин, категория или вид работы")
+            if not accepted:
+                return
+        value = str(value).strip()
+        if not value:
+            return
+        key = str(current.data(Qt.ItemDataRole.UserRole))
+        profile = next(item for item in self.profiles if item["key"] == key)
+        assignments = list(profile.get("assignments", ()))
+        if value in assignments:
+            return
+        assignments.append(value)
+        profile["assignments"] = tuple(assignments)
+        self.assignment_list.addItem(value)
+        current.setText(f"{profile['title']}   ·   {len(assignments)}")
+
+    def select_profile(self, current, _previous=None) -> None:
+        if not current:
+            return
+        key = current.data(Qt.ItemDataRole.UserRole)
+        if self.test_button.isChecked():
+            self.test_button.setChecked(False)
+            for item in self.canvases.values():
+                item.set_test_mode(False)
+            self.test_button.setText("▶ Тест пути")
+        canvas = self.canvases[key]
+        self.canvas_stack.setCurrentWidget(canvas)
+        profile = next(item for item in self.profiles if item["key"] == key)
+        self.assignment_list.blockSignals(True)
+        self.assignment_list.clear()
+        self.assignment_list.addItems(profile["assignments"])
+        self.assignment_list.blockSignals(False)
+        entry = canvas.nodes.get("entry")
+        canvas.scene().clearSelection()
+        if entry:
+            entry.setSelected(True)
+        canvas.validate_graph()
+        if canvas.isVisible():
+            canvas.center_content()
+        else:
+            canvas._needs_initial_center = True
+
+    def toggle_test_mode(self, enabled: bool) -> None:
+        self.test_button.setText("■ Завершить тест" if enabled else "▶ Тест пути")
+        self.node_palette.setEnabled(not enabled)
+        self.current_canvas().set_test_mode(enabled)
+        if not enabled:
+            entry = self.current_canvas().nodes.get("entry")
+            self.show_node_properties(entry)
+
+    def show_test_status(self, message: str) -> None:
+        self.validation.setObjectName("testChip" if self.test_button.isChecked() else "connectedChip")
+        self.validation.setText(message)
+        self.validation.style().unpolish(self.validation)
+        self.validation.style().polish(self.validation)
+
+    def show_validation(self, message: str, error: bool) -> None:
+        self.validation.setObjectName("warningChip" if error else "connectedChip")
+        self.validation.setText(message)
+        self.validation.style().unpolish(self.validation)
+        self.validation.style().polish(self.validation)
+
+    def show_node_properties(self, node) -> None:
+        clear_layout(self.properties_layout)
+        if node is None:
+            self.properties_layout.addWidget(label("Выберите узел на холсте", "muted"))
+            self.properties_layout.addStretch()
+            return
+        self.assignment_list.clearSelection()
+        self.properties_layout.addWidget(label(node.title, "detailTitle"))
+        self.properties_layout.addWidget(label("Обязательный вход профиля" if node.locked else "Настройки выбранного узла", "muted"))
+        if node.node_type == "entry":
+            self.properties_layout.addSpacing(8)
+            self.properties_layout.addWidget(label("ДОСТУПНЫЕ ПЕРЕМЕННЫЕ", "eyebrow"))
+            self.properties_layout.addWidget(label(" · ".join(PIPELINE_VARIABLES.values()), "detailValue"))
+            self._period_properties(node)
+        elif node.node_type == "classifier":
+            self._rule_collection_properties(node, "categories", "КАТЕГОРИИ", "Добавить категорию")
+        elif node.node_type == "condition":
+            self._rule_collection_properties(node, "groups", "ВЕТКИ УСЛОВИЙ", "Добавить ветку")
+        elif node.node_type == "tag":
+            self.properties_layout.addWidget(label("МЕТКИ", "eyebrow"))
+            tags = QLineEdit(", ".join(node.config.get("tags", ())))
+            tags.setPlaceholderText("Кардсон, срочно")
+            tags.editingFinished.connect(lambda: self._set_node_value(node, "tags", [item.strip() for item in tags.text().split(",") if item.strip()]))
+            self.properties_layout.addWidget(tags)
+            self.properties_layout.addWidget(label("Метки доступны следующим условиям и шаблонам пути.", "muted"))
+        elif node.node_type == "batch":
+            self.properties_layout.addWidget(label("ГРУППИРОВАТЬ ПО", "eyebrow"))
+            for key in ("date", "period", "marketplace", "store", "category", "tag"):
+                check = QCheckBox(PIPELINE_VARIABLES[key])
+                check.setChecked(key in node.config.get("group_by", ()))
+                check.stateChanged.connect(lambda _state, field=key, widget=check: self._toggle_batch_field(node, field, widget.isChecked()))
+                self.properties_layout.addWidget(check)
+            self.properties_layout.addWidget(label("Файлы с одинаковыми значениями образуют одну партию.", "muted"))
+        elif node.node_type == "folder":
+            self._folder_properties(node)
+        elif node.node_type == "except":
+            self._except_properties(node)
+        elif node.node_type == "marketplace":
+            self.properties_layout.addWidget(label("Значение получает Parser", "muted"))
+            self.properties_layout.addWidget(label("WB · Ozon · Не определено", "tag"))
+        elif node.node_type == "resizer":
+            self.properties_layout.addWidget(label("ПРЕСЕТ", "eyebrow"))
+            preset = QComboBox()
+            preset.addItems(("Параметр назначения", "Футболки", "Кепки", "Пользовательский"))
+            preset.setCurrentText(node.config.get("preset", "Параметр назначения"))
+            preset.currentTextChanged.connect(lambda value: self._set_node_value(node, "preset", value))
+            self.properties_layout.addWidget(preset)
+        elif node.node_type == "manual":
+            self._path_property(node, "ПАПКА ДЛЯ РУЧНОЙ РАБОТЫ", "input_path", "{manual_input}", browse=True)
+            self._path_property(node, "ПАПКА ГОТОВЫХ РАСКЛАДОК", "ready_path", "{manual_ready}", browse=True)
+            self.properties_layout.addWidget(label("Photoshop не запускается. Пути только фиксируются в профиле.", "muted"))
+        else:
+            self.properties_layout.addWidget(label("Принимает PDF и возвращает папку найденных принтов.", "muted"))
+        self.properties_layout.addStretch()
+
+    def _folder_properties(self, node: PipelineNode) -> None:
+        self.properties_layout.addWidget(label("ХРАНИЛИЩЕ", "eyebrow"))
+        storage = QComboBox()
+        storage.addItems(("Локально", "Яндекс Диск"))
+        storage.setCurrentText(node.config.get("storage", "Локально"))
+        storage.currentTextChanged.connect(lambda value: self._set_node_value(node, "storage", value))
+        self.properties_layout.addWidget(storage)
+        self.properties_layout.addWidget(label("ДЕЙСТВИЕ", "eyebrow"))
+        action = QComboBox()
+        action.addItems(("Копировать", "Переместить"))
+        action.setCurrentText(node.config.get("action", "Копировать"))
+        action.currentTextChanged.connect(lambda value: self._set_node_value(node, "action", value))
+        self.properties_layout.addWidget(action)
+        self._path_property(node, "ОСНОВНОЙ ПУТЬ", "path", "{working}", browse=True)
+        self._template_property(node)
+        self.properties_layout.addWidget(label("ФОРМАТ ДАТЫ", "eyebrow"))
+        date_format = QComboBox()
+        date_format.addItems(("DD.MM", "DD-MM", "YYYY-MM-DD"))
+        date_format.setCurrentText(node.config.get("date_format", "DD.MM"))
+        date_format.currentTextChanged.connect(lambda value: self._set_node_value(node, "date_format", value))
+        self.properties_layout.addWidget(date_format)
+        self.properties_layout.addWidget(label("СУФФИКСЫ · МОСКВА UTC+3", "eyebrow"))
+        self.properties_layout.addWidget(label("Период берётся из настроек узла «Вход файлов».", "detailValue"))
+        self.properties_layout.addWidget(label("Существующая папка используется повторно", "muted"))
+
+    def _period_properties(self, node: PipelineNode) -> None:
+        self.properties_layout.addWidget(label("ПЕРИОДЫ · МОСКВА UTC+3", "eyebrow"))
+        periods = node.config.get("periods") or copy.deepcopy(list(DEFAULT_PIPELINE_PERIODS))
+        for index, period in enumerate(periods):
+            card = QFrame()
+            card.setObjectName("pipelineRuleCard")
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(8, 7, 8, 7)
+            name_row = QHBoxLayout()
+            name = QLineEdit(str(period.get("name", "Период")))
+            name.editingFinished.connect(lambda i=index, widget=name: self._update_period(node, i, "name", widget.text()))
+            name_row.addWidget(name, 1)
+            remove = button("×", "dangerCompactButton")
+            remove.clicked.connect(lambda _checked=False, i=index: self._remove_period(node, i))
+            name_row.addWidget(remove)
+            card_layout.addLayout(name_row)
+            times = QHBoxLayout()
+            start = QLineEdit(str(period.get("start", "00:00")))
+            start.setPlaceholderText("00:00")
+            start.editingFinished.connect(lambda i=index, widget=start: self._update_period(node, i, "start", widget.text()))
+            times.addWidget(start)
+            times.addWidget(label("—", "muted"))
+            end = QLineEdit(str(period.get("end", "24:00")))
+            end.setPlaceholderText("24:00")
+            end.editingFinished.connect(lambda i=index, widget=end: self._update_period(node, i, "end", widget.text()))
+            times.addWidget(end)
+            card_layout.addLayout(times)
+            self.properties_layout.addWidget(card)
+        add_period = button("＋ Добавить период", "secondaryButton")
+        add_period.clicked.connect(lambda: self._add_period(node))
+        self.properties_layout.addWidget(add_period)
+
+    def _update_period(self, node: PipelineNode, index: int, key: str, value: str) -> None:
+        periods = copy.deepcopy(list(node.config.get("periods") or DEFAULT_PIPELINE_PERIODS))
+        if index >= len(periods):
+            return
+        periods[index][key] = value.strip()
+        self._set_node_value(node, "periods", periods)
+
+    def _add_period(self, node: PipelineNode) -> None:
+        periods = copy.deepcopy(list(node.config.get("periods") or DEFAULT_PIPELINE_PERIODS))
+        periods.append({"name": f"Период {len(periods) + 1}", "start": "00:00", "end": "24:00"})
+        self._set_node_value(node, "periods", periods)
+        self.show_node_properties(node)
+
+    def _remove_period(self, node: PipelineNode, index: int) -> None:
+        periods = copy.deepcopy(list(node.config.get("periods") or DEFAULT_PIPELINE_PERIODS))
+        if index < len(periods):
+            periods.pop(index)
+            self._set_node_value(node, "periods", periods)
+            self.show_node_properties(node)
+
+    def _path_property(self, node, title: str, key: str, default: str, browse: bool = False) -> None:
+        self.properties_layout.addWidget(label(title, "eyebrow"))
+        field = QLineEdit(humanize_pipeline_path(node.config.get(key, default)))
+        field.editingFinished.connect(lambda: self._set_node_value(node, key, internalize_pipeline_path(field.text())))
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(field, 1)
+        if browse:
+            browse_button = button("…", "compactButton")
+            browse_button.clicked.connect(lambda: self._browse_node_path(node, key, field))
+            row.addWidget(browse_button)
+        self.properties_layout.addLayout(row)
+
+    def _template_property(self, node: PipelineNode) -> None:
+        self.properties_layout.addWidget(label("ШАБЛОН ПОДПАПКИ", "eyebrow"))
+        editor = PipelineTemplateEditor(node.config.get("template_segments", ()))
+        self.properties_layout.addWidget(editor)
+        example = {
+            "date": "05.10", "month": "Октябрь", "period": "День", "store": "Никита",
+            "marketplace": "Ozon", "category": "Стикеры", "tag": "Кардсон",
+            "file_name": "поставка.pdf", "delivery": "Поставка 05.10", "suffix": "День",
+        }
+        rendered, _unresolved = render_pipeline_segments(node.config.get("template_segments", ()), example)
+        preview = label(rendered or "Подпапка не создаётся", "detailValue")
+        preview.setObjectName("pipelineTemplatePreview")
+        self.properties_layout.addWidget(preview)
+
+        def update_template(segments) -> None:
+            self._set_node_value(node, "template_segments", segments)
+            current, _missing = render_pipeline_segments(segments, example)
+            preview.setText(current or "Подпапка не создаётся")
+
+        editor.segments_changed.connect(update_template)
+
+    def _rule_collection_properties(self, node: PipelineNode, key: str, title: str, add_title: str) -> None:
+        self.properties_layout.addWidget(label(title, "eyebrow"))
+        collection = node.config.get(key, ())
+        for group_index, group in enumerate(collection):
+            card = QFrame()
+            card.setObjectName("pipelineRuleCard")
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(9, 8, 9, 8)
+            name_row = QHBoxLayout()
+            name = QLineEdit(str(group.get("name", f"Ветка {group_index + 1}")))
+            name.editingFinished.connect(lambda index=group_index, widget=name: self._update_rule_group(node, key, index, "name", widget.text()))
+            name_row.addWidget(name, 1)
+            remove_group = button("×", "dangerCompactButton")
+            remove_group.clicked.connect(lambda _checked=False, index=group_index: self._remove_rule_group(node, key, index))
+            name_row.addWidget(remove_group)
+            card_layout.addLayout(name_row)
+            mode = QComboBox()
+            mode.addItem("Все правила (И)", "all")
+            mode.addItem("Любое правило (ИЛИ)", "any")
+            mode.setCurrentIndex(max(0, mode.findData(group.get("mode", "all"))))
+            mode.currentIndexChanged.connect(lambda _index, group_index=group_index, widget=mode: self._update_rule_group(node, key, group_index, "mode", widget.currentData()))
+            card_layout.addWidget(mode)
+            for rule_index, rule in enumerate(group.get("rules", ())):
+                rule_row = QHBoxLayout()
+                field = QComboBox()
+                for field_key, field_title in PIPELINE_FIELDS.items():
+                    field.addItem(field_title, field_key)
+                field.setCurrentIndex(max(0, field.findData(rule.get("field", "file_name"))))
+                field.currentIndexChanged.connect(lambda _index, gi=group_index, ri=rule_index, widget=field: self._update_rule(node, key, gi, ri, "field", widget.currentData()))
+                rule_row.addWidget(field, 2)
+                operator = QComboBox()
+                for operator_key, operator_title in PIPELINE_OPERATORS.items():
+                    operator.addItem(operator_title, operator_key)
+                operator.setCurrentIndex(max(0, operator.findData(rule.get("operator", "contains"))))
+                operator.currentIndexChanged.connect(lambda _index, gi=group_index, ri=rule_index, widget=operator: self._update_rule(node, key, gi, ri, "operator", widget.currentData()))
+                rule_row.addWidget(operator, 1)
+                card_layout.addLayout(rule_row)
+                value_row = QHBoxLayout()
+                value = QLineEdit(str(rule.get("value", "")))
+                value.setPlaceholderText("Значение")
+                value.editingFinished.connect(lambda gi=group_index, ri=rule_index, widget=value: self._update_rule(node, key, gi, ri, "value", widget.text()))
+                value_row.addWidget(value, 1)
+                remove_rule = button("−", "dangerCompactButton")
+                remove_rule.clicked.connect(lambda _checked=False, gi=group_index, ri=rule_index: self._remove_rule(node, key, gi, ri))
+                value_row.addWidget(remove_rule)
+                card_layout.addLayout(value_row)
+            add_rule = button("＋ Правило", "ghostButton")
+            add_rule.clicked.connect(lambda _checked=False, index=group_index: self._add_rule(node, key, index))
+            card_layout.addWidget(add_rule)
+            self.properties_layout.addWidget(card)
+        add_group = button(f"＋ {add_title}", "secondaryButton")
+        add_group.clicked.connect(lambda: self._add_rule_group(node, key))
+        self.properties_layout.addWidget(add_group)
+
+    def _update_rule_group(self, node: PipelineNode, key: str, index: int, field: str, value) -> None:
+        collection = copy.deepcopy(list(node.config.get(key, ())))
+        if index >= len(collection):
+            return
+        collection[index][field] = value
+        self._replace_rule_collection(node, key, collection)
+
+    def _update_rule(self, node: PipelineNode, key: str, group_index: int, rule_index: int, field: str, value) -> None:
+        collection = copy.deepcopy(list(node.config.get(key, ())))
+        if group_index >= len(collection) or rule_index >= len(collection[group_index].get("rules", ())):
+            return
+        collection[group_index]["rules"][rule_index][field] = value
+        self._replace_rule_collection(node, key, collection)
+
+    def _add_rule_group(self, node: PipelineNode, key: str) -> None:
+        collection = copy.deepcopy(list(node.config.get(key, ())))
+        used = {item.get("id") for item in collection}
+        number = 1
+        while f"group-{number}" in used:
+            number += 1
+        collection.append({"id": f"group-{number}", "name": f"Ветка {len(collection) + 1}", "mode": "all", "rules": []})
+        self._replace_rule_collection(node, key, collection, rebuild=True)
+
+    def _remove_rule_group(self, node: PipelineNode, key: str, index: int) -> None:
+        collection = copy.deepcopy(list(node.config.get(key, ())))
+        if index < len(collection):
+            collection.pop(index)
+            self._replace_rule_collection(node, key, collection, rebuild=True)
+
+    def _add_rule(self, node: PipelineNode, key: str, group_index: int) -> None:
+        collection = copy.deepcopy(list(node.config.get(key, ())))
+        if group_index >= len(collection):
+            return
+        collection[group_index].setdefault("rules", []).append({"field": "file_name", "operator": "contains", "value": ""})
+        self._replace_rule_collection(node, key, collection, rebuild=True)
+
+    def _remove_rule(self, node: PipelineNode, key: str, group_index: int, rule_index: int) -> None:
+        collection = copy.deepcopy(list(node.config.get(key, ())))
+        if group_index < len(collection) and rule_index < len(collection[group_index].get("rules", ())):
+            collection[group_index]["rules"].pop(rule_index)
+            self._replace_rule_collection(node, key, collection, rebuild=True)
+
+    def _replace_rule_collection(self, node: PipelineNode, key: str, collection: list, rebuild: bool = False) -> None:
+        node.config[key] = collection
+        node.refresh()
+        node.canvas.prune_invalid_edges(node)
+        node.canvas.validate_graph()
+        node.canvas.record_history()
+        if rebuild:
+            self.show_node_properties(node)
+
+    def _toggle_batch_field(self, node: PipelineNode, field: str, checked: bool) -> None:
+        values = list(node.config.get("group_by", ()))
+        if checked and field not in values:
+            values.append(field)
+        elif not checked and field in values:
+            values.remove(field)
+        self._set_node_value(node, "group_by", values)
+
+    def _browse_node_path(self, node: PipelineNode, key: str, field: QLineEdit) -> None:
+        is_yandex = node.node_type == "folder" and node.config.get("storage") == "Яндекс Диск"
+        if is_yandex:
+            dialog = YandexFolderPickerDialog(field.text(), self)
+            if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.selected_path():
+                return
+            selected = dialog.selected_path()
+        else:
+            selected = QFileDialog.getExistingDirectory(self, "Выберите папку", field.text())
+            if not selected:
+                return
+        field.setText(selected)
+        self._set_node_value(node, key, selected)
+
+    def _except_properties(self, node: PipelineNode) -> None:
+        self.properties_layout.addWidget(label("ГРУППЫ ИСКЛЮЧЕНИЙ", "eyebrow"))
+        for index, group in enumerate(node.config.get("groups", ())):
+            card = QFrame()
+            card.setObjectName("pipelineRuleCard")
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(9, 8, 9, 8)
+            name_row = QHBoxLayout()
+            name = QLineEdit(str(group.get("name", f"Группа {index + 1}")))
+            name.setPlaceholderText("Название выхода")
+            name.editingFinished.connect(lambda i=index, value=name: self._update_except_group(node, i, "name", value.text()))
+            name_row.addWidget(name, 1)
+            remove = button("×", "dangerCompactButton")
+            remove.clicked.connect(lambda _checked=False, i=index: self._remove_except_group(node, i))
+            name_row.addWidget(remove)
+            card_layout.addLayout(name_row)
+            words = QLineEdit(", ".join(group.get("keywords", ())))
+            words.setPlaceholderText("слово, второе слово")
+            words.editingFinished.connect(lambda i=index, value=words: self._update_except_group(node, i, "keywords", [item.strip() for item in value.text().split(",") if item.strip()]))
+            card_layout.addWidget(words)
+            self.properties_layout.addWidget(card)
+        add_group = button("＋ Добавить группу", "secondaryButton")
+        add_group.clicked.connect(lambda: self._add_except_group(node))
+        self.properties_layout.addWidget(add_group)
+        self.properties_layout.addWidget(label("Каждая группа создаёт отдельный выход. Если совпадений нет, используется «Остальное».", "muted"))
+
+    def _update_except_group(self, node: PipelineNode, index: int, key: str, value) -> None:
+        groups = copy.deepcopy(list(node.config.get("groups", ())))
+        if index >= len(groups):
+            return
+        groups[index][key] = value
+        node.config["groups"] = groups
+        node.refresh()
+        node.canvas.prune_invalid_edges(node)
+        node.canvas.validate_graph()
+        node.canvas.record_history()
+
+    def _add_except_group(self, node: PipelineNode) -> None:
+        groups = copy.deepcopy(list(node.config.get("groups", ())))
+        used = {group["id"] for group in groups}
+        number = 1
+        while f"group-{number}" in used:
+            number += 1
+        groups.append({"id": f"group-{number}", "name": f"Группа {len(groups) + 1}", "keywords": []})
+        node.config["groups"] = groups
+        node.refresh()
+        node.canvas.validate_graph()
+        node.canvas.record_history()
+        self.show_node_properties(node)
+
+    def _remove_except_group(self, node: PipelineNode, index: int) -> None:
+        groups = copy.deepcopy(list(node.config.get("groups", ())))
+        if index >= len(groups):
+            return
+        groups.pop(index)
+        node.config["groups"] = groups
+        node.refresh()
+        node.canvas.prune_invalid_edges(node)
+        node.canvas.validate_graph()
+        node.canvas.record_history()
+        self.show_node_properties(node)
+
+    def _set_node_value(self, node: PipelineNode, key: str, value: str) -> None:
+        node.config[key] = value
+        node.refresh()
+        node.canvas.validate_graph()
+        node.canvas.record_history()
+
+    def show_test_result(self, result) -> None:
+        clear_layout(self.properties_layout)
+        self.properties_layout.addWidget(label("Проверка пути", "detailTitle"))
+        if result is None:
+            self.properties_layout.addWidget(label("Перетащите PDF на холст или нажмите «Выбрать PDF».", "muted"))
+            self.properties_layout.addWidget(label("Файлы и папки во время теста не изменяются.", "tag"))
+            self.properties_layout.addStretch()
+            return
+        if result.get("kind") == "batch":
+            results = result.get("results", ())
+            self.properties_layout.addWidget(label(f"Файлов: {len(results)}", "tag"))
+            for item in results:
+                card = QFrame()
+                card.setObjectName("pipelineRuleCard")
+                card_layout = QVBoxLayout(card)
+                card_layout.setContentsMargins(9, 8, 9, 8)
+                card_layout.addWidget(label(Path(item["path"]).name, "sectionTitle"))
+                parsed = item["parsed"]
+                category = item.get("context", {}).get("category") or "Не определено"
+                card_layout.addWidget(label(f"{parsed.marketplace} · {parsed.store} · {category}", "muted"))
+                card_layout.addWidget(label("\n".join(item["endpoints"]) or "Назначения не найдены", "detailValue"))
+                if item["warnings"]:
+                    card_layout.addWidget(label("\n".join(item["warnings"]), "warningText"))
+                self.properties_layout.addWidget(card)
+            self.properties_layout.addStretch()
+            return
+        parsed = result["parsed"]
+        for title, value in (
+            ("ПОСТАВКА", Path(result["path"]).name),
+            ("МАГАЗИН", parsed.store),
+            ("МАРКЕТПЛЕЙС", parsed.marketplace),
+            ("КАТЕГОРИЯ", result.get("context", {}).get("category") or "Не определено"),
+            ("МЕТКИ", ", ".join(result.get("context", {}).get("tags", ())) or "Нет"),
+            ("АРТИКУЛОВ", str(len(parsed.articles))),
+        ):
+            self.properties_layout.addWidget(label(title, "eyebrow"))
+            self.properties_layout.addWidget(label(value, "detailValue"))
+        self.properties_layout.addWidget(label("ПРОЙДЕННЫЕ ЭТАПЫ", "eyebrow"))
+        self.properties_layout.addWidget(label("\n".join(f"{index + 1}. {step}" for index, step in enumerate(result["steps"])), "detailValue"))
+        self.properties_layout.addWidget(label("ФИНАЛЬНЫЕ ТОЧКИ", "eyebrow"))
+        self.properties_layout.addWidget(label("\n".join(result["endpoints"]) or "Не найдены", "detailValue"))
+        if result["warnings"]:
+            self.properties_layout.addWidget(label("ПРЕДУПРЕЖДЕНИЯ", "eyebrow"))
+            warning = label("\n".join(f"• {item}" for item in result["warnings"]), "warningText")
+            self.properties_layout.addWidget(warning)
+        self.properties_layout.addStretch()
+
+    def show_assignment(self, current, _previous=None) -> None:
+        if not current:
+            return
+        self.current_canvas().scene().clearSelection()
+        clear_layout(self.properties_layout)
+        self.properties_layout.addWidget(label("Назначение профиля", "detailTitle"))
+        self.properties_layout.addWidget(label(current.text(), "tag"))
+        for title, value in (("ПРОФИЛЬ", self.profile_list.currentItem().text().split("   ·")[0]), ("ПАРАМЕТРЫ", "Папки, пресет и получатель задаются для этого назначения")):
+            self.properties_layout.addWidget(label(title, "eyebrow"))
+            self.properties_layout.addWidget(label(value, "detailValue"))
+        self.properties_layout.addStretch()
 
 
 class RexArticlesSettingsWidget(QWidget):
@@ -2200,6 +4241,10 @@ class SizeRangesDialog(QDialog):
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().resizeSection(0, 210)
         root.addWidget(self.table, 1)
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(450)
+        self._save_timer.timeout.connect(self._save_quietly)
         controls = QHBoxLayout()
         add_range = button("＋ Добавить", "secondaryButton")
         add_range.clicked.connect(self.add_range)
@@ -2214,12 +4259,17 @@ class SizeRangesDialog(QDialog):
         controls.addWidget(move_up)
         controls.addWidget(move_down)
         controls.addStretch()
-        save = button("Сохранить диапазоны", "primaryButton")
-        save.clicked.connect(self.save)
-        controls.addWidget(save)
+        self.save_state = label("Изменения сохраняются автоматически", "muted")
+        controls.addWidget(self.save_state)
+        done = button("Готово", "primaryButton")
+        done.clicked.connect(self._finish)
+        controls.addWidget(done)
         root.addLayout(controls)
+        self._loading_ranges = True
         for value in resizer_store_ranges(store):
             self._insert(value)
+        self._loading_ranges = False
+        self.table.itemChanged.connect(self._schedule_save)
 
     def _insert(self, value: dict) -> None:
         row = self.table.rowCount()
@@ -2232,10 +4282,12 @@ class SizeRangesDialog(QDialog):
     def add_range(self) -> None:
         self._insert(new_size_range())
         self.table.setCurrentCell(self.table.rowCount() - 1, 0)
+        self._schedule_save()
 
     def remove_ranges(self) -> None:
         for row in sorted({item.row() for item in self.table.selectedItems()}, reverse=True):
             self.table.removeRow(row)
+        self._schedule_save()
 
     def move_current(self, offset: int) -> None:
         row = self.table.currentRow()
@@ -2253,8 +4305,14 @@ class SizeRangesDialog(QDialog):
             item.setData(Qt.ItemDataRole.UserRole, user_data)
             self.table.setItem(target, column, item)
         self.table.setCurrentCell(target, 0)
+        self._schedule_save()
 
-    def save(self) -> None:
+    def _schedule_save(self, *_args) -> None:
+        if not getattr(self, "_loading_ranges", False):
+            self.save_state.setText("Сохранение…")
+            self._save_timer.start()
+
+    def _range_values(self) -> list[dict]:
         values = []
         for row in range(self.table.rowCount()):
             name_item = self.table.item(row, 0)
@@ -2264,12 +4322,24 @@ class SizeRangesDialog(QDialog):
                 "name": name_item.text().strip() if name_item else "",
                 "sizes": sizes_item.text().split() if sizes_item else [],
             })
+        return values
+
+    def _save_quietly(self) -> bool:
         try:
-            save_store_ranges(self.store, values)
+            save_store_ranges(self.store, self._range_values())
         except ValueError as error:
-            QMessageBox.warning(self, "Диапазоны размеров", str(error))
-            return
-        self.accept()
+            self.save_state.setText(str(error))
+            return False
+        self.save_state.setText("Сохранено")
+        return True
+
+    def _finish(self) -> None:
+        self._save_timer.stop()
+        if self._save_quietly():
+            self.accept()
+
+    def save(self) -> None:
+        self._finish()
 
 
 class RexResizerSettingsWidget(QWidget):
@@ -2328,6 +4398,9 @@ class RexResizerSettingsWidget(QWidget):
         self.sizes.setObjectName("resizerPresetTable")
         self.sizes.setHorizontalHeaderLabels(("Диапазон / размер", "Ширина (см)", "Высота (см)", "Δ ширины", "Δ высоты"))
         self.sizes.verticalHeader().setVisible(False)
+        self.sizes.verticalHeader().setDefaultSectionSize(36)
+        self.sizes.verticalHeader().setMinimumSectionSize(36)
+        self.sizes.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         self.sizes.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.sizes.itemChanged.connect(self._preset_value_changed)
         layout.addWidget(self.sizes, 1)
@@ -2339,9 +4412,8 @@ class RexResizerSettingsWidget(QWidget):
         row_actions.addWidget(self.add_size_button)
         row_actions.addWidget(self.delete_size_button)
         row_actions.addStretch()
-        save = button("Сохранить пресет", "primaryButton")
-        save.clicked.connect(self.save_sizes)
-        row_actions.addWidget(save)
+        self.save_state = label("Изменения сохраняются автоматически", "muted")
+        row_actions.addWidget(self.save_state)
         layout.addLayout(row_actions)
         root.addWidget(content, 1)
         self.refresh_stores()
@@ -2396,6 +4468,7 @@ class RexResizerSettingsWidget(QWidget):
         self.sizes.insertRow(row)
         selector = QComboBox()
         selector.setObjectName("resizerPresetTarget")
+        selector.setFixedHeight(28)
         selector.setEditable(True)
         selector.lineEdit().setPlaceholderText("Размер или диапазон")
         selector.addItem("", "")
@@ -2409,6 +4482,8 @@ class RexResizerSettingsWidget(QWidget):
         else:
             selector.setEditText(str(target or ""))
         selector.currentTextChanged.connect(self._refresh_preset_deltas)
+        selector.activated.connect(self._preset_selector_committed)
+        selector.lineEdit().editingFinished.connect(self._preset_selector_committed)
         self.sizes.setCellWidget(row, 0, selector)
         self.sizes.setItem(row, 1, QTableWidgetItem("" if width is None else str(width)))
         self.sizes.setItem(row, 2, QTableWidgetItem("" if height is None else str(height)))
@@ -2419,7 +4494,7 @@ class RexResizerSettingsWidget(QWidget):
             self.sizes.setItem(row, column, item)
 
     def _range_id_for_row(self, row: int) -> str:
-        selector = self.sizes.cellWidget(row, 0)
+        selector = self._preset_selector(row)
         if not isinstance(selector, QComboBox):
             return ""
         text = normalise_resizer_size(selector.currentText())
@@ -2438,6 +4513,19 @@ class RexResizerSettingsWidget(QWidget):
     def _preset_value_changed(self, item: QTableWidgetItem) -> None:
         if not getattr(self, "_loading_presets", False) and item.column() in (1, 2):
             self._refresh_preset_deltas()
+            self.save_sizes(quiet=True)
+
+    def _preset_selector(self, row: int) -> QComboBox | None:
+        widget = self.sizes.cellWidget(row, 0)
+        if isinstance(widget, QComboBox):
+            return widget
+        return widget.findChild(QComboBox) if widget else None
+
+    def _preset_selector_committed(self, *_args) -> None:
+        if getattr(self, "_loading_presets", False):
+            return
+        self._refresh_preset_deltas()
+        self.save_sizes(quiet=True)
 
     def _refresh_preset_deltas(self) -> None:
         if getattr(self, "_loading_presets", False):
@@ -2469,7 +4557,7 @@ class RexResizerSettingsWidget(QWidget):
 
     def add_size(self) -> None:
         self._insert_preset_row()
-        selector = self.sizes.cellWidget(self.sizes.rowCount() - 1, 0)
+        selector = self._preset_selector(self.sizes.rowCount() - 1)
         if isinstance(selector, QComboBox):
             selector.setFocus()
 
@@ -2480,13 +4568,14 @@ class RexResizerSettingsWidget(QWidget):
         for row in sorted(rows, reverse=True):
             self.sizes.removeRow(row)
         self._refresh_preset_deltas()
+        self.save_sizes(quiet=True)
 
-    def save_sizes(self) -> None:
+    def save_sizes(self, quiet: bool = False) -> bool:
         range_values = {}
         size_values = {}
         try:
             for row in range(self.sizes.rowCount()):
-                selector = self.sizes.cellWidget(row, 0)
+                selector = self._preset_selector(row)
                 size = selector.currentText().strip() if isinstance(selector, QComboBox) else ""
                 width_text = self.sizes.item(row, 1).text().strip()
                 height_text = self.sizes.item(row, 2).text().strip()
@@ -2504,12 +4593,26 @@ class RexResizerSettingsWidget(QWidget):
                     raise ValueError(f"Размер или диапазон {size} указан повторно")
                 target[key] = [width, height]
         except (ValueError, AttributeError) as error:
-            QMessageBox.warning(self, "RexResizer", str(error))
-            return
+            self.save_state.setText(str(error))
+            if not quiet:
+                QMessageBox.warning(self, "RexResizer", str(error))
+            return False
         save_range_presets(self.current_store, self.type_combo.currentText(), self.place_combo.currentText(), range_values)
         save_resizer_preset(self.current_store, self.type_combo.currentText(), self.place_combo.currentText(), size_values)
-        QMessageBox.information(self, "RexResizer", "Пресет сохранён")
-        self.load_sizes()
+        ranges = {value["id"]: value for value in resizer_store_ranges(self.current_store)}
+        for range_id, dimensions in range_values.items():
+            size_range = ranges.get(range_id)
+            if size_range:
+                sync_database_range_dimensions(
+                    self.current_store,
+                    self.type_combo.currentText(),
+                    self.place_combo.currentText(),
+                    size_range["sizes"],
+                    dimensions[0],
+                    dimensions[1],
+                )
+        self.save_state.setText("Сохранено")
+        return True
 
     def open_ranges(self) -> None:
         if not self.current_store:
@@ -2920,6 +5023,7 @@ def create_application(argv=None) -> QApplication:
 def run() -> int:
     migrate_legacy_settings()
     migrate_resizer_data()
+    consolidate_print_ranges()
     app = create_application()
     window = MainWindow()
     window.show()

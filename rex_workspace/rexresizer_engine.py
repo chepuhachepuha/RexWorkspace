@@ -103,6 +103,11 @@ def _connect(path: Path = DATABASE_FILE):
         except sqlite3.OperationalError:
             # Read-only inspection remains available; a normal app launch performs the migration.
             pass
+    if "range_id" not in columns:
+        try:
+            connection.execute("ALTER TABLE print_sizes ADD COLUMN range_id TEXT NOT NULL DEFAULT ''")
+        except sqlite3.OperationalError:
+            pass
     return connection
 
 
@@ -110,16 +115,55 @@ def _has_reference_type(connection) -> bool:
     return "reference_type" in {row[1] for row in connection.execute("PRAGMA table_info(print_sizes)")}
 
 
+def _has_range_id(connection) -> bool:
+    return "range_id" in {row[1] for row in connection.execute("PRAGMA table_info(print_sizes)")}
+
+
 def history_entry(base: str, size: str, store_scope: str = "", path: Path = DATABASE_FILE):
     with _connect(path) as connection:
         reference_column = "reference_type" if _has_reference_type(connection) else "'' AS reference_type"
-        row = connection.execute(
-            f"SELECT width,height,store,placement,image_type,{reference_column} FROM print_sizes WHERE store_scope=? AND base_name=? AND size_code=?",
-            (store_scope, base, size),
-        ).fetchone()
+        range_column = "range_id" if _has_range_id(connection) else "'' AS range_id"
+        rows = connection.execute(
+            f"""SELECT size_code,width,height,store,placement,image_type,
+                       {reference_column},{range_column}
+                FROM print_sizes WHERE store_scope=? AND base_name=? ORDER BY rowid DESC""",
+            (store_scope, base),
+        ).fetchall()
+    size_key = normalise_size(size)
+    row = next((item for item in rows if normalise_size(item["size_code"]) == size_key), None)
+    if not row:
+        config = load_config()
+        for item in rows:
+            size_range = range_for_size(item["store"], size, config)
+            if size_range and (
+                item["range_id"] == size_range["id"]
+                or normalise_size(item["size_code"]) == normalise_size(size_range["name"])
+            ):
+                row = item
+                break
     if not row:
         return None
     return {"width": row["width"], "height": row["height"], "store": row["store"], "placement": row["placement"], "type": row["image_type"], "reference_type": row["reference_type"]}
+
+
+def article_defaults(base: str, store_scope: str = "", path: Path = DATABASE_FILE):
+    """Return stable article parameters even when the requested shirt size is new."""
+    try:
+        with _connect(path) as connection:
+            reference_column = "reference_type" if _has_reference_type(connection) else "'' AS reference_type"
+            row = connection.execute(
+                f"""SELECT store,placement,image_type,{reference_column}
+                    FROM print_sizes WHERE store_scope=? AND base_name=? ORDER BY rowid DESC LIMIT 1""",
+                (store_scope, base),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if not row:
+        return None
+    return {
+        "store": row["store"], "placement": row["placement"],
+        "type": row["image_type"], "reference_type": row["reference_type"],
+    }
 
 
 def print_names(store: str | None = None, path: Path = DATABASE_FILE) -> list[str]:
@@ -139,37 +183,84 @@ def print_names(store: str | None = None, path: Path = DATABASE_FILE) -> list[st
 def print_sizes(base: str, path: Path = DATABASE_FILE) -> list[dict]:
     with _connect(path) as connection:
         reference_column = "reference_type" if _has_reference_type(connection) else "'' AS reference_type"
+        range_column = "range_id" if _has_range_id(connection) else "'' AS range_id"
         rows = connection.execute(f"""
-            SELECT size_code,width,height,store,image_type,placement,{reference_column}
+            SELECT size_code,width,height,store,image_type,placement,{reference_column},{range_column}
             FROM print_sizes WHERE store_scope='' AND base_name=? ORDER BY rowid
         """, (base,)).fetchall()
-    return [
-        {
-            "size": row["size_code"], "width": row["width"], "height": row["height"],
+    config = load_config()
+    grouped: dict[tuple, dict] = {}
+    for row in rows:
+        configured_ranges = store_ranges(row["store"], config)
+        size_range = next((value for value in configured_ranges if value["id"] == row["range_id"]), None)
+        size_range = size_range or range_for_size(row["store"], row["size_code"], config)
+        display_size = size_range["name"] if size_range else row["size_code"]
+        range_id = size_range["id"] if size_range else ""
+        key = (
+            row["store"], row["image_type"], row["placement"], row["reference_type"],
+            range_id or normalise_size(display_size),
+        )
+        grouped[key] = {
+            "size": display_size, "width": row["width"], "height": row["height"],
             "store": row["store"], "type": row["image_type"], "placement": row["placement"],
-            "reference_type": row["reference_type"],
+            "reference_type": row["reference_type"], "range_id": range_id,
+            "range_members": list(size_range["sizes"]) if size_range else [],
         }
-        for row in rows
-    ]
+    return list(grouped.values())
 
 
 def save_history(rows: list[tuple], path: Path = DATABASE_FILE) -> None:
-    expanded = []
+    config = load_config()
+    collapsed = {}
     for row in rows:
         normalised = tuple(row) + (("",) if len(row) == 8 else ())
-        expanded.append(normalised)
-        if normalised[0]:
-            expanded.append(("", *normalised[1:]))
+        store_scope, base, size, width, height, store, placement, image_type, reference_type = normalised
+        size_range = range_for_size(store, size, config)
+        size_code = size_range["name"] if size_range else size
+        range_id = size_range["id"] if size_range else ""
+        scopes = [store_scope, ""] if store_scope else [""]
+        for scope in scopes:
+            value = (scope, base, size_code, width, height, store, placement, image_type, reference_type, range_id)
+            collapsed[(scope, base, normalise_size(size_code))] = value
+    expanded = list(collapsed.values())
     with _connect(path) as connection:
         with connection:
-            if _has_reference_type(connection):
+            for scope, base, size_code, _width, _height, store, placement, image_type, _reference_type, range_id in expanded:
+                if not range_id:
+                    continue
+                size_range = next((value for value in store_ranges(store, config) if value["id"] == range_id), None)
+                if not size_range:
+                    continue
+                member_keys = {normalise_size(value) for value in size_range["sizes"]}
+                range_column = "range_id" if _has_range_id(connection) else "'' AS range_id"
+                existing = connection.execute(
+                    f"""SELECT rowid,size_code,{range_column} FROM print_sizes
+                       WHERE store_scope=? AND base_name=? AND store=? AND placement=? AND image_type=?""",
+                    (scope, base, store, placement, image_type),
+                ).fetchall()
+                obsolete = [
+                    row["rowid"] for row in existing
+                    if row["range_id"] == range_id
+                    or normalise_size(row["size_code"]) in member_keys
+                    or normalise_size(row["size_code"]) == normalise_size(size_code)
+                ]
+                connection.executemany("DELETE FROM print_sizes WHERE rowid=?", [(rowid,) for rowid in obsolete])
+            if _has_reference_type(connection) and _has_range_id(connection):
+                connection.executemany("""
+                    INSERT INTO print_sizes(store_scope,base_name,size_code,width,height,store,placement,image_type,reference_type,range_id)
+                    VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(store_scope,base_name,size_code) DO UPDATE SET
+                    width=excluded.width,height=excluded.height,store=excluded.store,
+                    placement=excluded.placement,image_type=excluded.image_type,
+                    reference_type=excluded.reference_type,range_id=excluded.range_id
+                """, expanded)
+            elif _has_reference_type(connection):
                 connection.executemany("""
                     INSERT INTO print_sizes(store_scope,base_name,size_code,width,height,store,placement,image_type,reference_type)
                     VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(store_scope,base_name,size_code) DO UPDATE SET
                     width=excluded.width,height=excluded.height,store=excluded.store,
                     placement=excluded.placement,image_type=excluded.image_type,
                     reference_type=excluded.reference_type
-                """, expanded)
+                """, [row[:9] for row in expanded])
             else:
                 connection.executemany("""
                     INSERT INTO print_sizes(store_scope,base_name,size_code,width,height,store,placement,image_type)
@@ -177,6 +268,57 @@ def save_history(rows: list[tuple], path: Path = DATABASE_FILE) -> None:
                     width=excluded.width,height=excluded.height,store=excluded.store,
                     placement=excluded.placement,image_type=excluded.image_type
                 """, [row[:8] for row in expanded])
+
+
+def consolidate_print_ranges(path: Path = DATABASE_FILE, config: dict | None = None) -> int:
+    """Migrate legacy per-size records to one canonical record per configured range."""
+    config = config or load_config()
+    try:
+        with _connect(path) as connection:
+            if not _has_range_id(connection):
+                return 0
+            rows = connection.execute("SELECT rowid,* FROM print_sizes ORDER BY rowid").fetchall()
+            groups: dict[tuple, list] = {}
+            for row in rows:
+                ranges = store_ranges(row["store"], config)
+                size_range = next((value for value in ranges if value["id"] == row["range_id"]), None)
+                size_range = size_range or range_for_size(row["store"], row["size_code"], config)
+                if not size_range:
+                    continue
+                key = (row["store_scope"], row["base_name"], size_range["id"])
+                groups.setdefault(key, []).append((row, size_range))
+            changed = 0
+            with connection:
+                for (_scope, _base, _range_id), values in groups.items():
+                    latest, size_range = values[-1]
+                    preset_info = range_preset_info(
+                        latest["store"], latest["image_type"], latest["placement"], size_range["id"], config,
+                        allow_legacy=False,
+                    )
+                    dimensions = preset_info["value"] or (latest["width"], latest["height"])
+                    rowids = [row["rowid"] for row, _value in values]
+                    already_canonical = (
+                        len(values) == 1
+                        and latest["range_id"] == size_range["id"]
+                        and normalise_size(latest["size_code"]) == normalise_size(size_range["name"])
+                        and (latest["width"], latest["height"]) == tuple(dimensions)
+                    )
+                    if already_canonical:
+                        continue
+                    connection.executemany("DELETE FROM print_sizes WHERE rowid=?", [(rowid,) for rowid in rowids])
+                    connection.execute("""
+                        INSERT INTO print_sizes(
+                            store_scope,base_name,size_code,width,height,store,placement,image_type,reference_type,range_id
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                    """, (
+                        latest["store_scope"], latest["base_name"], size_range["name"],
+                        dimensions[0], dimensions[1], latest["store"], latest["placement"],
+                        latest["image_type"], latest["reference_type"], size_range["id"],
+                    ))
+                    changed += len(values)
+            return changed
+    except sqlite3.Error:
+        return 0
 
 
 def _preview_file_name(store: str, base: str) -> str:
@@ -285,8 +427,8 @@ def update_print_size(
     path: Path = DATABASE_FILE,
     previews_dir: Path = PREVIEWS_DIR,
 ) -> dict:
-    size = str(values.get("size") or "").strip()
-    if not size:
+    entered_size = str(values.get("size") or "").strip()
+    if not entered_size:
         raise ValueError("Размер не может быть пустым")
     try:
         width = float(values["width"]) if str(values.get("width") or "").strip() else None
@@ -299,36 +441,153 @@ def update_print_size(
     image_type = str(values.get("type") or "").strip()
     reference_type = str(values.get("reference_type") or "").strip()
     placement = str(values.get("placement") or "").strip()
+    config = load_config()
+    configured_ranges = store_ranges(store, config)
+    previous_member_keys = {normalise_size(value) for value in values.get("range_members", [])}
+    size_range = next(
+        (item for item in configured_ranges if normalise_size(item["name"]) == normalise_size(entered_size)),
+        None,
+    ) or range_for_size(store, entered_size, config) or next(
+        (
+            item for item in configured_ranges
+            if previous_member_keys
+            and {normalise_size(value) for value in item["sizes"]} == previous_member_keys
+        ),
+        None,
+    )
+    size = size_range["name"] if size_range else entered_size
+    range_id = size_range["id"] if size_range else ""
+    original_range_id = str(values.get("range_id") or "")
+    original_store = str(values.get("original_store") or store)
+    original_type = str(values.get("original_type") or image_type)
+    original_placement = str(values.get("original_placement") or placement)
     with _connect(path) as connection:
-        rows = connection.execute(
-            "SELECT * FROM print_sizes WHERE base_name=? AND size_code=?", (base, original_size)
-        ).fetchall()
+        candidates = connection.execute("SELECT rowid,* FROM print_sizes WHERE base_name=?", (base,)).fetchall()
+        old_range = next((item for item in store_ranges(original_store, config) if item["id"] == original_range_id), None)
+        old_member_keys = {normalise_size(value) for value in old_range["sizes"]} if old_range else set()
+        rows = []
+        for row in candidates:
+            same_metadata = (
+                str(row["store"] or "") == original_store
+                and str(row["image_type"] or "") == original_type
+                and str(row["placement"] or "") == original_placement
+            )
+            if original_range_id and same_metadata and (
+                (_has_range_id(connection) and row["range_id"] == original_range_id)
+                or normalise_size(row["size_code"]) in old_member_keys
+                or (old_range and normalise_size(row["size_code"]) == normalise_size(old_range["name"]))
+            ):
+                rows.append(row)
+            elif not original_range_id and normalise_size(row["size_code"]) == normalise_size(original_size):
+                rows.append(row)
         if not rows:
             raise ValueError("Запись больше не существует")
-        if normalise_size(size) != normalise_size(original_size):
-            existing_sizes = connection.execute(
-                "SELECT DISTINCT size_code FROM print_sizes WHERE base_name=?", (base,)
-            ).fetchall()
-            if any(normalise_size(row["size_code"]) == normalise_size(size) for row in existing_sizes):
+        selected_rowids = {row["rowid"] for row in rows}
+        for row in candidates:
+            if row["rowid"] in selected_rowids:
+                continue
+            same_target = (
+                range_id and _has_range_id(connection) and row["range_id"] == range_id
+            ) or normalise_size(row["size_code"]) == normalise_size(size)
+            if same_target:
                 raise ValueError(f"Размер «{size}» уже существует у этого артикула")
         old_stores = {str(row["store"] or "") for row in rows}
+        scopes = {"" if not row["store_scope"] else store for row in rows}
         with connection:
-            connection.execute("DELETE FROM print_sizes WHERE base_name=? AND size_code=?", (base, original_size))
-            for row in rows:
-                scope = "" if not row["store_scope"] else store
+            connection.executemany("DELETE FROM print_sizes WHERE rowid=?", [(rowid,) for rowid in selected_rowids])
+            for scope in scopes:
                 connection.execute("""
-                    INSERT INTO print_sizes(store_scope,base_name,size_code,width,height,store,placement,image_type,reference_type)
-                    VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(store_scope,base_name,size_code) DO UPDATE SET
+                    INSERT INTO print_sizes(store_scope,base_name,size_code,width,height,store,placement,image_type,reference_type,range_id)
+                    VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(store_scope,base_name,size_code) DO UPDATE SET
                     width=excluded.width,height=excluded.height,store=excluded.store,
                     placement=excluded.placement,image_type=excluded.image_type,
-                    reference_type=excluded.reference_type
-                """, (scope, base, size, width, height, store, placement, image_type, reference_type))
+                    reference_type=excluded.reference_type,range_id=excluded.range_id
+                """, (scope, base, size, width, height, store, placement, image_type, reference_type, range_id))
             for old_store in old_stores:
                 _copy_or_move_preview(connection, base, old_store, store, previews_dir)
     return {
         "size": size, "width": width, "height": height, "store": store,
         "type": image_type, "reference_type": reference_type, "placement": placement,
+        "range_id": range_id, "range_members": list(size_range["sizes"]) if size_range else [],
     }
+
+
+def sync_article_range_dimensions(
+    base: str,
+    store: str,
+    image_type: str,
+    placement: str,
+    members: list[str],
+    width,
+    height,
+    path: Path = DATABASE_FILE,
+) -> int:
+    """Keep every saved shirt size in one article range on the same dimensions."""
+    member_keys = {normalise_size(value) for value in members}
+    if not member_keys:
+        return 0
+    with _connect(path) as connection:
+        size_range = next(
+            (value for value in store_ranges(store) if {normalise_size(item) for item in value["sizes"]} == member_keys),
+            None,
+        )
+        rows = connection.execute(
+            """SELECT rowid,size_code,range_id FROM print_sizes
+               WHERE base_name=? AND store=? AND image_type=? AND placement=?""",
+            (base, store, image_type, placement),
+        ).fetchall()
+        rowids = [
+            row["rowid"] for row in rows
+            if normalise_size(row["size_code"]) in member_keys
+            or (size_range and row["range_id"] == size_range["id"])
+            or (size_range and normalise_size(row["size_code"]) == normalise_size(size_range["name"]))
+        ]
+        with connection:
+            connection.executemany(
+                "UPDATE print_sizes SET width=?,height=? WHERE rowid=?",
+                [(width, height, rowid) for rowid in rowids],
+            )
+    return len(rowids)
+
+
+def sync_database_range_dimensions(
+    store: str,
+    image_type: str,
+    placement: str,
+    members: list[str],
+    width,
+    height,
+    path: Path = DATABASE_FILE,
+) -> int:
+    """Apply a range preset to matching existing records without changing size codes."""
+    member_keys = {normalise_size(value) for value in members}
+    if not member_keys:
+        return 0
+    try:
+        with _connect(path) as connection:
+            size_range = next(
+                (value for value in store_ranges(store) if {normalise_size(item) for item in value["sizes"]} == member_keys),
+                None,
+            )
+            rows = connection.execute(
+                """SELECT rowid,size_code,range_id FROM print_sizes
+                   WHERE store=? AND image_type=? AND placement=?""",
+                (store, image_type, placement),
+            ).fetchall()
+            rowids = [
+                row["rowid"] for row in rows
+                if normalise_size(row["size_code"]) in member_keys
+                or (size_range and row["range_id"] == size_range["id"])
+                or (size_range and normalise_size(row["size_code"]) == normalise_size(size_range["name"]))
+            ]
+            with connection:
+                connection.executemany(
+                    "UPDATE print_sizes SET width=?,height=? WHERE rowid=?",
+                    [(width, height, rowid) for rowid in rowids],
+                )
+    except sqlite3.Error:
+        return 0
+    return len(rowids)
 
 
 def build_image_data(path: str, store_scope: str = "") -> dict:
@@ -337,6 +596,15 @@ def build_image_data(path: str, store_scope: str = "") -> dict:
     saved = history_entry(data["base"], data["size"], store_scope)
     if saved:
         data.update({"store": saved["store"], "type": saved["type"], "placement": saved["placement"], "width": saved["width"] or "", "height": saved["height"] or "", "manual": saved["type"] == "Особенные", "reference_type": saved["reference_type"]})
+    else:
+        defaults = article_defaults(data["base"], store_scope)
+        if defaults:
+            data.update({
+                "store": defaults["store"], "type": defaults["type"],
+                "placement": defaults["placement"], "reference_type": defaults["reference_type"],
+                "manual": defaults["type"] == "Особенные",
+            })
+            apply_preset(data, config=load_config())
     return data
 
 
