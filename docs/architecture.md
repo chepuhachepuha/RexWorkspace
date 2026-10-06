@@ -1,59 +1,47 @@
-# Архитектура Rex Workspace
+# Архитектура
 
-## Назначение
+Rex Workspace — PySide6-приложение с постоянным локальным workflow. UI остаётся в `app.py`, а состояние, расчёт маршрута и файловые операции вынесены из виджетов.
 
-Rex Workspace — PySide6-приложение для PDF-поставок, поиска локальных принтов и ресайза изображений. Реально работают parser, локальный RexArticles и RexResizer. Страницы Яндекс Диска, финальной обработки, истории и сохранения pipeline-профилей пока не подключены к внешней инфраструктуре.
-
-## Точки входа
-
-| Путь | Сущность | Роль |
-| --- | --- | --- |
-| `main.py` | `__main__` | Запускает `rex_workspace.app.run()`. |
-| `rex_workspace/app.py` | `run()` | Мигрирует legacy-данные, нормализует диапазоны БД, создаёт окно и запускает Qt event loop. |
-| `rex_workspace/app.py` | `MainWindow` | Собирает sidebar, общий parser-service и все страницы. |
-| `tests/test_smoke.py` | `WorkspaceSmokeTests` | Проверяет интеграцию UI и ключевую бизнес-логику headless. |
+```text
+MainWindow / страницы Qt
+        ↓
+WorkflowCoordinator
+  ├─ WorkflowRepository (workflow.db)
+  ├─ PipelineProfileStore (pipeline_profiles.json)
+  ├─ PipelineExecutor (чистый расчёт ExecutionPlan)
+  ├─ LocalRouteExecutor (копирование/перемещение + журнал)
+  ├─ RexArticles engine/settings
+  └─ RexResizer engine/settings
+```
 
 ## Слои
 
-```text
-main.py
-  ↓
-app.py — presentation + orchestration
-  ├── parsing.py — PDF → ParsedDelivery
-  ├── rexarticles_engine.py — локальный поиск → DeliverySearchResult
-  │     └── rexarticles_settings.py — JSON-конфигурация/overrides
-  ├── rexresizer_engine.py — resize/history/previews
-  │     └── rexresizer_settings.py — JSON-конфигурация/ranges
-  ├── data.py — demo models and state
-  └── theme.py — QSS
-```
+- `app.py` отображает очереди этапов и переводит пользовательские подтверждения в вызовы координатора. Страницы получают общие зависимости из `MainWindow`.
+- `workflow_service.py` управляет checkpoint-ами, рабочими каталогами поставки и переходами между этапами.
+- `pipeline_engine.py` не зависит от Qt и файловой системы: валидирует снимок графа, строит `ExecutionPlan` и возвращает trace для подсветки визуального теста.
+- `file_operations.py` разрешает локальные и заменённые Yandex-пути, выполняет сначала копии, затем единственное перемещение и записывает каждую операцию.
+- `workflow.py` содержит модели и SQLite repository. Незавершённые задания восстанавливаются при запуске.
+- `pipeline_profiles.py` хранит редактируемые профили и назначения `магазин + marketplace`; встроенные `PIPELINE_PROFILES` используются только как seed.
+- `workspace_settings.py` хранит общий рабочий каталог и локальный корень-замену Яндекс Диска.
 
-`app.py` зависит от остальных модулей. Движки не зависят от UI-страниц; взаимодействие с UI из фоновых операций идёт только Qt-сигналами.
+## UI-этапы
 
-## Состав главного окна
+1. `SuppliesPage` — разбор PDF, настройка неизвестного магазина, проверка рассчитанных PDF-назначений.
+2. `ArticlesPage` — локальный поиск, ручной override, сборка уникальных найденных файлов.
+3. `ResizerPage` — только задания, чей снимок профиля содержит RexResizer; PDF/TIFF остаются passthrough.
+4. `FinalProcessingPage` — сканирование ручных раскладок и подтверждение итоговых файловых операций.
+5. `MugLayoutPage` — отдельная автораскладка PNG/JPG на холстах 300 ppi; не создаёт и не изменяет workflow jobs.
+6. `HistoryPage` — завершённые и ошибочные задания из SQLite.
+7. `PipelineLayoutPage` — редактор профилей; сохранение обновляет только будущие задания.
 
-`MainWindow.pages` содержит семь страниц в фиксированном порядке:
+## Инварианты
 
-1. `SuppliesPage` — импорт/распределение PDF.
-2. `ArticlesPage` — поиск принтов.
-3. `ResizerPage` — пакетный ресайз и база принтов.
-4. `FinalProcessingPage` — демонстрационный экран.
-5. `HistoryPage` — демонстрационная история.
-6. `PipelineLayoutPage` — in-memory редактор маршрутов.
-7. `SettingsPage` — общие настройки, RexArticles и RexResizer.
-
-## Асинхронность
-
-- `PdfIngestionService`: максимум 4 worker-а; кеш результата по resolved path + `(mtime_ns, size)`; один pending PDF может отдать результат нескольким `target`.
-- `RexArticlesSearchService`: максимум 4 worker-а для `search_delivery()`.
-- `ResizeService`: максимум 4 worker-а; публикует исход строки, успех и ошибку.
-
-Worker-объекты намеренно удерживаются в `set` до их сигнала завершения. UI обновляется в signal handlers, не в `QRunnable.run()`.
-
-## Pipeline editor
-
-`PipelineLayoutPage` создаёт отдельный `PipelineCanvas` для каждого профиля. Профили можно создавать, дублировать и дополнять назначениями, но они существуют только в памяти. Canvas поддерживает history, grid 16 px, классификаторы, условия И/ИЛИ, метки, сборку партий, множественные папки назначения и test mode. `run_test_paths()` принимает файл, пачку или папку; PDF использует реальный `parse_delivery()`, остальные файлы получают базовые свойства. Тест ничего не копирует, не перемещает и не отправляет.
-
-Шаблоны подпапок хранятся как список текстовых и variable-сегментов. `PipelineTemplateEditor` показывает переменные плашками; legacy-строки с `{token}` преобразуются при загрузке узла.
-
-При изменении lifecycle canvas сохраняйте отложенное центрирование `_needs_initial_center` → `showEvent()`: hidden `QStackedWidget` canvas нельзя безопасно центрировать сразу при создании.
+- `WorkflowJob.profile_snapshot` неизменяем для активной поставки.
+- Визуальный тест и рабочий workflow используют один `PipelineExecutor`.
+- Ошибка разбора, графа или файловой операции не продвигает checkpoint.
+- Удаление строки из UI не удаляет пользовательские файлы.
+- `PipelineCanvas` в скрытой stacked-page сохраняет отложенное центрирование через `_needs_initial_center`/`showEvent()`.
+- Автораскладка считает alpha и упаковку в worker pool; результат с устаревшим generation id не применяется к UI.
+- Жёсткие рамки принтов автораскладки никогда не пересекаются, даже если их содержимое прозрачно.
+- Папки автораскладки являются независимыми UI-группами со своим generation id, результатом, выбранным листом и базовым именем экспорта.
+- `MugCanvasSettingsDialog` хранит общие для текущей сессии пресет и поля; изменения применяются немедленно, а `MugLayoutPreview` масштабирует лист и интерактивные области по размеру панели.

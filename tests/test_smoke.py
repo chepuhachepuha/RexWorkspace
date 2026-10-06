@@ -10,11 +10,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import fitz
 from PIL import Image
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QComboBox, QGraphicsView, QGroupBox, QLabel, QLineEdit, QPushButton, QTabWidget, QTableWidget, QTreeWidgetItemIterator
+from PySide6.QtWidgets import QComboBox, QGraphicsView, QGroupBox, QLabel, QLineEdit, QPushButton, QTabWidget, QTableWidget
 
 from rex_workspace.app import (
     DeliveryReviewDialog,
     MainWindow,
+    MugLayoutPreview,
+    PIPELINE_PROFILES,
     PipelineCanvas,
     PipelineTemplateEditor,
     PrintDatabaseDialog,
@@ -27,6 +29,8 @@ from rex_workspace.app import (
     pipeline_period,
     render_pipeline_segments,
 )
+from rex_workspace.mug_layout_engine import CanvasPreset, LayoutSheet, Placement, PrintItem
+from rex_workspace import data as workspace_data
 from rex_workspace.data import DEMO_DELIVERIES, DEMO_SUPPLIES
 from rex_workspace.parsing import ParsedArticle, ParsedDelivery, PdfIngestionService, parse_delivery
 from rex_workspace.rexarticles_settings import migrate_legacy_settings
@@ -51,6 +55,9 @@ from rex_workspace.rexresizer_engine import (
     update_print_size,
 )
 from rex_workspace.rexresizer_settings import migrate_legacy_data, range_preset_info, store_ranges, validate_ranges
+from rex_workspace.pipeline_profiles import PipelineProfileStore
+from rex_workspace.workflow import WorkflowRepository
+from rex_workspace.workspace_settings import WorkspaceSettings
 
 
 class WorkspaceSmokeTests(unittest.TestCase):
@@ -59,25 +66,118 @@ class WorkspaceSmokeTests(unittest.TestCase):
         cls.app = create_application(["rex-workspace-test"])
 
     def setUp(self):
-        self.window = MainWindow()
+        self.state_directory = TemporaryDirectory()
+        root = Path(self.state_directory.name)
+        self.window = MainWindow(
+            workflow_repository=WorkflowRepository(root / "workflow.db"),
+            workspace_settings=WorkspaceSettings(str(root), str(root / "disk")),
+            profile_store=PipelineProfileStore(root / "profiles.json", PIPELINE_PROFILES),
+        )
 
     def tearDown(self):
         self.window.close()
+        self.state_directory.cleanup()
 
     def test_all_primary_pages_exist(self):
-        self.assertEqual(self.window.pages.count(), 7)
-        self.assertEqual(len(self.window.sidebar.buttons), 7)
+        self.assertEqual(self.window.pages.count(), 8)
+        self.assertEqual(len(self.window.sidebar.buttons), 8)
+        self.assertEqual(self.window.sidebar.NAVIGATION[4][1], "Автораскладка принтов кружек")
+        self.assertEqual(len(self.window.sidebar.navigation_dividers), 2)
 
-    def test_default_page_is_pdf_distribution(self):
+    def test_default_page_is_pdf_route_review(self):
         supplies = self.window.pages.widget(0)
         self.assertEqual(self.window.pages.currentIndex(), 0)
-        self.assertEqual(len(supplies.queue_rows), len(DEMO_DELIVERIES))
-        self.assertEqual(supplies.folder_tree.topLevelItemCount(), 2)
-        self.assertEqual(supplies.current_index, 0)
+        self.assertEqual(len(supplies.queue_rows), 0)
+        self.assertEqual(self.window.sidebar.NAVIGATION[0][1], "Маршруты поставок")
+        self.assertTrue(any(widget.text() == "Маршруты поставок" for widget in supplies.findChildren(QLabel)))
+        self.assertFalse(hasattr(supplies, "folder_tree"))
+        self.assertEqual(supplies.destination_list.count(), 0)
 
     def test_navigation_switches_page(self):
         self.window.sidebar.buttons[2].click()
         self.assertEqual(self.window.pages.currentIndex(), 2)
+
+    def test_mug_layout_page_recursively_adds_supported_files_once(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            nested = root / "nested"
+            nested.mkdir()
+            first = root / "first.png"
+            second = nested / "second.jpg"
+            ignored = nested / "notes.txt"
+            Image.new("RGBA", (40, 20), (255, 0, 0, 255)).save(first)
+            Image.new("RGB", (40, 20), (0, 0, 255)).save(second)
+            ignored.write_text("ignore", encoding="utf-8")
+            page = self.window.pages.widget(4)
+            page.schedule_layout = lambda _group_key="": None
+            self.assertEqual(page.add_paths((str(root), str(first))), 3)
+            self.assertEqual(page.group_list.count(), 2)
+            self.assertEqual(page.print_list.count(), 1)
+            self.assertEqual(page.current_group().title, "Отдельные файлы")
+            page.group_list.setCurrentRow(0)
+            self.assertEqual(page.print_list.count(), 2)
+            self.assertEqual(page.current_preset().name, "A4 · книжный")
+            self.assertEqual(page.current_margins().left_cm, 0.5)
+            folder_group = page.current_group()
+            loose_group = page.groups[1]
+            removable = str(first.resolve())
+            page.preview_image.remove_requested.emit(removable)
+            self.assertNotIn(removable, folder_group.paths)
+            self.assertIn(removable, loose_group.paths)
+            self.assertTrue(first.exists())
+            page.base_name.setText("Папка один")
+            page.group_list.setCurrentRow(1)
+            page.base_name.setText("Отдельные")
+            page.group_list.setCurrentRow(0)
+            self.assertEqual(page.base_name.text(), "Папка один")
+            page.groups[0].title = "Одинаково"
+            page.groups[1].title = "Одинаково"
+            self.assertEqual(page._export_folder_names(page.groups), ["Одинаково", "Одинаково (2)"])
+
+    def test_mug_layout_canvas_settings_are_reused_and_live(self):
+        page = self.window.pages.widget(4)
+        dialog = page.canvas_settings
+        changes = []
+        dialog.settings_changed.connect(lambda: changes.append(dialog.current_margins()))
+        with TemporaryDirectory() as directory:
+            page.add_paths([directory])
+            generation = page.groups[0].generation
+            dialog.margin_fields["left"].setValue(0.7)
+            self.assertGreater(page.groups[0].generation, generation)
+        page.show_canvas_settings()
+        page.show_canvas_settings()
+        self.assertIs(page.canvas_settings, dialog)
+        self.assertFalse(dialog.isHidden())
+        self.assertEqual(page.current_preset().name, "A4 · книжный")
+        self.assertEqual(page.current_margins().left_cm, 0.7)
+        self.assertTrue(changes)
+        self.assertGreater(page.group_list.maximumHeight(), 100)
+        self.assertGreater(page.print_list.maximumHeight(), 70)
+        dialog.close()
+
+    def test_mug_layout_preview_fits_available_space(self):
+        preview = MugLayoutPreview()
+        preset = CanvasPreset("test", "Test", 21.0, 29.7, 2.0)
+        item = PrintItem("print.png", "print.png", content_bbox=(0, 0, 300, 200))
+        sheet = LayoutSheet((Placement(item, 100, 120, 0),))
+        image = Image.new("RGBA", (420, 594), (255, 255, 255, 255))
+
+        preview.resize(600, 320)
+        preview.set_sheet(image, sheet, preset)
+        first_size = preview.pixmap().size()
+        first_region = preview._hit_regions[0][0]
+        self.assertLessEqual(first_size.width(), preview.width() - 24)
+        self.assertLessEqual(first_size.height(), preview.height() - 24)
+
+        preview.resize(220, 520)
+        self.app.processEvents()
+        preview._fit_sheet()
+        second_size = preview.pixmap().size()
+        second_region = preview._hit_regions[0][0]
+        self.assertLessEqual(second_size.width(), preview.width() - 24)
+        self.assertLessEqual(second_size.height(), preview.height() - 24)
+        self.assertNotEqual(first_size, second_size)
+        self.assertNotEqual(first_region, second_region)
 
     def test_sidebar_stays_compact(self):
         sidebar = self.window.sidebar
@@ -92,19 +192,31 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertTrue(all(button.icon_label.size().height() == 40 for button in sidebar.buttons))
         self.assertFalse(sidebar.buttons[0].icon_label.pixmap().isNull())
 
-    def test_selected_pdf_has_multiple_destinations(self):
+    def test_route_review_models_cover_pdf_and_terminal_results(self):
+        self.assertTrue(hasattr(workspace_data, "RouteDestination"))
+        self.assertTrue(hasattr(workspace_data, "FinalRouteReview"))
+        results = workspace_data.DEMO_FINAL_RESULTS
+        self.assertTrue(any(item.result_type == "Папка принтов" for item in results))
+        self.assertTrue(any(item.result_type == "Файл раскладки" for item in results))
+        grouped = [item for item in results if item.source_delivery == results[0].source_delivery]
+        self.assertGreaterEqual(len(grouped), 2)
+
+    def test_selected_pdf_destinations_can_be_changed_without_pipeline_profile(self):
         supplies = self.window.pages.widget(0)
+        delivery = workspace_data.DeliveryPdf("test.pdf", "/tmp/test.pdf", "WB", "Store", (), [], status="Готово", profile="Профиль", destinations=[workspace_data.RouteDestination("Локальная папка", "Копировать", "/tmp/source", "node")])
+        supplies.items.append(delivery)
+        supplies.rebuild_queue()
         supplies.select_delivery(0)
-        self.assertEqual(len(DEMO_DELIVERIES[0].selected_paths), 2)
-        item = self._folder_item(supplies, "/Архив/WB/28.09")
-        self.assertIsNotNone(item)
-        original = list(DEMO_DELIVERIES[0].selected_paths)
+        original_profile = delivery.profile
+        original_destinations = list(delivery.destinations)
+        replacement = workspace_data.RouteDestination("Локальная папка", "Переместить", "/tmp/manual", "Ручная правка", True)
         try:
-            item.setSelected(False)
-            self.app.processEvents()
-            self.assertNotIn("/Архив/WB/28.09", DEMO_DELIVERIES[0].selected_paths)
+            supplies.edit_destination(0, replacement)
+            self.assertEqual(delivery.destinations[0].path, "/tmp/manual")
+            self.assertEqual(delivery.status, "Изменено вручную")
+            self.assertEqual(delivery.profile, original_profile)
         finally:
-            DEMO_DELIVERIES[0].selected_paths[:] = original
+            delivery.destinations[:] = original_destinations
 
     def test_each_supply_is_one_pdf_with_articles_inside(self):
         for supply in DEMO_SUPPLIES:
@@ -132,26 +244,26 @@ class WorkspaceSmokeTests(unittest.TestCase):
             first.write_bytes(b"pdf")
             second.write_bytes(b"pdf")
             supplies = self.window.pages.widget(0)
-            original_count = len(DEMO_DELIVERIES)
-            try:
-                added = supplies.add_pdf_paths((str(first), str(second)))
-                self.assertEqual(added, 2)
-                self.assertEqual(len(DEMO_DELIVERIES), original_count + 2)
-                self.assertEqual(DEMO_DELIVERIES[-1].status, "Разбор PDF")
-                self.assertEqual(DEMO_DELIVERIES[-1].selected_paths, [])
-            finally:
-                del DEMO_DELIVERIES[original_count:]
-                supplies.rebuild_queue()
+            added = supplies.add_pdf_paths((str(first), str(second)))
+            self.assertEqual(added, 2)
+            self.assertEqual(len(supplies.items), 2)
+            self.assertEqual(supplies.items[-1].status, "Разбор PDF")
+            self.assertEqual(supplies.items[-1].destinations, [])
 
-    def test_existing_subfolder_is_reused(self):
+    def test_missing_route_blocks_batch_confirmation(self):
         supplies = self.window.pages.widget(0)
-        parent = self._folder_item(supplies, "/Поставки/Ручная")
-        self.assertIsNotNone(parent)
-        initial_count = parent.childCount()
-        supplies.create_subfolder(parent, "Новая 28.09")
-        self.assertEqual(parent.childCount(), initial_count + 1)
-        supplies.create_subfolder(parent, "новая 28.09")
-        self.assertEqual(parent.childCount(), initial_count + 1)
+        delivery = workspace_data.DeliveryPdf("test.pdf", "/tmp/test.pdf", "WB", "Store", (), [], status="Требует проверки", profile="Профиль")
+        supplies.items.append(delivery)
+        supplies.rebuild_queue()
+        self.assertFalse(supplies.confirm_button.isEnabled())
+        missing = 0
+        supplies.select_delivery(missing)
+        destination = workspace_data.RouteDestination("Локальная папка", "Копировать", "/tmp/Поставки/Проверка", "Ручная правка", True)
+        try:
+            supplies.add_destination(destination)
+            self.assertTrue(supplies.confirm_button.isEnabled())
+        finally:
+            delivery.destinations.clear()
 
     def test_supplies_page_has_only_distribution_actions(self):
         supplies = self.window.pages.widget(0)
@@ -164,10 +276,20 @@ class WorkspaceSmokeTests(unittest.TestCase):
         dialog = DeliveryReviewDialog(DEMO_DELIVERIES, self.window)
         buttons = [button.text() for button in dialog.findChildren(QPushButton)]
         self.assertIn("Подтвердить отправку", buttons)
+        table = dialog.findChild(QTableWidget)
+        self.assertEqual(table.columnCount(), 2)
+        self.assertIn("→", table.item(0, 1).text())
         dialog.close()
 
+    def test_final_processing_reviews_only_terminal_results(self):
+        final_page = self.window.pages.widget(3)
+        self.assertEqual(len(final_page.queue_rows), 0)
+        labels = [widget.text() for widget in final_page.findChildren(QLabel)]
+        self.assertNotIn("Слова выбранной папки", labels)
+        self.assertEqual(final_page.destination_list.count(), 0)
+
     def test_settings_contains_yandex_folder_section(self):
-        settings = self.window.pages.widget(6)
+        settings = self.window.pages.widget(7)
         tabs = settings.findChild(QTabWidget)
         self.assertIsNotNone(tabs)
         self.assertEqual(tabs.count(), 5)
@@ -175,9 +297,11 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertEqual(tabs.tabText(2), "Общее")
         self.assertEqual(tabs.tabText(3), "RexArticles")
         self.assertEqual(tabs.tabText(4), "RexResizer")
+        tabs.setCurrentIndex(1)
+        self.assertIsNotNone(tabs.currentWidget().findChild(QLineEdit, "localYandexRoot"))
 
     def test_general_settings_contains_shared_working_path(self):
-        settings = self.window.pages.widget(6)
+        settings = self.window.pages.widget(7)
         settings.tabs.setCurrentIndex(2)
         general = settings.tabs.currentWidget()
         parent_path = general.findChild(QLineEdit, "workingParentPath")
@@ -257,7 +381,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
             dialog.close()
 
     def test_rexresizer_settings_hide_result_organization(self):
-        settings = self.window.pages.widget(6)
+        settings = self.window.pages.widget(7)
         settings.tabs.setCurrentIndex(4)
         rex_page = settings.tabs.currentWidget()
         groups = [group.title() for group in rex_page.findChildren(QGroupBox)]
@@ -308,7 +432,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertTrue(all(item["width"] is None and item["height"] is None for item in deltas))
 
     def test_rexarticles_settings_keeps_original_sections(self):
-        settings = self.window.pages.widget(6)
+        settings = self.window.pages.widget(7)
         settings.tabs.setCurrentIndex(3)
         rex_page = settings.tabs.currentWidget()
         self.assertIsNone(rex_page.findChild(QTabWidget, "rexArticlesSettingsTabs"))
@@ -675,13 +799,13 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.assertEqual({row["size"] for row in resizer_print_sizes("ART", database)}, {"XL", "2XL"})
 
     def test_pipeline_layout_page_has_node_canvas(self):
-        layout_page = self.window.pages.widget(5)
+        layout_page = self.window.pages.widget(6)
         canvas = layout_page.findChild(QGraphicsView, "pipelineCanvas")
         self.assertIsNotNone(canvas)
         self.assertGreaterEqual(len(canvas.scene().items()), 6)
 
     def test_pipeline_profiles_have_fixed_entry_and_marketplace_outputs(self):
-        layout_page = self.window.pages.widget(5)
+        layout_page = self.window.pages.widget(6)
         self.assertEqual(layout_page.profile_list.count(), 4)
         canvas = layout_page.current_canvas()
         self.assertTrue(canvas.nodes["entry"].locked)
@@ -692,21 +816,21 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertEqual(classifier.outputs, ("orders", "stickers", "Не определено"))
 
     def test_pipeline_yandex_folder_ends_branch(self):
-        layout_page = self.window.pages.widget(5)
+        layout_page = self.window.pages.widget(6)
         canvas = layout_page.current_canvas()
         added = canvas.add_node("articles")
         self.assertFalse(canvas.connect_nodes("result", "Далее", added.key))
         self.assertEqual(canvas.nodes["result"].outputs, ())
 
     def test_pipeline_parallel_move_is_marked_invalid(self):
-        layout_page = self.window.pages.widget(5)
+        layout_page = self.window.pages.widget(6)
         canvas = layout_page.current_canvas()
         moving = canvas.add_node("folder", config={"storage": "Локально", "action": "Переместить", "path": "{working}"})
         self.assertTrue(canvas.connect_nodes("entry", "PDF", moving.key))
         self.assertTrue(moving.invalid)
 
     def test_pipeline_undo_redo_restores_added_node(self):
-        layout_page = self.window.pages.widget(5)
+        layout_page = self.window.pages.widget(6)
         canvas = layout_page.current_canvas()
         initial = len(canvas.nodes)
         added = canvas.add_node("manual")
@@ -717,7 +841,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertIn(added.key, canvas.nodes)
 
     def test_pipeline_live_connection_and_test_path(self):
-        layout_page = self.window.pages.widget(5)
+        layout_page = self.window.pages.widget(6)
         canvas = layout_page.current_canvas()
         added = canvas.add_node("manual", (300, 560))
         before = len(canvas.edges)
@@ -735,14 +859,14 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertEqual(canvas.nodes["market"].test_state, "current")
 
     def test_pipeline_nodes_snap_to_small_grid(self):
-        canvas = self.window.pages.widget(5).current_canvas()
+        canvas = self.window.pages.widget(6).current_canvas()
         node = canvas.add_node("manual", (317, 559))
         self.assertEqual((node.pos().x(), node.pos().y()), (320, 560))
         node.setPos(333, 571)
         self.assertEqual((node.pos().x(), node.pos().y()), (336, 576))
 
     def test_pipeline_except_groups_create_dynamic_outputs(self):
-        layout_page = self.window.pages.widget(5)
+        layout_page = self.window.pages.widget(6)
         layout_page.profile_list.setCurrentRow(1)
         canvas = layout_page.current_canvas()
         node = canvas.nodes["except"]
@@ -760,7 +884,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
             page.insert_text((50, 50), "Магазин: Test Store\nФутболка\nM\nчерный\nART001\nWB", fontsize=12, fontname="arialu")
             document.save(pdf)
             document.close()
-            canvas = self.window.pages.widget(5).current_canvas()
+            canvas = self.window.pages.widget(6).current_canvas()
             results = []
             canvas.test_result_ready.connect(results.append)
             canvas.set_test_mode(True)
@@ -768,10 +892,15 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.assertEqual(results[-1]["parsed"].store, "Test Store")
             self.assertEqual(results[-1]["parsed"].marketplace, "WB")
             self.assertTrue(results[-1]["steps"])
+            self.assertTrue(results[-1]["context"]["working"])
+            self.assertEqual(
+                set(results[-1]["execution_plan"]["visited_nodes"]),
+                {key for key, node in canvas.nodes.items() if node.test_state == "visited"},
+            )
             self.assertTrue(pdf.is_file())
 
     def test_pipeline_palette_contains_universal_sorting_nodes(self):
-        layout_page = self.window.pages.widget(5)
+        layout_page = self.window.pages.widget(6)
         labels = {
             layout_page.node_palette.item(index).data(Qt.ItemDataRole.UserRole)
             for index in range(layout_page.node_palette.count())
@@ -786,7 +915,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertTrue(all(palette.item(index).toolTip() for index in range(palette.count())))
 
     def test_pipeline_classifier_has_editable_outputs(self):
-        canvas = self.window.pages.widget(5).current_canvas()
+        canvas = self.window.pages.widget(6).current_canvas()
         node = canvas.add_node("classifier", config=PipelineCanvas.default_config("classifier"))
         self.assertEqual(node.outputs, ("orders", "stickers", "Не определено"))
         node.config["categories"].append({"id": "custom", "name": "Особый формат", "mode": "all", "rules": []})
@@ -865,7 +994,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
                 paths.append(str(path))
             text_path = Path(directory) / "notes.txt"
             text_path.write_text("custom workflow", encoding="utf-8")
-            canvas = self.window.pages.widget(5).current_canvas()
+            canvas = self.window.pages.widget(6).current_canvas()
             results = []
             canvas.test_result_ready.connect(results.append)
             canvas.set_test_mode(True)
@@ -873,13 +1002,13 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.assertEqual(results[-1]["kind"], "batch")
             self.assertEqual(len(results[-1]["results"]), 3)
             self.assertEqual(results[-1]["results"][-1]["context"]["extension"], ".txt")
-            visible = " ".join(widget.text() for widget in self.window.pages.widget(5).properties_content.findChildren(QLabel))
+            visible = " ".join(widget.text() for widget in self.window.pages.widget(6).properties_content.findChildren(QLabel))
             self.assertIn("delivery-0.pdf", visible)
             self.assertIn("delivery-1.pdf", visible)
             self.assertIn("notes.txt", visible)
 
     def test_pipeline_allows_multiple_copy_destinations(self):
-        canvas = self.window.pages.widget(5).current_canvas()
+        canvas = self.window.pages.widget(6).current_canvas()
         first = canvas.add_node("folder", config={"storage": "Локально", "action": "Копировать", "path": "/one"})
         second = canvas.add_node("folder", config={"storage": "Локально", "action": "Копировать", "path": "/two"})
         self.assertTrue(canvas.connect_nodes("entry", "PDF", first.key))
@@ -930,14 +1059,14 @@ class WorkspaceSmokeTests(unittest.TestCase):
             canvas.deleteLater()
 
     def test_pipeline_profile_can_be_duplicated_in_memory(self):
-        layout_page = self.window.pages.widget(5)
+        layout_page = self.window.pages.widget(6)
         initial = layout_page.profile_list.count()
         layout_page.duplicate_current_profile()
         self.assertEqual(layout_page.profile_list.count(), initial + 1)
         self.assertIn("копия", layout_page.profile_list.currentItem().text().lower())
 
     def test_pipeline_profiles_can_be_created_and_renamed(self):
-        layout_page = self.window.pages.widget(5)
+        layout_page = self.window.pages.widget(6)
         layout_page.rename_current_profile("Основной маршрут")
         current_key = layout_page.profile_list.currentItem().data(Qt.ItemDataRole.UserRole)
         current_profile = next(item for item in layout_page.profiles if item["key"] == current_key)
@@ -954,7 +1083,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertIn("Тест пути", text)
 
     def test_pipeline_profile_accepts_multiple_custom_assignments(self):
-        layout_page = self.window.pages.widget(5)
+        layout_page = self.window.pages.widget(6)
         initial = layout_page.assignment_list.count()
         layout_page.add_assignment("Новый магазин · Кружки")
         layout_page.add_assignment("Другой магазин · Стикеры")
@@ -966,7 +1095,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
     def test_route_preview_requires_explicit_action(self):
         dialog = RoutePreviewDialog(self.window)
         buttons = [button.text() for button in dialog.findChildren(QPushButton)]
-        self.assertIn("Подтвердить и отправить", buttons)
+        self.assertIn("Подтвердить отправку", buttons)
         dialog.close()
 
     @staticmethod
@@ -989,17 +1118,6 @@ class WorkspaceSmokeTests(unittest.TestCase):
                 }
             }
         }
-
-    @staticmethod
-    def _folder_item(supplies, path):
-        iterator = QTreeWidgetItemIterator(supplies.folder_tree)
-        while iterator.value():
-            item = iterator.value()
-            if item.data(0, Qt.ItemDataRole.UserRole) == path:
-                return item
-            iterator += 1
-        return None
-
 
 if __name__ == "__main__":
     unittest.main()

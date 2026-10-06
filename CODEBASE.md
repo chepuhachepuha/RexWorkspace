@@ -1,246 +1,141 @@
 # Карта кодовой базы Rex Workspace
 
-> Состояние: сверено с исходниками рабочего дерева на 2026-10-05. Пути относительны корню репозитория. `app.py` — главный, крупный UI-компонент; при его изменении сначала найдите класс страницы или диалога по этому документу.
+> Состояние сверено с рабочим деревом на 2026-10-06. `app.py` содержит представление и Qt-сигналы; состояние workflow, планирование и файловые операции находятся в отдельных модулях.
 
-## Подробная документация
+## Документация
 
-- [Архитектура](docs/architecture.md) — слои, точки входа и зависимости.
-- [Модули](docs/modules.md) — навигатор по файлам и соседним изменениям.
-- [Workflow](docs/workflows.md) — пошаговые пользовательские и фоновые процессы.
-- [Потоки данных](docs/data-flow.md) — модели, хранилища, состояния и инварианты.
-- [Внешние сервисы](docs/external-services.md) — библиотеки, локальная файловая система и границы неподключённых интеграций.
-- [Руководство по макету конвейера](docs/pipeline-editor-guide.md) — создание профилей, узлов, связей, правил и тестирование маршрута.
+- [Архитектура](docs/architecture.md)
+- [Модули](docs/modules.md)
+- [Workflow](docs/workflows.md)
+- [Потоки данных](docs/data-flow.md)
+- [Внешние сервисы](docs/external-services.md)
+- [Редактор конвейера](docs/pipeline-editor-guide.md)
 
-## 1. Назначение проекта
+## Назначение
 
-Rex Workspace — настольное приложение PySide6, объединяющее работу с PDF-поставками, локальный поиск принтов (RexArticles), пакетный ресайз изображений (RexResizer), визуальный макет маршрута и настройки.
+Rex Workspace — настольное PySide6-приложение для локального прохождения PDF-поставки через четыре ручных checkpoint-а:
 
-Основные рабочие сценарии:
+1. разбор и назначение исходного PDF;
+2. локальный поиск и проверка RexArticles;
+3. RexResizer, только если он присутствует в снимке профиля;
+4. ручные раскладки и финальные назначения.
 
-1. Загрузить PDF поставки → распарсить WB/Ozon → увидеть магазин, артикулы, размеры и места печати.
-2. В RexArticles найти локальные файлы принтов по правилам магазина и при необходимости создать ручный override.
-3. В RexResizer загрузить изображения/папки → применить пресет или особые размеры → сохранить 300 PPI копии, историю и миниатюру.
-4. В «Макете» собрать универсальный граф классификации/распределения и проверить один файл, пачку или папку без операций с файлами.
+Яндекс API пока не используется. Узлы `Яндекс Диск` отображаются в локальный корень из `workspace.json` и исполняются обычными безопасными файловыми операциями.
 
-Ограничения текущей реализации: Яндекс Диск, финальная обработка/переименование, история поставок и сохранение/дублирование профилей конвейера представлены UI-макетами; реального API, отправки и постоянного хранилища профилей нет.
-
-## 2. Архитектура и поток данных
+## Архитектура
 
 ```text
-main.py
-  ↓ run()
-rex_workspace/app.py: MainWindow + страницы/диалоги
-  ├─ PdfIngestionService → parsing.py → ParsedDelivery
-  │      ├─ SuppliesPage (очередь/маршруты — частично demo state)
-  │      └─ ArticlesPage → RexArticlesSearchService → rexarticles_engine.py
-  │                                      ↓
-  │                           локальные папки + stores.json + overrides
-  ├─ ResizerPage → rexresizer_engine.py → Pillow + history.db + previews/
-  │                       ↑                 ↑
-  │              rexresizer_settings.py ─── settings.json
-  └─ PipelineLayoutPage → PipelineCanvas → parse_delivery() (только тест пути)
+main.py → rex_workspace.app.run()
+                 ↓
+      MainWindow + страницы Qt
+                 ↓
+        WorkflowCoordinator
+       ├─ WorkflowRepository ── workflow.db
+       ├─ PipelineProfileStore ─ pipeline_profiles.json
+       ├─ WorkspaceSettings ─── workspace.json
+       ├─ PipelineExecutor ──── ExecutionPlan
+       └─ LocalRouteExecutor ── filesystem + operation journal
+                 ↓
+       RexArticles / RexResizer engines
 ```
 
-Направление зависимостей: UI зависит от всех доменных модулей; `parsing.py`, `data.py`, модули настроек и движки не зависят от UI-страниц. `rexarticles_engine.py` зависит от `parsing.py` и своих настроек. `rexresizer_engine.py` зависит от своих настроек. Асинхронные операции построены на `QThreadPool` и Qt-сигналах.
+UI зависит от координатора и движков. `workflow.py`, `pipeline_engine.py`, `file_operations.py`, `pipeline_profiles.py` и `workspace_settings.py` не зависят от Qt-страниц.
 
-## 3. Точки входа
+## Точки входа
 
-| Путь | Сущность | Использование |
+| Путь | Сущность | Назначение |
 | --- | --- | --- |
-| `main.py` | `__main__` → `rex_workspace.app.run()` | Запуск приложения: `python3 main.py`. |
-| `rex_workspace/app.py` | `run()` | Однократная миграция данных, нормализация range-записей, создание Qt-приложения и окна. |
-| `rex_workspace/app.py` | `create_application()` | Создаёт/переиспользует `QApplication`, задаёт имя и `APP_STYLE`; тесты используют её неявно через `MainWindow`. |
-| `tests/test_smoke.py` | `WorkspaceSmokeTests` | Headless smoke-регрессия UI, parser, RexArticles, RexResizer и pipeline. |
+| `main.py` | `__main__` | Запуск `python3 main.py`. |
+| `rex_workspace/app.py` | `run()` | Миграции RexArticles/RexResizer, создание приложения и окна. |
+| `rex_workspace/app.py` | `MainWindow` | Создаёт общие repository/settings/profile store/coordinator и восемь страниц. |
+| `tests/test_smoke.py` | `WorkspaceSmokeTests` | Регрессия существующего UI, parser и движков. |
+| `tests/test_workflow.py` | workflow test cases | Persistence, route executor, coordinator и UI-очереди. |
 
-## 4. Карта файлов
+## Карта файлов
 
-| Путь | Назначение | Основные сущности | Зависимости |
-| --- | --- | --- | --- |
-| `main.py` | Тонкий launcher. | `run` | `rex_workspace.app` |
-| `rex_workspace/app.py` | Все страницы, виджеты, диалоги, навигация и pipeline editor. | `MainWindow`, `SuppliesPage`, `ArticlesPage`, `ResizerPage`, `PipelineCanvas`, настройки/диалоги | Все модули пакета, PySide6, PyMuPDF (`fitz`) |
-| `rex_workspace/data.py` | Dataclass-модели и демонстрационные поставки/маршруты. | `Route`, `SubtypeRule`, `DeliveryPdf`, `Supply`, `DEMO_*` | `dataclasses` |
-| `rex_workspace/parsing.py` | Общий parser PDF WB/Ozon и кешируемая асинхронная загрузка. | `ParsedArticle`, `ParsedDelivery`, `WbSupplyParser`, `parse_delivery`, `PdfIngestionService` | PyMuPDF, pdfplumber, PySide6 |
-| `rex_workspace/rexarticles_engine.py` | Рекурсивная индексация, matcher-ы, поиск и ручные overrides. | `MATCHERS`, `search_delivery`, `RexArticlesSearchService`, `apply_manual_override` | `parsing`, `rexarticles_settings`, PySide6 |
-| `rex_workspace/rexarticles_settings.py` | Изолированное JSON-хранилище RexArticles и одноразовая миграция. | `migrate_legacy_settings`, `load/save_stores`, `load/save_overrides`, `rebuild_local_index` | файловая система, JSON |
-| `rex_workspace/rexresizer_engine.py` | Ресайз, SQLite-история/превью, диапазоны и асинхронная обработка. | `resize_to_cm`, `save_history`, `update_print_size`, `calculate_special_sizes`, `ResizeService` | Pillow, SQLite, `rexresizer_settings`, PySide6 |
-| `rex_workspace/rexresizer_settings.py` | JSON-конфигурация RexResizer, диапазоны размеров, миграция. | `migrate_legacy_data`, `store_ranges`, `validate_ranges`, `range_preset_info` | файловая система, JSON |
-| `rex_workspace/theme.py` | Единственная QSS-строка `APP_STYLE`. | `APP_STYLE` | PySide objectName-ы из `app.py` |
-| `rex_workspace/assets/` | SVG/PNG-иконки навигации и интерфейса. | — | `NavigationButton`, UI |
-| `tests/test_smoke.py` | Единый набор интеграционных smoke-тестов. | `WorkspaceSmokeTests` | все значимые модули |
-| `requirements.txt` | Зависимости запуска. | PySide6, PyMuPDF, pdfplumber, PyYAML, Pillow | Python environment |
-| `README.md` | Краткое описание, команда запуска и тестов. | — | актуализировать вместе с пользовательскими workflow |
-
-## 5. Основные классы и функции
-
-### UI и координация (`rex_workspace/app.py`)
-
-| Сущность | Ответственность; кто вызывает; вход → результат |
-| --- | --- |
-| `MainWindow` | Собирает `Sidebar`, общий `PdfIngestionService` и 7 страниц `QStackedWidget`; Qt запускает его, а sidebar и drag/drop переключают/направляют входные файлы. |
-| `SuppliesPage.add_pdf_paths()` / `_parser_result()` | Добавляет PDF в глобальный `DEMO_DELIVERIES`, передаёт пути в общий ingestion и обновляет строку результатом `ParsedDelivery`. Вход: файлы/папки → очередь поставок. |
-| `ArticlesPage.add_pdf_paths()` / `run_search()` | Хранит `ParsedDelivery` по пути, рисует дерево поставка→артикулы и передаёт доставки в `RexArticlesSearchService`. Вход: PDF → результаты поиска в дереве. |
-| `ArticlesPage._manual_override()` | Просит у пользователя файл и вызывает `apply_manual_override()` для всех одинаковых article/size в доставке; затем перезапускает поиск. |
-| `ResizerPage.add_paths()` / `process()` | Создаёт dict-строки через `build_image_data`, формирует задачи и историю, запускает `ResizeService`; по успешному сигналу сохраняет историю. Вход: изображения/папки → `!Измененные размеры/*_print_300dpi.*`, SQLite и preview. |
-| `PrintDatabaseDialog` | Редактирует канонические записи `print_sizes`; `_commit_database_row()` вызывает `update_print_size()` и при диапазоне синхронизирует его размеры. Вызывается лениво из `ResizerPage.show_database()`. |
-| `PipelineCanvas` | `QGraphicsView` редактора: узлы, связи, grid snap, history, validation и безопасный тест файла/пачки/папки. Поддерживает классификаторы, условия, метки, партии и несколько папок назначения. |
-| `PipelineTemplateEditor` | Визуальный редактор шаблона подпапки: текстовые сегменты и выбираемые переменные без ручного ввода фигурных скобок. |
-| `PipelineLayoutPage` | Управляет профилями в памяти, назначениями, панелью свойств и shortcuts Delete/Ctrl+Z/Ctrl+Shift+Z. Создание и дублирование работают до закрытия приложения; persistence не подключён. |
-| `RexArticlesSettingsWidget`, `RexResizerSettingsWidget`, `SizeRangesDialog` | Редактируют JSON-настройки и запускают пересборку локальных индексов/синхронизацию пресетов с БД. |
-
-### PDF и RexArticles
-
-| Сущность | Ответственность; вызовы; вход → результат |
-| --- | --- |
-| `parse_delivery()` — `parsing.py` | Вызывает `detect_supply_type()`, WB-parser либо Ozon table-parser; исключения превращает в `ParsedDelivery(status="Требует проверки")`. PDF-путь → неизменяемая модель доставки. |
-| `WbSupplyParser.parse()` | Сначала извлекает таблицы через pdfplumber, затем fallback по тексту PyMuPDF. PDF WB → магазин, артикулы, размеры, места печати. |
-| `parse_ozon_supply()` | Создаёт in-memory размеченный PDF через `_mark_ozon_pdf()`, затем читает таблицы. PDF Ozon → lists article/size/location. |
-| `PdfIngestionService.enqueue()` | Общий сервис для «Поставок» и RexArticles. Дедуплицирует pending-пути, кеширует по `(mtime_ns, size)` и отдаёт `result_ready(path, target, ParsedDelivery)` из worker-pool. |
-| `search_delivery()` — `rexarticles_engine.py` | Загружает правило `(store, WB|OZON)`, строит индекс локальной папки, выбирает matcher и возвращает `DeliverySearchResult`. |
-| `SimpleMatcher`, `RozenbergMatcher`, `AlekseevMatcher`, `PdfOnlyMatcher`, `KristabellMatcher` | Реализуют разные правила сопоставления имён; все через `BaseMatcher._finish()` учитывают extension filter и ручной override. |
-| `apply_manual_override()` | При обычном режиме сохраняет выбранный путь; при `copy_on_override` переименовывает файл внутри root либо копирует внешний в `overrided/`; затем сохраняет mapping. |
-| `RexArticlesSearchService.search()` | Запускает `search_delivery()` в четырёх потоках и публикует начало/результаты/окончание batch через сигналы. |
-
-### RexResizer
-
-| Сущность | Ответственность; вызовы; вход → результат |
-| --- | --- |
-| `build_image_data()` — `rexresizer_engine.py` | Разбирает имя, ищет точную историю `history_entry()` или стабильные `article_defaults()`, применяет preset. Путь изображения → mutable row dict для UI. |
-| `resize_to_cm()` | Масштабирует с сохранением пропорций до заданной ширины/высоты в см при 300 PPI; RGBA, JPEG получает белый фон. Вызывается `_ResizeWorker`. |
-| `ResizeService` | Асинхронно выполняет resize (до 4 потоков), пытается создать WebP-preview и шлёт result по строке. |
-| `save_history()` / `consolidate_print_ranges()` | Сохраняют одну каноническую запись для size range и мигрируют старые построчные записи. `run()` вызывает consolidation на старте. |
-| `update_print_size()` | Валидирует и атомарно заменяет редактируемую БД-запись, предотвращает дубликаты, переносит/копирует preview при смене магазина. |
-| `calculate_special_sizes()` | От anchor-размера проходит ordered ranges вперёд и назад, применяя независимые delta ширины/высоты; возвращает `SpecialSizePlan`. Вызывается после ручного изменения габарита в `ResizerPage`. |
-| `store_ranges()` / `validate_ranges()` — `rexresizer_settings.py` | Читают и валидируют named ranges: название уникально, каждый size находится ровно в одном диапазоне. |
-| `range_preset_info()` | Разрешает явный range preset или совместимый legacy per-size preset; отмечает конфликт разнородных legacy-значений. |
-
-## 6. Основные workflow
-
-### Импорт и поиск принтов
-
-`Пользователь добавляет PDF → MainWindow.dropEvent()/ArticlesPage.add_pdf_paths() → PdfIngestionService.enqueue(target="articles") → parse_delivery() worker → ArticlesPage._parser_result() → пользователь «Запустить» → RexArticlesSearchService.search() → search_delivery() → дерево статусов/найденных путей`.
-
-### Импорт в «Поставки»
-
-`PDF/папка → MainWindow.open_pdf_import() → SuppliesPage.add_pdf_paths() → PdfIngestionService.enqueue(target="supplies") → SuppliesPage._parser_result() → обновление DeliveryPdf, демонстрационных suggested/selected paths → DeliveryReviewDialog`.
-
-Последний диалог — только предпросмотр: отправки на Яндекс Диск не происходит.
-
-### Ручное уточнение RexArticles
-
-`«Уточнить» → ArticlesPage._manual_override() → file picker → apply_manual_override() → manual_overrides.json (+ optional copy/rename) → повторный RexArticlesSearchService.search() → обновлённая строка дерева`.
-
-### Ресайз
-
-`Изображения/папка → ResizerPage.add_paths() → build_image_data() + presets/history → пользователь меняет параметры → apply_preset() или calculate_special_sizes() → «Обработать пачку» → ResizeService/_ResizeWorker → resize_to_cm() + create_print_preview() → ResizerPage._item_finished() → save_history()`.
-
-### База принтов и диапазоны
-
-`Настройки диапазонов → SizeRangesDialog/RexResizerSettingsWidget → save_store_ranges()/save_range_presets() → sync_database_range_dimensions()`;
-
-`Редактирование строки БД → PrintDatabaseDialog._commit_database_row() → update_print_size() → sync_article_range_dimensions() → обновление таблицы и previews`.
-
-### Тест маршрута
-
-`«Тест пути» → файл/пачка/папка drag/drop → run_test_paths() → PDF при возможности проходит parse_delivery(), остальные файлы получают базовый контекст → классификаторы/условия/метки/партии → все конечные папки и предупреждения → только отображение`.
-
-## 7. Данные, хранилища и внешние зависимости
-
-| Данные | Где/формат | Кто использует |
+| Путь | Ответственность | Основные сущности |
 | --- | --- | --- |
-| PDF-модель | `ParsedDelivery`, `ParsedArticle` dataclass, только память | parser, SuppliesPage, ArticlesPage, pipeline test |
-| Очередь demo-поставок | глобальный mutable `DEMO_DELIVERIES` в `data.py` | SuppliesPage, тесты; не persistent |
-| Настройки RexArticles | `~/Library/Application Support/Rex Workspace/RexArticles/stores.json`, `config.json`, `manual_overrides.json`, `local_index.json` | settings + engine |
-| Настройки RexResizer | `~/Library/Application Support/Rex Workspace/RexResizer/settings.json` | settings + engine + UI |
-| История/превью RexResizer | `history.db` (`print_sizes`, `print_previews`) и `previews/<sha256>.webp` в том же каталоге | engine, PrintDatabaseDialog |
-| Legacy-данные | `~/Library/Application Support/RexArticles/` и `~/Library/Application Support/RexResizer/` | только one-time migration, источник не менять |
-| Локальные принты | рекурсивные папки из `stores.json`; допустимые типы определяет `SUPPORTED_EXTENSIONS` | RexArticles |
-| Выход ресайза | соседняя с исходным файлом папка `!Измененные размеры` | ResizerPage / Pillow |
-| Внешние библиотеки | PySide6, PyMuPDF, pdfplumber, Pillow | UI/PDF/изображения |
+| `rex_workspace/app.py` | UI, диалоги, навигация и визуальный редактор. | `MainWindow`, страницы этапов, `StoreSetupDialog`, `PipelineCanvas` |
+| `rex_workspace/workflow.py` | Модели workflow и SQLite. | `WorkflowJob`, `WorkflowStage`, `WorkflowArtifact`, `WorkflowRepository` |
+| `rex_workspace/workflow_service.py` | Переходы и рабочие папки job. | `WorkflowCoordinator` |
+| `rex_workspace/pipeline_engine.py` | Независимый расчёт и валидация графа. | `PipelineExecutor`, `ExecutionPlan`, `PlannedAction` |
+| `rex_workspace/file_operations.py` | Copy/move, Yandex mapping, конфликты и повторы. | `LocalRouteExecutor`, `OperationResult` |
+| `rex_workspace/pipeline_profiles.py` | Профили и назначения магазинов. | `PipelineProfileStore` |
+| `rex_workspace/workspace_settings.py` | Общие пути приложения. | `WorkspaceSettings`, `load/save_workspace_settings` |
+| `rex_workspace/parsing.py` | WB/Ozon parser и асинхронный cache. | `ParsedDelivery`, `parse_delivery`, `PdfIngestionService` |
+| `rex_workspace/rexarticles_engine.py` | Indexing, matchers, override, сборка файлов. | `search_delivery`, `collect_found_prints`, `RexArticlesSearchService` |
+| `rex_workspace/rexarticles_settings.py` | Настройки RexArticles. | stores/overrides/index helpers |
+| `rex_workspace/rexresizer_engine.py` | Resize, previews, история и размеры. | `ResizeService`, `resize_to_cm`, `save_history` |
+| `rex_workspace/rexresizer_settings.py` | Presets, ranges, stores/types/placements. | load/save/validation helpers |
+| `rex_workspace/mug_layout_engine.py` | Анализ alpha, нормализация, упаковка и экспорт листов кружек. | `CanvasPreset`, `PrintItem`, `LayoutResult`, `pack_prints` |
+| `rex_workspace/mug_layout_settings.py` | Встроенные и пользовательские пресеты холста. | `MugLayoutPresetStore`, `BUILTIN_PRESETS` |
+| `rex_workspace/data.py` | UI-адаптеры очередей и legacy demo fixtures. | `RouteDestination`, `DeliveryPdf`, `FinalRouteReview` |
 
-`PyYAML` указан в `requirements.txt`, но текущие Python-модули его не импортируют. API Яндекс Диска отсутствует — UI «подключён» использует статические папки `SuppliesPage.ROOT_FOLDERS`.
+`DEMO_DELIVERIES` и `DEMO_FINAL_RESULTS` сохранены только как legacy fixtures для прямого конструирования отдельных страниц. Рабочий `MainWindow` всегда передаёт coordinator, поэтому его очереди загружаются из SQLite.
 
-## 8. Dependency map
+## Workflow и checkpoint-ы
 
-```text
-app.py UI
-├── data.py (demo models/state)
-├── parsing.py (PDF → ParsedDelivery)
-│   └── PyMuPDF + pdfplumber
-├── rexarticles_engine.py
-│   ├── parsing.py
-│   └── rexarticles_settings.py → JSON + local filesystem
-├── rexresizer_engine.py
-│   ├── rexresizer_settings.py → JSON
-│   └── Pillow + SQLite + local filesystem
-└── theme.py (QSS)
+### 1. PDF_REVIEW
+
+`SuppliesPage.add_pdf_paths()` → `PdfIngestionService` → `ParsedDelivery` → `WorkflowCoordinator.create_job()` → `PipelineExecutor.plan()`.
+
+Если связка магазин/marketplace неизвестна, `StoreSetupDialog` требует название, явный выбор профиля и существующую папку принтов. Сохранение создаёт настройку RexArticles с matcher `Simple` и назначение профиля; отмена не создаёт workflow и убирает PDF из очереди. Ошибка parser-а и некорректный граф оставляют `Требует проверки`. Подтверждение выполняет PDF-actions через `LocalRouteExecutor`.
+
+В очереди длинные названия переносятся внутри карточки. Центральная панель показывает отдельные блоки папок, RexArticles и опционального RexResizer; полный путь папки переносится, а карандаш открывает её редактор. Удаление выбранной поставки очищает job и журнал SQLite, не затрагивая файлы.
+
+### 2. ARTICLES_REVIEW
+
+`ArticlesPage` показывает только jobs своего этапа. `search_delivery()` использует локальную папку магазина; `apply_manual_override()` сохраняет ручное соответствие. `collect_found_prints()` запрещает продолжение при ненайденной позиции и собирает уникальные файлы в `<working>/jobs/<job_id>/Принты`.
+
+### 3. RESIZER
+
+Этап существует только при наличии узла RexResizer в снимке профиля. `ResizerPage` получает папку одного job, использует существующие presets/редактирование/обработку. PDF/TIFF отображаются красным и передаются дальше без попытки resize.
+
+### 4. MANUAL_WAIT / FINAL_REVIEW
+
+Координатор вычисляет `input_path` ручного узла и запрещает совпадающие активные пути. `FinalProcessingPage` пересканирует каталоги и следит за ними через `QFileSystemWatcher`. После подтверждения готовые принты и ручные раскладки проходят final-actions; job становится `COMPLETED`.
+
+`HistoryPage` читает завершённые и ошибочные jobs из workflow repository.
+
+## Автораскладка принтов кружек
+
+`MugLayoutPage` — автономный инструмент вне workflow. Каждая добавленная папка рекурсивно собирается в отдельную группу и получает собственные листы; отдельные файлы образуют виртуальную группу. Общий пресет и четыре поля редактируются в немодальном окне настроек и сразу пересчитывают группы. Каждый принт приводится к жёсткой рамке 21,6 × 9,7 см при 300 ppi, а его alpha-bbox должен оставаться внутри полей холста. Рамки не пересекаются и сохраняют заданный зазор. Адаптивный preview целиком вписывает лист в панель; правый клик удаляет принт только из текущей сессии. Экспорт создаёт подпапку на группу и нумерует PNG от заданного для неё базового имени.
+
+## Хранилища
+
+Все пути ниже находятся в `~/Library/Application Support/Rex Workspace/`:
+
+| Файл/каталог | Данные |
+| --- | --- |
+| `workflow.db` | Jobs, этапы, profile snapshots, планы, артефакты, ошибки и журнал операций. |
+| `pipeline_profiles.json` | Редактируемые профили и назначения `store + marketplace`. |
+| `workspace.json` | Общий рабочий каталог и `local_yandex_root`. |
+| `RexArticles/` | `stores.json`, overrides и индекс. |
+| `RexResizer/` | `settings.json`, `history.db`, `previews/`. |
+| `mug_layout_presets.json` | Пользовательские размеры холста и зазоры автораскладки. |
+
+Начальные `PIPELINE_PROFILES` применяются только при первом заполнении. `WorkflowJob.profile_snapshot` не меняется при последующем редактировании профиля.
+
+## Безопасность файловых операций
+
+- Yandex-путь разрешается только внутри настроенного локального корня; `..` за его пределы запрещён.
+- Все копирования выполняются до единственного перемещения источника.
+- Уже скопированный одинаковый файл считается завершённым; повтор сверяет сохранённую сигнатуру результата.
+- Отличающийся destination не перезаписывается; ошибка остаётся на текущем checkpoint-е.
+- Удаление строки из интерфейса не удаляет пользовательские файлы.
+- Тест пути в `PipelineCanvas` использует `PipelineExecutor`, но не выполняет I/O.
+
+## Инварианты существующих движков
+
+- `parse_delivery()` возвращает `ParsedDelivery` даже при ошибке.
+- Ручной override RexArticles продолжает применяться ко всем одинаковым article/size.
+- RexResizer сохраняет отдельные defaults/history и обрабатывает только отмеченные поддерживаемые изображения.
+- Для скрытого `PipelineCanvas` начальное центрирование выполняется только в `showEvent()` через `_needs_initial_center`.
+
+## Проверка
+
+```bash
+QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
+python3 -m py_compile rex_workspace/*.py tests/*.py
+git diff --check
 ```
-
-## 9. Важные ограничения и инварианты
-
-- Не изменять legacy-каталоги: миграции копируют только отсутствующие файлы в `Rex Workspace`.
-- `PdfIngestionService` идентифицирует файл абсолютным resolved path и cache fingerprint `(mtime_ns, size)`; один и тот же pending PDF должен обслуживать все target-ы.
-- Parser не должен выбрасывать ошибки в UI/worker: проблемный PDF возвращает `ParsedDelivery(..., «Требует проверки»)`, а не exception.
-- Настройки RexArticles сейчас только локальные: не возвращать значение `source="yandex"` без новой реализации облачного пути.
-- `manual_overrides` привязан к ключу `store_supply_type` и `article_size`; при copy mode возможны rename/copy реальных файлов.
-- Размерный диапазон имеет стабильный `id`, уникальное имя и непересекающиеся `sizes`. В `print_sizes` хранятся канонические range-записи, не отдельные размеры.
-- Изменение width/height делает все строки одного article «Особенными» и распространяет расчёт по диапазонам; не обходить `calculate_special_sizes()`/sync-функции точечным SQL.
-- Ресайз создаёт файлы рядом с источником и перезаписывает одно preview на пару `(store, base)`; операция не чисто UI.
-- Pipeline: node `entry` locked; папка Яндекс Диска — terminal node; ветка с `Переместить` не может быть параллельной; у маршрутизирующих узлов обязаны быть связаны все выходы. Копирующий выход может иметь несколько назначений.
-- Скрытые canvases нельзя безусловно центрировать при конструировании: использовать `_needs_initial_center` и `showEvent`, иначе возможны рекурсия/item deleted ошибки.
-
-## 10. Где что менять
-
-- изменение UI/навигации/диалогов → `rex_workspace/app.py`; стили и objectName → `rex_workspace/theme.py` вместе;
-- импорт, parser PDF WB/Ozon, cache → `rex_workspace/parsing.py` и тесты в `tests/test_smoke.py`;
-- локальный поиск, matcher, ручное уточнение → `rex_workspace/rexarticles_engine.py`; schema/persist settings → `rex_workspace/rexarticles_settings.py`;
-- страницы и UX RexArticles → `ArticlesPage`, `RexArticlesSettingsWidget` в `rex_workspace/app.py` + два модуля выше;
-- ресайз изображений/300 PPI → `rex_workspace/rexresizer_engine.py` (`resize_to_cm`, `ResizeService`);
-- размеры, presets, size ranges → `rex_workspace/rexresizer_settings.py`, `RexResizerSettingsWidget` и `SizeRangesDialog`;
-- SQLite history/database/preview → `rex_workspace/rexresizer_engine.py` (`_connect`, `save_history`, `update_print_size`) + `PrintDatabaseDialog`;
-- бизнес-логика особенных размеров → `calculate_special_sizes`, `reference_candidates`, `range_deltas` + `ResizerPage._calculate_special_for_row`;
-- конвейер/граф/тест пути → `PipelineCanvas`, `PipelineNode`, `PipelineEdge`, `PIPELINE_PROFILES` в `rex_workspace/app.py`;
-- отправка/API Яндекс Диска → сейчас нет клиента; начать с `SuppliesPage`, `RoutePreviewDialog`, `YandexFolderPickerDialog` и выделить отдельный service;
-- тесты/регрессия → `tests/test_smoke.py`; запуск: `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v`.
-
-## 11. Связанные файлы, которые проверять вместе
-
-| При изменении | Проверить также |
-| --- | --- |
-| `ArticlesPage` | `parsing.py`, `rexarticles_engine.py`, `rexarticles_settings.py`, соответствующие tests |
-| matcher или override | `rexarticles_engine.py` + stores/overrides schema в `rexarticles_settings.py` + `RexArticlesSettingsWidget` |
-| parser WB/Ozon | `parsing.py` + `PdfIngestionService` consumers в `app.py` + parser smoke-тесты |
-| `ResizerPage` | `rexresizer_engine.py`, `rexresizer_settings.py`, `PrintDatabaseDialog`, tests |
-| таблица БД принтов | `PrintDatabaseDialog` + `print_sizes`/`update_print_size`/sync functions + preview tests |
-| size range/preset | `rexresizer_settings.py` + `calculate_special_sizes`/`save_history`/`consolidate_print_ranges` + settings UI |
-| Pipeline Canvas | `PipelineNode`, `PipelineEdge`, `PipelineLayoutPage`, `PIPELINE_PROFILES`, `theme.py`, pipeline tests |
-| objectName или layout | `app.py` + matching selector in `theme.py` + UI smoke-test assertions |
-
-## 12. Опасные места
-
-- **Сильная связанность:** `app.py` (~4200 строк) одновременно владеет UI, static demo state, pipeline rules и glue-кодом движков; локальная правка может затронуть другой экран.
-- **Глобальное mutable state:** `DEMO_DELIVERIES` меняется `SuppliesPage`; тесты и повторное открытие окна в одном процессе могут видеть прежние добавленные PDF/выбранные пути.
-- **Demo против реальности:** `DEMO_*`, `ROOT_FOLDERS`, «подключён Яндекс Диск», History/FinalProcessing и `PIPELINE_PROFILES` не подтверждают реальную синхронизацию, маршрутизацию или persistence.
-- **Дублирование правил:** ranges/presets существуют в JSON, а их каноническое отражение — в SQLite; синхронизация делается через engine-функции, не вручную.
-- **Побочные эффекты:** `apply_manual_override()` может переместить/скопировать файл; `migrate_*()` пишет в Application Support; `process()` пишет рядом с изображением; `create_print_preview()` заменяет WebP.
-- **Асинхронность:** worker objects удерживаются в set намеренно до сигнала завершения. Не удалять эти ссылки и не обновлять Qt widget из worker напрямую.
-- **Schema migration:** `_connect()` меняет SQLite schema (`reference_type`, `range_id`) и терпит read-only `OperationalError`; сохранять fallback-поведение для тестовых/ограниченных окружений.
-- **Неочевидное:** `rebuild_local_index()` пишет JSON, но `search_delivery()` каждый раз строит фактический индекс через обход файловой системы; не считать JSON-index источником поиска без изменения движка.
-
-## 13. Терминология
-
-| Термин | Значение в проекте |
-| --- | --- |
-| Поставка / delivery | Один входной PDF и его распарсенные артикулы (`ParsedDelivery`/`DeliveryPdf`). |
-| Магазин / store | Имя продавца; вместе с marketplace выбирает настройку поиска. |
-| Тип поставки | `WB` или `OZON` в настройках RexArticles; отображение Ozon нормализовано как `Ozon`. |
-| Matcher | Алгоритм сопоставления article/size с именем локального файла принта. |
-| Override | Ручно назначенный путь к файлу для конкретного article/size. |
-| Base / артикул принта | Имя принта без служебного префикса и `[size placement]`, ключ истории RexResizer. |
-| Range / диапазон | Именованная непересекающаяся группа размеров с постоянным `id`, например `XS-L`. |
-| Особенный | Ручной размер, вычисляемый от близкого reference type по соседним range delta. |
-| Preview | Компактный WebP в БД для пары магазин+артикул. |
-| Pipeline / макет | Редактируемый в памяти граф маршрута; сейчас не выполняет обработку, а только тестирует путь. |
-
-## 14. Правила обновления `CODEBASE.md`
-
-После значительных изменений архитектуры, добавления/удаления модулей, изменения публичных интерфейсов, основных workflow или зависимостей необходимо обновлять соответствующие разделы `CODEBASE.md`.

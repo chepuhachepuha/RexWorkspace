@@ -2,45 +2,38 @@
 
 | Путь | Назначение | Открыть вместе |
 | --- | --- | --- |
-| `main.py` | Минимальный launcher. | `rex_workspace/app.py` |
-| `rex_workspace/app.py` | UI, диалоги, orchestration, pipeline editor. | `theme.py`, тесты соответствующего экрана |
-| `rex_workspace/data.py` | Dataclass-модели и mutable demo state. | `SuppliesPage` в `app.py` |
-| `rex_workspace/parsing.py` | WB/Ozon parser и общий PDF cache/service. | `ArticlesPage`, `SuppliesPage`, parser tests |
-| `rex_workspace/rexarticles_engine.py` | Indexing, matcher-ы, поиск, override. | `rexarticles_settings.py`, `ArticlesPage` |
-| `rex_workspace/rexarticles_settings.py` | JSON stores/config/overrides, migration. | `RexArticlesSettingsWidget`, engine |
-| `rex_workspace/rexresizer_engine.py` | Pillow resize, SQLite history, preview, range calculations. | `rexresizer_settings.py`, `ResizerPage`, database dialog |
-| `rex_workspace/rexresizer_settings.py` | JSON config, range validation, presets, migration. | RexResizer engine/settings UI |
-| `rex_workspace/theme.py` | `APP_STYLE`, selectors по Qt objectName. | Любой UI-класс при смене objectName/layout |
-| `tests/test_smoke.py` | Smoke-покрытие продукта. | Меняемый модуль |
+| `rex_workspace/app.py` | Qt UI, страницы, диалоги, pipeline canvas и DI в `MainWindow`. | `theme.py`, UI-тесты |
+| `rex_workspace/workflow.py` | `WorkflowJob`, `WorkflowStage`, `WorkflowArtifact`, SQLite repository и журнал операций. | `workflow_service.py` |
+| `rex_workspace/workflow_service.py` | Координатор checkpoint-ов и рабочих папок. | `pipeline_engine.py`, `file_operations.py` |
+| `rex_workspace/pipeline_engine.py` | Чистые `PipelineExecutor`, `ExecutionPlan`, `PlannedAction`. | Pipeline canvas/tests |
+| `rex_workspace/file_operations.py` | Безопасный локальный copy/move executor, Yandex mapping и повторы. | `workflow.py` |
+| `rex_workspace/pipeline_profiles.py` | JSON-профили и постоянные назначения магазинов. | `PipelineLayoutPage`, `StoreSetupDialog` |
+| `rex_workspace/workspace_settings.py` | `workspace.json`: рабочая папка и локальный Yandex root. | Settings UI |
+| `rex_workspace/parsing.py` | WB/Ozon parser и общий PDF cache/service. | `SuppliesPage` |
+| `rex_workspace/rexarticles_engine.py` | Поиск, matcher-ы, override и сборка найденных файлов. | `rexarticles_settings.py`, `ArticlesPage` |
+| `rex_workspace/rexarticles_settings.py` | Папки принтов, matcher и overrides. | Settings UI |
+| `rex_workspace/rexresizer_engine.py` | Resize, история, previews и расчёт размеров. | `rexresizer_settings.py`, `ResizerPage` |
+| `rex_workspace/rexresizer_settings.py` | Stores/types/placements/ranges/presets. | RexResizer UI |
+| `rex_workspace/mug_layout_engine.py` | Нормализация рамки 21,6 × 9,7 см, alpha-анализ, упаковка, preview и PNG export. | `MugLayoutPage`, тесты автораскладки |
+| `rex_workspace/mug_layout_settings.py` | A4/A3 и постоянные пользовательские пресеты холста. | `MugLayoutPage` |
+| `tests/test_smoke.py` | Регрессия существующего UI и движков. | Меняемый экран/engine |
+| `tests/test_workflow.py` | Модели, persistence, executor, coordinator и сквозной workflow. | Новые workflow-модули |
 
-## Быстрый выбор точки изменения
+## Публичные контракты
 
-- UI, sidebar, page, dialog → `rex_workspace/app.py`; QSS одновременно в `rex_workspace/theme.py`.
-- PDF WB/Ozon, parser fallback, cache → `rex_workspace/parsing.py`.
-- Matcher или локальная индексация → `rex_workspace/rexarticles_engine.py`.
-- Папки/правила RexArticles и overrides schema → `rex_workspace/rexarticles_settings.py` + `RexArticlesSettingsWidget`.
-- 300 PPI, форматы, output files → `rex_workspace/rexresizer_engine.py` (`resize_to_cm`, `ResizeService`).
-- Stores/types/placements/ranges/presets → `rex_workspace/rexresizer_settings.py` + settings widgets.
-- SQLite `print_sizes`, previews, редактор записи → engine functions `print_sizes`, `save_history`, `update_print_size` + `PrintDatabaseDialog`.
-- Особенные размеры → `reference_candidates`, `range_deltas`, `calculate_special_sizes`, `ResizerPage._calculate_special_for_row`.
-- Pipeline nodes/edges/validation/test path → `PipelineNode`, `PipelineEdge`, `PipelineCanvas`, `PipelineLayoutPage`, `PIPELINE_PROFILES`.
-- Яндекс Диск → отдельного клиента нет; нынешние UI touchpoints: `SuppliesPage`, `YandexFolderPickerDialog`, `RoutePreviewDialog`.
-
-## Важные публичные сущности
-
-| Модуль | Сущность | Контракт |
-| --- | --- | --- |
-| `parsing.py` | `parse_delivery(path)` | Всегда возвращает `ParsedDelivery`, включая ошибочный PDF. |
-| `parsing.py` | `PdfIngestionService.enqueue(paths, target)` | Асинхронно шлёт `result_ready(path, target, result)`. |
-| `rexarticles_engine.py` | `search_delivery(delivery)` | Возвращает `DeliverySearchResult`; ищет только локальные файлы. |
-| `rexarticles_engine.py` | `apply_manual_override(...)` | Может изменять файловую систему при copy mode. |
-| `rexresizer_engine.py` | `build_image_data(path)` | Формирует mutable UI-row с recovered defaults/history. |
-| `rexresizer_engine.py` | `save_history(rows)` | Схлопывает члены range в каноническую запись. |
-| `rexresizer_engine.py` | `update_print_size(base, original_size, values)` | Валидирует/заменяет запись и корректирует preview при смене store. |
-| `rexresizer_engine.py` | `calculate_special_sizes(...)` | Возвращает `SpecialSizePlan` или warnings. |
+- `WorkflowRepository.save_job()/jobs()/active_jobs()` сохраняет и восстанавливает полное состояние задания; `delete_job()` атомарно удаляет job и журнал операций без файловых side effects.
+- `PipelineExecutor.plan(profile_snapshot, context)` возвращает сериализуемый `ExecutionPlan` и ошибки валидации.
+- `LocalRouteExecutor.execute(job_id, operations)` не перезаписывает конфликтующий файл и безопасно повторяет уже завершённые операции.
+- `WorkflowCoordinator.create_job()/confirm_pdf()/complete_articles()/complete_resize()/refresh_manual_inputs()/confirm_final()` выполняет переходы этапов.
+- `PipelineProfileStore.assign(store, marketplace, profile_key)` хранит назначение; активные job не пересчитываются.
+- `collect_found_prints(result, destination)` блокирует ненайденные позиции и копирует уникальные найденные файлы.
+- `pack_prints(items, preset, margins)` возвращает детерминированный `LayoutResult`; видимая заливка обязана находиться внутри `CanvasMargins`, а ошибки блокируют экспорт.
+- `export_layout(result, directory, base_name)` последовательно сохраняет нумерованные прозрачные PNG 300 ppi и не удаляет посторонние файлы.
 
 ## Проверка
 
-Основная команда: `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v`.
-
-Дополнительно: `python3 -m py_compile rex_workspace/*.py tests/test_smoke.py` и `git diff --check`.
+```bash
+QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
+python3 -m py_compile rex_workspace/*.py tests/*.py
+git diff --check
+```

@@ -176,6 +176,30 @@ class DeliverySearchResult:
     error: str = ""
 
 
+def collect_found_prints(result: DeliverySearchResult, destination: Path | str) -> list[str]:
+    """Copy each unique resolved print into a delivery working folder."""
+    missing = [item for item in result.articles if item.status != "Найден" or not item.matched_path]
+    if missing:
+        raise ValueError("Не все принты найдены")
+    target = Path(destination)
+    target.mkdir(parents=True, exist_ok=True)
+    copied = []
+    seen = set()
+    for item in result.articles:
+        source = Path(item.matched_path).resolve()
+        if source in seen:
+            continue
+        seen.add(source)
+        output = target / source.name
+        if output.exists():
+            if output.read_bytes() != source.read_bytes():
+                raise FileExistsError(f"В рабочей папке уже есть другой файл: {output.name}")
+        else:
+            shutil.copy2(source, output)
+        copied.append(str(output))
+    return copied
+
+
 def search_delivery(delivery: ParsedDelivery) -> DeliverySearchResult:
     stores = load_stores()
     supply_type = "OZON" if delivery.marketplace == "Ozon" else delivery.marketplace

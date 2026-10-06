@@ -17,6 +17,21 @@ class SubtypeRule:
 
 
 @dataclass
+class RouteDestination:
+    storage: str
+    action: str
+    path: str
+    node: str
+    manual: bool = False
+    resolved_path: str = ""
+
+    def is_valid(self) -> bool:
+        if not (self.storage.strip() and self.action.strip() and self.path.strip()):
+            return False
+        return self.storage != "Яндекс Диск" or bool(self.resolved_path.strip())
+
+
+@dataclass
 class DeliveryPdf:
     file_name: str
     source_path: str
@@ -30,6 +45,25 @@ class DeliveryPdf:
     processing_path: str = "RexArticles"
     articles: tuple[tuple[str, str, str], ...] = field(default_factory=tuple)
     parse_error: str = ""
+    profile: str = "Основной профиль"
+    destinations: list[RouteDestination] = field(default_factory=list)
+    workflow_id: str = ""
+
+
+@dataclass
+class FinalRouteReview:
+    title: str
+    source_path: str
+    result_type: str
+    source_delivery: str
+    store: str
+    profile: str
+    destinations: list[RouteDestination]
+    status: str = "Готово"
+    error: str = ""
+    workflow_id: str = ""
+    artifact_kind: str = ""
+    source_node: str = ""
 
 
 @dataclass(frozen=True)
@@ -91,6 +125,11 @@ DEMO_DELIVERIES = [
         article_count=46,
         print_type="Ручная",
         processing_path="RexArticles  ›  Папка на компьютере",
+        profile="Ручная печать WB",
+        destinations=[
+            RouteDestination("Локальная папка", "Копировать", "/Работа/Поставки/Kristabell 28.09", "Папка поставок"),
+            RouteDestination("Яндекс Диск", "Копировать", "/Архив/WB/28.09", "Архив WB"),
+        ],
     ),
     DeliveryPdf(
         "lika_dress_utro_28-09.pdf",
@@ -102,6 +141,10 @@ DEMO_DELIVERIES = [
         article_count=71,
         print_type="Resize",
         processing_path="RexArticles  ›  Resize  ›  Яндекс Диск",
+        profile="Resize Ozon",
+        destinations=[
+            RouteDestination("Яндекс Диск", "Переместить", "/Поставки/Resize/Lika Dress 28.09", "Resize"),
+        ],
     ),
     DeliveryPdf(
         "unknown_store_28-09.pdf",
@@ -112,6 +155,38 @@ DEMO_DELIVERIES = [
         [],
         "Требует проверки",
         processing_path="Маршрут не определён",
+        profile="Профиль не определён",
+    ),
+]
+
+
+DEMO_FINAL_RESULTS = [
+    FinalRouteReview(
+        "Kristabell 28.09",
+        "/Работа/Найденные_принты_все/Kristabell 28.09",
+        "Папка принтов",
+        "kristabell_utro_28-09.pdf",
+        "Kristabell",
+        "Ручная печать WB",
+        [RouteDestination("Яндекс Диск", "Переместить", "/Печать/Ручная/Kristabell 28.09", "Печать вручную")],
+    ),
+    FinalRouteReview(
+        "Kristabell_layout_28.09.pdf",
+        "/Работа/Найденные_принты_все/Kristabell_layout_28.09.pdf",
+        "Файл раскладки",
+        "kristabell_utro_28-09.pdf",
+        "Kristabell",
+        "Ручная печать WB",
+        [RouteDestination("Локальная папка", "Копировать", "/Раскладки/Готовые", "Готовая раскладка")],
+    ),
+    FinalRouteReview(
+        "Lika Dress 28.09",
+        "/Работа/Найденные_принты_все/Lika Dress 28.09",
+        "Папка принтов",
+        "lika_dress_utro_28-09.pdf",
+        "Lika Dress",
+        "Resize Ozon",
+        [RouteDestination("Яндекс Диск", "Переместить", "/Печать/Resize/Lika Dress 28.09", "Результат Resize")],
     ),
 ]
 

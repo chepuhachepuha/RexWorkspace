@@ -57,6 +57,7 @@ QPushButton#primaryButton {
     min-height: 40px; padding: 0 16px; font-weight: 600;
 }
 QPushButton#primaryButton:hover { background: #8b99ff; }
+QPushButton#primaryButton:disabled { background: #252b36; color: #667181; }
 QPushButton#secondaryButton {
     background: #242b36; color: #eef1f5; border: 1px solid #394252;
     border-radius: 9px; min-height: 36px; padding: 0 13px;
@@ -114,6 +115,18 @@ QListWidget#pipelineProfileList, QListWidget#pipelineAssignmentList {
     background: #11161d; border: 1px solid #29313d; border-radius: 9px;
     padding: 4px; outline: 0;
 }
+QScrollArea#routeDestinationBlocks {
+    background: #11161d; border: 1px solid #29313d; border-radius: 9px;
+    outline: 0;
+}
+QScrollArea#routeDestinationBlocks > QWidget > QWidget { background: #11161d; }
+QFrame#routeFolderBlock {
+    background: #171d26; border: 1px solid #29323f; border-radius: 8px;
+}
+QFrame#routeStageBlock {
+    background: #20263a; border: 1px solid #3b4660; border-radius: 8px;
+}
+QLabel#routePathLabel { color: #d6dce5; background: transparent; }
 QListWidget#pipelineProfileList::item, QListWidget#pipelineAssignmentList::item {
     border-radius: 7px; padding: 9px 8px; margin: 2px 0;
 }
@@ -220,11 +233,11 @@ QProgressBar {
 QProgressBar::chunk { background: #7c8cff; border-radius: 2px; }
 QScrollArea { border: 0; background: transparent; }
 QScrollArea > QWidget > QWidget { background: transparent; }
-QLineEdit, QComboBox {
+QLineEdit, QComboBox, QDoubleSpinBox {
     background: #11161d; border: 1px solid #303846; border-radius: 9px;
     min-height: 38px; padding: 0 10px; selection-background-color: #7c8cff;
 }
-QLineEdit:focus, QComboBox:focus { border: 1px solid #7c8cff; }
+QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus { border: 1px solid #7c8cff; }
 QComboBox::drop-down { border: 0; width: 25px; }
 QComboBox QAbstractItemView {
     background: #171c24; color: #eef1f5; border: 1px solid #303846;
@@ -313,6 +326,12 @@ QPushButton#thumbnailButton {
 }
 QPushButton#thumbnailButton:hover { background: #2a3341; color: white; }
 QLabel#imagePreview { background: #0c1016; border: 1px solid #262d38; border-radius: 12px; }
+QLabel#mugLayoutPreview {
+    background: #0c1016; color: #778291; border: 1px solid #262d38;
+    border-radius: 12px;
+}
+QListWidget#mugPrintList::item { min-height: 38px; }
+QListWidget#mugGroupList::item { min-height: 36px; }
 QFrame#databasePreviewPanel {
     background: #11161d; border: 1px solid #29313d; border-radius: 10px;
 }

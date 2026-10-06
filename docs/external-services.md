@@ -1,42 +1,38 @@
 # Внешние сервисы и зависимости
 
-## Подключённые локальные зависимости
+## Локальные зависимости
 
-| Компонент | Назначение | Точки использования |
-| --- | --- | --- |
-| PySide6 | Desktop UI, сигналы, thread pools, graphics view. | `app.py`, async services. |
-| PyMuPDF (`fitz`) | Чтение текста PDF, markup Ozon, pipeline test. | `parsing.py`, `app.py`. |
-| pdfplumber | Извлечение таблиц WB/Ozon. | `parsing.py`. |
-| Pillow | Ресайз, 300 PPI output, WebP preview. | `rexresizer_engine.py`. |
-| SQLite (stdlib) | База размеров и previews metadata. | `rexresizer_engine.py`. |
-| JSON/filesystem (stdlib) | Конфигурации, overrides, миграции, local index. | `*_settings.py`. |
+| Компонент | Назначение |
+| --- | --- |
+| PySide6 | Desktop UI, сигналы, worker pools, graphics view и file watcher. |
+| PyMuPDF / pdfplumber | Разбор PDF и свойства страниц для маршрута. |
+| Pillow | Resize 300 PPI, WebP previews, alpha-анализ и экспорт автораскладки кружек. |
+| SQLite stdlib | Workflow repository, журнал операций и RexResizer history. |
+| JSON/filesystem stdlib | Профили, настройки, overrides и локальные операции. |
 
-`PyYAML` есть в `requirements.txt`, но текущие исходники его не импортируют.
+## Яндекс Диск: локальная замена
 
-## Локальная файловая система
+HTTP-клиента, OAuth и Yandex API в этой версии нет. `storage="Яндекс Диск"` исполняется локально:
 
-- RexArticles рекурсивно читает user-selected local folders.
-- Override с copy mode может копировать или переименовывать пользовательский файл.
-- RexResizer пишет обработанные изображения в `!Измененные размеры` рядом с исходником.
-- RexResizer создаёт/заменяет preview WebP и меняет SQLite database в Application Support.
+```text
+<local_yandex_root>/<pipeline_path>
+```
 
-Эти операции — реальные side effects; не вызывайте их в preview/test сценарии без отдельного пользовательского действия.
+`LocalRouteExecutor` нормализует путь, запрещает выход за корень, создаёт каталоги и журналирует copy/move. В UI показывается фактический локальный путь. Если корень не настроен, подтверждение блокируется.
 
-## Яндекс Диск: текущая граница
+Поля токена, облачный browser и статус подключения не участвуют в рабочем workflow. Настройки содержат только выбор локального корня-замены.
 
-В проекте нет HTTP-клиента, OAuth, SDK или API-вызовов Яндекс Диска. Следующие элементы являются UI mockup:
+## Реальные side effects
 
-- статус «Яндекс Диск подключён»;
-- `SuppliesPage.ROOT_FOLDERS`;
-- `YandexFolderPickerDialog`;
-- `DeliveryReviewDialog` / `RoutePreviewDialog`;
-- pipeline nodes с `storage == "Яндекс Диск"`.
+- RexArticles читает выбранные локальные папки и может сохранять manual override.
+- Сборка результатов копирует уникальные найденные файлы в папку job.
+- RexResizer пишет в `!Измененные размеры` и обновляет свою историю.
+- Финальный executor копирует/перемещает файлы только после явного подтверждения.
+- Автораскладка читает локальные PNG/JPG, хранит только пользовательские пресеты и после явного действия пишет PNG в выбранную папку.
+- Тест пути конвейера не выполняет файловых операций.
 
-Pipeline тест интерпретирует Yandex folder как конечную точку, но не выполняет I/O. Перед добавлением настоящей интеграции выделите service/client вне `app.py`, определите credentials storage, операции list/create/upload и обработку ошибок/повторов.
+## За границами версии
 
-## Неподключённые продуктовые этапы
-
-- Финальная обработка и переименование — только static UI `FinalProcessingPage`.
-- История поставок — static table `HistoryPage`, не связана с `history.db` RexResizer.
-- Сохранение/дублирование pipeline profile — информационные сообщения, profiles не persistent.
-- Cloud search/Yandex Disk search, image processing после RexArticles и финальный output-copy pipeline отсутствуют.
+- Yandex API/OAuth и облачный поиск;
+- загрузка/листинг облачных папок;
+- автоматическое подтверждение этапов.
