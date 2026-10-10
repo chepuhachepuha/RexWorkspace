@@ -20,7 +20,8 @@
 - `yandex_token.age` и `yandex_identity.txt` — зашифрованный OAuth-токен и локальный age-ключ с правами `0600`;
 - `RexArticles/stores.json`, `manual_overrides.json` — папки поиска и overrides;
 - `RexResizer/settings.json`, `history.db`, `previews/` — настройки и история resize.
-- `mug_layout_presets.json` — пользовательские холсты автораскладки с собственными зазорами; список исходников и готовая раскладка не сохраняются.
+- `mug_layout_presets.json` — пользовательские размеры холстов автораскладки.
+- `mug_layout_settings.json` — выбранный пресет, глобальный зазор, поля и папка экспорта; список исходников и готовая раскладка не сохраняются.
 
 Встроенные профили записываются только при первом создании `pipeline_profiles.json`. При создании job профиль копируется в `profile_snapshot`; дальнейшие изменения файла не влияют на активную поставку.
 
@@ -30,7 +31,7 @@
 
 `PDF → ParsedDelivery → WorkflowJob + ExecutionPlan → PDF operations → найденные принты → optional resize → manual scan → final operations → COMPLETED`.
 
-Независимый поток автораскладки: `папки/PNG/JPG → группы + ручные solo-ограничения → общие настройки холста и полей → EXIF/alpha-анализ → рамка 2551 × 1146 + CanvasMargins → LayoutResult группы → одиночный/плиточный preview → подпапки с прозрачными PNG 300 ppi`. Он не читает и не записывает `workflow.db`.
+Независимый поток автораскладки: `папки/PNG/JPG → группы + ручные solo-ограничения → сохранённые пресет/глобальный зазор/поля → EXIF/alpha-анализ → рамка 2551 × 1146 + CanvasMargins → LayoutResult группы → одиночный/плиточный preview → сохранённая папка экспорта → подпапки с прозрачными PNG 300 ppi`. Он не читает и не записывает `workflow.db`.
 
 Рабочие файлы изолируются в `<working>/jobs/<job_id>/`. Человекочитаемое имя показывается в UI, но не используется как идентификатор.
 

@@ -34,7 +34,7 @@ from rex_workspace.app import (
     render_pipeline_segments,
 )
 from rex_workspace.mug_layout_engine import CanvasPreset, LayoutSheet, Placement, PrintItem, analyze_prints, pack_prints
-from rex_workspace.mug_layout_settings import MugLayoutPresetStore
+from rex_workspace.mug_layout_settings import MugLayoutPreferences, MugLayoutPreferencesStore, MugLayoutPresetStore
 from rex_workspace import data as workspace_data
 from rex_workspace.data import DEMO_DELIVERIES, DEMO_SUPPLIES
 from rex_workspace.parsing import ParsedArticle, ParsedDelivery, PdfIngestionService, parse_delivery
@@ -103,6 +103,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
             workspace_settings=WorkspaceSettings(str(root), str(root / "disk")),
             profile_store=PipelineProfileStore(root / "profiles.json", PIPELINE_PROFILES),
             mug_preset_store=MugLayoutPresetStore(root / "mug_presets.json"),
+            mug_preferences_store=MugLayoutPreferencesStore(root / "mug_settings.json"),
             yandex_service=self.yandex_service,
         )
 
@@ -189,8 +190,24 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertFalse(dialog.isHidden())
         self.assertEqual(page.current_preset().name, "A4 · книжный")
         self.assertEqual(page.current_margins().left_cm, 0.7)
+        dialog.gap.setValue(4.0)
+        self.assertEqual(page.current_gap_mm(), 4.0)
+        output_path = str(Path(self.state_directory.name) / "exports")
+        page.output_path.setText(output_path)
+        page._save_preferences()
+        restored = MugLayoutPage(page.preset_store, preferences_store=page.preferences_store)
+        self.assertEqual(restored.current_preset().key, page.current_preset().key)
+        self.assertEqual(restored.current_margins().left_cm, 0.7)
+        self.assertEqual(restored.current_gap_mm(), 4.0)
+        self.assertEqual(restored.output_path.text(), output_path)
+        restored.close()
+        page.preferences_store.save(MugLayoutPreferences("missing-preset", 4.0, page.current_margins(), output_path))
+        fallback = MugLayoutPage(page.preset_store, preferences_store=page.preferences_store)
+        self.assertEqual(fallback.current_preset().key, "a4-portrait")
+        self.assertEqual(page.preferences_store.load().preset_key, "a4-portrait")
+        fallback.close()
         preset_dialog = MugPresetDialog()
-        self.assertTrue(hasattr(preset_dialog, "gap"))
+        self.assertFalse(hasattr(preset_dialog, "gap"))
         preset_dialog.close()
         self.assertTrue(changes)
         self.assertGreater(page.group_list.maximumHeight(), 100)
@@ -199,7 +216,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
 
     def test_mug_layout_preview_fits_available_space(self):
         preview = MugLayoutPreview()
-        preset = CanvasPreset("test", "Test", 21.0, 29.7, 2.0)
+        preset = CanvasPreset("test", "Test", 21.0, 29.7)
         item = PrintItem("print.png", "print.png", content_bbox=(0, 0, 300, 200))
         sheet = LayoutSheet((Placement(item, 100, 120, 0),))
         image = Image.new("RGBA", (420, 594), (255, 255, 255, 255))
@@ -274,7 +291,10 @@ class WorkspaceSmokeTests(unittest.TestCase):
             page.add_paths([str(root)])
             group = page.current_group()
             group.forced_solo_paths.add(paths[1])
-            group.result = pack_prints(analyze_prints(group.paths), page.current_preset(), page.current_margins(), forced_solo_paths=group.forced_solo_paths)
+            group.result = pack_prints(
+                analyze_prints(group.paths), page.current_preset(), page.current_margins(),
+                gap_mm=page.current_gap_mm(), forced_solo_paths=group.forced_solo_paths,
+            )
             page.preview_tiles.resize(620, 420)
 
             page.set_preview_mode("tiles")

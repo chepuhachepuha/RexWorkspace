@@ -79,7 +79,7 @@ from .mug_layout_engine import (
     render_sheet_preview,
     validate_output_basename,
 )
-from .mug_layout_settings import MugLayoutPresetStore
+from .mug_layout_settings import MugLayoutPreferences, MugLayoutPreferencesStore, MugLayoutPresetStore
 from .rexarticles_engine import DeliverySearchResult, RexArticlesSearchService, apply_manual_override
 from .rexarticles_settings import load_config as load_rex_config, load_overrides, load_stores, migrate_legacy_settings, rebuild_local_index, save_overrides, save_stores
 from .rexresizer_engine import (
@@ -2597,13 +2597,14 @@ class MugLayoutWorkerSignals(QObject):
 
 
 class MugLayoutWorker(QRunnable):
-    def __init__(self, group_key: str, generation: int, paths: list[str], preset: CanvasPreset, margins: CanvasMargins, forced_solo_paths=(), preview_index: int = 0):
+    def __init__(self, group_key: str, generation: int, paths: list[str], preset: CanvasPreset, margins: CanvasMargins, gap_mm: float, forced_solo_paths=(), preview_index: int = 0):
         super().__init__()
         self.group_key = group_key
         self.generation = generation
         self.paths = paths
         self.preset = preset
         self.margins = margins
+        self.gap_mm = gap_mm
         self.forced_solo_paths = set(forced_solo_paths)
         self.preview_index = preview_index
         self.signals = MugLayoutWorkerSignals()
@@ -2612,6 +2613,7 @@ class MugLayoutWorker(QRunnable):
         try:
             result = pack_prints(
                 analyze_prints(self.paths), self.preset, self.margins,
+                gap_mm=self.gap_mm,
                 forced_solo_paths=self.forced_solo_paths,
             )
             tile_previews = tuple(
@@ -2940,21 +2942,15 @@ class MugPresetDialog(QDialog):
         self.name.setPlaceholderText("Например, Лист 30 × 40")
         self.width = QDoubleSpinBox()
         self.height = QDoubleSpinBox()
-        self.gap = QDoubleSpinBox()
         for field in (self.width, self.height):
             field.setRange(1.0, 200.0)
             field.setDecimals(2)
             field.setSuffix(" см")
         self.width.setValue(preset.width_cm if preset else 21.0)
         self.height.setValue(preset.height_cm if preset else 29.7)
-        self.gap.setRange(0.0, 50.0)
-        self.gap.setDecimals(1)
-        self.gap.setSuffix(" мм")
-        self.gap.setValue(preset.gap_mm if preset else 2.0)
         form.addRow("Название", self.name)
         form.addRow("Ширина", self.width)
         form.addRow("Высота", self.height)
-        form.addRow("Зазор", self.gap)
         root.addLayout(form)
         actions = QHBoxLayout()
         actions.addStretch()
@@ -2968,16 +2964,17 @@ class MugPresetDialog(QDialog):
         self.name.textChanged.connect(lambda text: self.save_button.setEnabled(bool(text.strip())))
         self.save_button.setEnabled(bool(self.name.text().strip()))
 
-    def values(self) -> tuple[str, float, float, float]:
-        return self.name.text().strip(), self.width.value(), self.height.value(), self.gap.value()
+    def values(self) -> tuple[str, float, float]:
+        return self.name.text().strip(), self.width.value(), self.height.value()
 
 
 class MugCanvasSettingsDialog(QDialog):
     settings_changed = Signal()
 
-    def __init__(self, preset_store: MugLayoutPresetStore, parent=None):
+    def __init__(self, preset_store: MugLayoutPresetStore, parent=None, preferences: MugLayoutPreferences | None = None):
         super().__init__(parent)
         self.preset_store = preset_store
+        preferences = preferences or MugLayoutPreferences()
         self.setWindowTitle("Настройки холста")
         self.setModal(False)
         self.setFixedWidth(440)
@@ -3008,6 +3005,18 @@ class MugCanvasSettingsDialog(QDialog):
         self.preset_detail = label("", "muted")
         root.addWidget(self.preset_detail)
 
+        root.addWidget(label("РАСКЛАДКА", "eyebrow"))
+        gap_row = QFormLayout()
+        self.gap = QDoubleSpinBox()
+        self.gap.setRange(0.0, 50.0)
+        self.gap.setDecimals(1)
+        self.gap.setSingleStep(0.5)
+        self.gap.setSuffix(" мм")
+        self.gap.setValue(preferences.gap_mm)
+        self.gap.valueChanged.connect(lambda _value: self.settings_changed.emit())
+        gap_row.addRow("Зазор между принтами", self.gap)
+        root.addLayout(gap_row)
+
         root.addWidget(label("ПОЛЯ ХОЛСТА", "eyebrow"))
         margins = QGridLayout()
         margins.setHorizontalSpacing(10)
@@ -3019,7 +3028,7 @@ class MugCanvasSettingsDialog(QDialog):
             field_widget.setDecimals(2)
             field_widget.setSingleStep(0.1)
             field_widget.setSuffix(" см")
-            field_widget.setValue(0.5)
+            field_widget.setValue(getattr(preferences.margins, f"{key}_cm"))
             field_widget.valueChanged.connect(lambda _value: self.settings_changed.emit())
             self.margin_fields[key] = field_widget
             row, pair = divmod(index, 2)
@@ -3034,7 +3043,7 @@ class MugCanvasSettingsDialog(QDialog):
         close_button.clicked.connect(self.close)
         actions.addWidget(close_button)
         root.addLayout(actions)
-        self.reload_presets()
+        self.reload_presets(preferences.preset_key)
 
     def current_preset(self) -> CanvasPreset | None:
         return self.preset_combo.currentData()
@@ -3044,6 +3053,9 @@ class MugCanvasSettingsDialog(QDialog):
             self.margin_fields["left"].value(), self.margin_fields["top"].value(),
             self.margin_fields["right"].value(), self.margin_fields["bottom"].value(),
         )
+
+    def current_gap_mm(self) -> float:
+        return self.gap.value()
 
     def reload_presets(self, selected_key: str = "") -> None:
         self.preset_combo.blockSignals(True)
@@ -3068,7 +3080,7 @@ class MugCanvasSettingsDialog(QDialog):
             self.edit_preset_button.setEnabled(False)
             self.delete_preset_button.setEnabled(False)
             return
-        self.preset_detail.setText(f"{preset.width_cm:g} × {preset.height_cm:g} см · зазор {preset.gap_mm:g} мм · 300 ppi")
+        self.preset_detail.setText(f"{preset.width_cm:g} × {preset.height_cm:g} см · 300 ppi")
         self.edit_preset_button.setEnabled(not preset.builtin)
         self.delete_preset_button.setEnabled(not preset.builtin)
 
@@ -3087,8 +3099,8 @@ class MugCanvasSettingsDialog(QDialog):
         dialog = MugPresetDialog(preset, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        name, width, height, gap = dialog.values()
-        updated = CanvasPreset(preset.key, name, width, height, gap, False)
+        name, width, height = dialog.values()
+        updated = CanvasPreset(preset.key, name, width, height, False)
         self.preset_store.update(updated)
         self.reload_presets(updated.key)
         self.settings_changed.emit()
@@ -3108,9 +3120,11 @@ class MugCanvasSettingsDialog(QDialog):
 class MugLayoutPage(QWidget):
     LOOSE_GROUP_KEY = "__loose_files__"
 
-    def __init__(self, preset_store: MugLayoutPresetStore | None = None, parent=None):
+    def __init__(self, preset_store: MugLayoutPresetStore | None = None, parent=None, preferences_store: MugLayoutPreferencesStore | None = None):
         super().__init__(parent)
         self.preset_store = preset_store or MugLayoutPresetStore()
+        self.preferences_store = preferences_store or MugLayoutPreferencesStore()
+        self.preferences = self.preferences_store.load()
         self.groups: list[MugLayoutGroup] = []
         self._generation_counter = 0
         self.preview_mode = "single"
@@ -3175,6 +3189,7 @@ class MugLayoutPage(QWidget):
         self.output_path = QLineEdit()
         self.output_path.setReadOnly(True)
         self.output_path.setPlaceholderText("Выберите папку")
+        self.output_path.setText(self.preferences.output_path)
         output_row.addWidget(self.output_path, 1)
         choose_output = button("…", "compactButton")
         choose_output.clicked.connect(self.choose_output)
@@ -3243,8 +3258,8 @@ class MugLayoutPage(QWidget):
         body.addWidget(self.preview_panel, 1)
         root.addLayout(body, 1)
 
-        self.canvas_settings = MugCanvasSettingsDialog(self.preset_store, self)
-        self.canvas_settings.settings_changed.connect(self.schedule_layout)
+        self.canvas_settings = MugCanvasSettingsDialog(self.preset_store, self, preferences=self.preferences)
+        self.canvas_settings.settings_changed.connect(self._canvas_settings_changed)
         self.preset_combo = self.canvas_settings.preset_combo
         self.preset_detail = self.canvas_settings.preset_detail
         self.margin_fields = self.canvas_settings.margin_fields
@@ -3261,6 +3276,8 @@ class MugLayoutPage(QWidget):
         self.next_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Right), self.preview_panel)
         self.next_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.next_shortcut.activated.connect(lambda: self.change_sheet(1))
+        if self.current_preset() and self.current_preset().key != self.preferences.preset_key:
+            self._save_preferences()
         self._update_preview()
 
     def current_preset(self) -> CanvasPreset | None:
@@ -3275,6 +3292,23 @@ class MugLayoutPage(QWidget):
 
     def current_margins(self) -> CanvasMargins:
         return self.canvas_settings.current_margins()
+
+    def current_gap_mm(self) -> float:
+        return self.canvas_settings.current_gap_mm()
+
+    def _save_preferences(self) -> None:
+        preset = self.current_preset()
+        self.preferences = MugLayoutPreferences(
+            preset.key if preset else "a4-portrait",
+            self.current_gap_mm(),
+            self.current_margins(),
+            self.output_path.text(),
+        )
+        self.preferences_store.save(self.preferences)
+
+    def _canvas_settings_changed(self) -> None:
+        self._save_preferences()
+        self.schedule_layout()
 
     def _margins_changed(self, _value: float) -> None:
         self.schedule_layout()
@@ -3539,7 +3573,7 @@ class MugLayoutPage(QWidget):
             return
         worker = MugLayoutWorker(
             group.key, generation, list(group.paths), self.current_preset(), self.current_margins(),
-            group.forced_solo_paths, group.preview_index,
+            self.current_gap_mm(), group.forced_solo_paths, group.preview_index,
         )
         worker.signals.finished.connect(self._layout_finished)
         worker.signals.failed.connect(self._layout_failed)
@@ -3712,6 +3746,7 @@ class MugLayoutPage(QWidget):
         selected = QFileDialog.getExistingDirectory(self, "Выберите папку результата", self.output_path.text())
         if selected:
             self.output_path.setText(selected)
+            self._save_preferences()
 
     def export(self) -> None:
         ready_groups = [group for group in self.groups if group.paths and group.result and group.result.sheets and not group.result.errors]
@@ -7023,7 +7058,7 @@ class Sidebar(QFrame):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, workflow_repository: WorkflowRepository | None = None, workspace_settings: WorkspaceSettings | None = None, profile_store: PipelineProfileStore | None = None, mug_preset_store: MugLayoutPresetStore | None = None, yandex_service: YandexDiskService | None = None):
+    def __init__(self, workflow_repository: WorkflowRepository | None = None, workspace_settings: WorkspaceSettings | None = None, profile_store: PipelineProfileStore | None = None, mug_preset_store: MugLayoutPresetStore | None = None, yandex_service: YandexDiskService | None = None, mug_preferences_store: MugLayoutPreferencesStore | None = None):
         super().__init__()
         self.setWindowTitle("Rex Workspace")
         self.resize(1240, 790)
@@ -7047,7 +7082,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(ArticlesPage(self.ingestion, self.workflow))
         self.pages.addWidget(ResizerPage(self.workflow))
         self.pages.addWidget(FinalProcessingPage(self.workflow, yandex_service=self.yandex_service))
-        self.pages.addWidget(MugLayoutPage(mug_preset_store))
+        self.pages.addWidget(MugLayoutPage(mug_preset_store, preferences_store=mug_preferences_store))
         self.pages.addWidget(HistoryPage(self.workflow))
         self.pages.addWidget(PipelineLayoutPage(self.profile_store, yandex_service=self.yandex_service))
         self.pages.addWidget(SettingsPage(self.workspace_settings, yandex_service=self.yandex_service))

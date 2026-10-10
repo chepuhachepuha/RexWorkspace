@@ -16,7 +16,7 @@
 | `rex_workspace/rexresizer_engine.py` | Resize, история, previews и расчёт размеров. | `rexresizer_settings.py`, `ResizerPage` |
 | `rex_workspace/rexresizer_settings.py` | Stores/types/placements/ranges/presets. | RexResizer UI |
 | `rex_workspace/mug_layout_engine.py` | Нормализация рамки 21,6 × 9,7 см, alpha-анализ, упаковка, preview и PNG export. | `MugLayoutPage`, тесты автораскладки |
-| `rex_workspace/mug_layout_settings.py` | A4/A3 и постоянные пользовательские пресеты холста. | `MugLayoutPage` |
+| `rex_workspace/mug_layout_settings.py` | A4/A3, пользовательские размеры холста и постоянные глобальные настройки автораскладки. | `MugLayoutPage` |
 | `tests/test_smoke.py` | Регрессия существующего UI и движков. | Меняемый экран/engine |
 | `tests/test_workflow.py` | Модели, persistence, executor, coordinator и сквозной workflow. | Новые workflow-модули |
 
@@ -28,7 +28,7 @@
 - `WorkflowCoordinator.create_job()/confirm_pdf()/complete_articles()/complete_resize()/refresh_manual_inputs()/confirm_final()` выполняет переходы этапов.
 - `PipelineProfileStore.assign(store, marketplace, profile_key)` хранит назначение; активные job не пересчитываются.
 - `collect_found_prints(result, destination)` блокирует ненайденные позиции и копирует уникальные найденные файлы.
-- `pack_prints(items, preset, margins, forced_solo_paths=...)` возвращает детерминированный `LayoutResult`; рамка не выходит за холст по вертикали, видимая заливка остаётся внутри `CanvasMargins`, рамки сохраняют зазор пресета, блок листа центрируется по X, а указанные solo-принты получают отдельные листы.
+- `pack_prints(items, preset, margins, gap_mm=..., forced_solo_paths=...)` возвращает детерминированный `LayoutResult`; видимая заливка остаётся внутри `CanvasMargins`, специальные пары расходятся к противоположным полям без глобального зазора, запрещённая смесь ориентаций отбрасывается, а указанные solo-принты получают отдельные листы.
 - `export_layout(result, directory, base_name)` последовательно сохраняет нумерованные прозрачные PNG 300 ppi и не удаляет посторонние файлы.
 - `YandexTokenStore.load()/save()/delete()` управляет локальной age-парой, а `YandexDiskClient.check_connection()/list_folders()` предоставляет read-only API для UI.
 

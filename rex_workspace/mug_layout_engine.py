@@ -33,7 +33,6 @@ class CanvasPreset:
     name: str
     width_cm: float
     height_cm: float
-    gap_mm: float = 2.0
     builtin: bool = False
 
     @property
@@ -43,10 +42,6 @@ class CanvasPreset:
     @property
     def height_px(self) -> int:
         return cm_to_px(self.height_cm)
-
-    @property
-    def gap_px(self) -> int:
-        return mm_to_px(self.gap_mm)
 
 @dataclass(frozen=True)
 class CanvasMargins:
@@ -120,6 +115,7 @@ class LayoutResult:
     sheets: tuple[LayoutSheet, ...]
     errors: tuple[PrintItem, ...] = ()
     margins: CanvasMargins = CanvasMargins()
+    gap_mm: float = 2.0
 
     @property
     def print_count(self) -> int:
@@ -189,6 +185,23 @@ def _overlap(first: Placement, second: Placement, gap: int) -> bool:
     )
 
 
+def _required_gap(first: Placement, second: Placement, preset: CanvasPreset, gap: int) -> int:
+    portrait = preset.height_px > preset.width_px
+    landscape = preset.width_px > preset.height_px
+    if portrait and first.rotation == second.rotation == 90:
+        return 0
+    if landscape and first.rotation == second.rotation == 0:
+        return 0
+    return gap
+
+
+def _orientation_mix_allowed(existing: tuple[Placement, ...], placement: Placement, preset: CanvasPreset) -> bool:
+    if preset.height_px <= preset.width_px:
+        return True
+    rotations = [value.rotation for value in existing] + [placement.rotation]
+    return not (rotations.count(0) >= 2 and 90 in rotations)
+
+
 def _placement_overhang(placement: Placement, preset: CanvasPreset) -> int:
     left, top, right, bottom = placement.frame_rect
     return max(0, -left) + max(0, -top) + max(0, right - preset.width_px) + max(0, bottom - preset.height_px)
@@ -199,6 +212,7 @@ def _candidate_placements(
     existing: tuple[Placement, ...],
     preset: CanvasPreset,
     margins: CanvasMargins,
+    gap_px: int,
 ) -> list[Placement]:
     candidates: list[Placement] = []
     safe_left, safe_top, safe_right, safe_bottom = margins.content_rect(preset)
@@ -207,23 +221,22 @@ def _candidate_placements(
         if bbox is None:
             continue
         frame_width, frame_height = _frame_size(rotation)
-        if frame_height > preset.height_px:
-            continue
         min_x, max_x = safe_left - bbox[0], safe_right - bbox[2]
-        min_y = max(safe_top - bbox[1], 0)
-        max_y = min(safe_bottom - bbox[3], preset.height_px - frame_height)
+        min_y, max_y = safe_top - bbox[1], safe_bottom - bbox[3]
         if min_x > max_x or min_y > max_y:
             continue
         xs = {min_x, max_x, 0, (safe_left + safe_right - frame_width) // 2}
         ys = {min_y, max_y, 0, (safe_top + safe_bottom - frame_height) // 2}
         for placed in existing:
             left, top, right, bottom = placed.frame_rect
-            xs.update((right + preset.gap_px, left - preset.gap_px - frame_width))
-            ys.update((bottom + preset.gap_px, top - preset.gap_px - frame_height))
+            xs.update((right + gap_px, left - gap_px - frame_width))
+            ys.update((bottom + gap_px, top - gap_px - frame_height))
         for x in sorted(value for value in xs if min_x <= value <= max_x):
             for y in sorted(value for value in ys if min_y <= value <= max_y):
                 placement = Placement(item, x, y, rotation)
-                if any(_overlap(placement, other, preset.gap_px) for other in existing):
+                if not _orientation_mix_allowed(existing, placement, preset):
+                    continue
+                if any(_overlap(placement, other, _required_gap(placement, other, preset, gap_px)) for other in existing):
                     continue
                 visible = placement.visible_bbox
                 if visible[0] < safe_left or visible[1] < safe_top or visible[2] > safe_right or visible[3] > safe_bottom:
@@ -240,9 +253,7 @@ def _feasible_orientation_count(item: PrintItem, preset: CanvasPreset, margins: 
         bbox = oriented_bbox(item.content_bbox, rotation)
         if bbox is None:
             continue
-        _frame_width, frame_height = _frame_size(rotation)
-        min_y = max(safe_top - bbox[1], 0)
-        max_y = min(safe_bottom - bbox[3], preset.height_px - frame_height)
+        min_y, max_y = safe_top - bbox[1], safe_bottom - bbox[3]
         min_x, max_x = safe_left - bbox[0], safe_right - bbox[2]
         if min_x <= max_x and min_y <= max_y:
             count += 1
@@ -269,9 +280,28 @@ def _center_sheet_on_vertical_axis(
     preset: CanvasPreset,
     margins: CanvasMargins,
 ) -> LayoutSheet:
-    """Center the frame group horizontally without moving visible pixels outside margins."""
+    """Align a sheet horizontally without moving visible pixels outside margins."""
     if not sheet.placements:
         return sheet
+    if len(sheet.placements) == 1 and sheet.placements[0].rotation == 90:
+        placement = sheet.placements[0]
+        safe_left, _safe_top, _safe_right, _safe_bottom = margins.content_rect(preset)
+        shift = safe_left - placement.visible_bbox[0]
+        return LayoutSheet((replace(placement, x=placement.x + shift),))
+    portrait = preset.height_px > preset.width_px
+    if len(sheet.placements) == 2 and portrait and all(value.rotation == 90 for value in sheet.placements):
+        left, right = sorted(sheet.placements, key=lambda value: (value.x, value.item.path.casefold()))
+        safe_left, _safe_top, safe_right, _safe_bottom = margins.content_rect(preset)
+        left = replace(left, x=left.x + safe_left - left.visible_bbox[0])
+        right = replace(right, x=right.x + safe_right - right.visible_bbox[2])
+        return LayoutSheet((left, right))
+    landscape = preset.width_px > preset.height_px
+    if len(sheet.placements) == 2 and landscape and all(value.rotation == 0 for value in sheet.placements):
+        top, bottom = sorted(sheet.placements, key=lambda value: (value.y, value.item.path.casefold()))
+        _safe_left, safe_top, _safe_right, safe_bottom = margins.content_rect(preset)
+        top = replace(top, y=top.y + safe_top - top.visible_bbox[1])
+        bottom = replace(bottom, y=bottom.y + safe_bottom - bottom.visible_bbox[3])
+        sheet = LayoutSheet((top, bottom))
     frame_left = min(placement.frame_rect[0] for placement in sheet.placements)
     frame_right = max(placement.frame_rect[2] for placement in sheet.placements)
     desired_shift = round((preset.width_px - frame_left - frame_right) / 2)
@@ -291,6 +321,7 @@ def pack_prints(
     preset: CanvasPreset,
     margins: CanvasMargins = CanvasMargins(),
     *,
+    gap_mm: float = 2.0,
     forced_solo_paths=(),
     beam_width: int = 96,
 ) -> LayoutResult:
@@ -298,16 +329,17 @@ def pack_prints(
     valid = [item for item in items if not item.error and item.content_bbox is not None]
     safe_left, safe_top, safe_right, safe_bottom = margins.content_rect(preset)
     margins_valid = all(value >= 0 for value in (margins.left_cm, margins.top_cm, margins.right_cm, margins.bottom_cm))
-    preset_valid = preset.width_px > 0 and preset.height_px > 0 and preset.gap_px >= 0
+    gap_px = mm_to_px(gap_mm)
+    preset_valid = preset.width_px > 0 and preset.height_px > 0 and gap_mm >= 0
     if not preset_valid or not margins_valid or safe_left >= safe_right or safe_top >= safe_bottom:
         message = "Некорректный пресет холста" if not preset_valid else "Поля не оставляют рабочей области холста"
         invalid.extend(replace(item, error=message) for item in valid)
-        return LayoutResult(preset, (), tuple(invalid), margins)
+        return LayoutResult(preset, (), tuple(invalid), margins, gap_mm)
 
     forced_solo_keys = {str(Path(path)).casefold() for path in forced_solo_paths}
     placeable: list[PrintItem] = []
     for item in valid:
-        if _candidate_placements(item, (), preset, margins):
+        if _candidate_placements(item, (), preset, margins, gap_px):
             placeable.append(item)
         else:
             invalid.append(replace(item, error="Видимая область не помещается на выбранный холст"))
@@ -328,11 +360,11 @@ def pack_prints(
         expanded: list[tuple[tuple[Placement, ...], ...]] = []
         for state in states:
             for sheet_index, sheet in enumerate(state):
-                for placement in _candidate_placements(item, sheet, preset, margins):
+                for placement in _candidate_placements(item, sheet, preset, margins, gap_px):
                     sheets = list(state)
                     sheets[sheet_index] = sheet + (placement,)
                     expanded.append(tuple(sheets))
-            for placement in _candidate_placements(item, (), preset, margins):
+            for placement in _candidate_placements(item, (), preset, margins, gap_px):
                 expanded.append(state + ((placement,),))
         unique = {}
         for state in expanded:
@@ -350,14 +382,14 @@ def pack_prints(
         for sheet in sorted(best, key=lambda value: (-len(value), tuple(item.item.path.casefold() for item in value)))
     )
     solo_sheets = tuple(
-        LayoutSheet((_candidate_placements(item, (), preset, margins)[0],))
+        LayoutSheet((_candidate_placements(item, (), preset, margins, gap_px)[0],))
         for item in sorted(solo, key=lambda value: value.path.casefold())
     )
     sheets = tuple(
         _center_sheet_on_vertical_axis(sheet, preset, margins)
         for sheet in regular_sheets + solo_sheets
     )
-    return LayoutResult(preset, sheets, tuple(invalid), margins)
+    return LayoutResult(preset, sheets, tuple(invalid), margins, gap_mm)
 
 
 def _paste_clipped(canvas: Image.Image, image: Image.Image, x: int, y: int) -> None:

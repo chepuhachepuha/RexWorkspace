@@ -17,11 +17,17 @@ from rex_workspace.mug_layout_engine import (
     PrintItem,
     analyze_print,
     export_layout,
+    mm_to_px,
     normalize_image,
     pack_prints,
     validate_output_basename,
 )
-from rex_workspace.mug_layout_settings import BUILTIN_PRESETS, MugLayoutPresetStore
+from rex_workspace.mug_layout_settings import (
+    BUILTIN_PRESETS,
+    MugLayoutPreferences,
+    MugLayoutPreferencesStore,
+    MugLayoutPresetStore,
+)
 
 
 class MugLayoutEngineTests(unittest.TestCase):
@@ -47,7 +53,7 @@ class MugLayoutEngineTests(unittest.TestCase):
     def test_transparent_a4_prints_fit_three_without_frame_overlap(self):
         item = analyze_print(self.transparent_print())
         items = [replace(item, path=f"{item.path}#{index}", name=f"{index}.png") for index in range(3)]
-        for preset, expected_counts in zip(BUILTIN_PRESETS[:2], ([3], [2, 1])):
+        for preset, expected_counts in zip(BUILTIN_PRESETS[:2], ([3], [3])):
             result = pack_prints(items, preset)
             self.assertFalse(result.errors)
             self.assertEqual([len(sheet.placements) for sheet in result.sheets], expected_counts)
@@ -59,13 +65,12 @@ class MugLayoutEngineTests(unittest.TestCase):
                     self.assertGreaterEqual(top, safe[1])
                     self.assertLessEqual(right, safe[2])
                     self.assertLessEqual(bottom, safe[3])
-                    self.assertGreaterEqual(placement.frame_rect[1], 0)
-                    self.assertLessEqual(placement.frame_rect[3], preset.height_px)
                 for first_index, first in enumerate(sheet.placements):
                     for second in sheet.placements[first_index + 1:]:
                         l1, t1, r1, b1 = first.frame_rect
                         l2, t2, r2, b2 = second.frame_rect
-                        separated = r1 + preset.gap_px <= l2 or r2 + preset.gap_px <= l1 or b1 + preset.gap_px <= t2 or b2 + preset.gap_px <= t1
+                        gap_px = mm_to_px(result.gap_mm)
+                        separated = r1 + gap_px <= l2 or r2 + gap_px <= l1 or b1 + gap_px <= t2 or b2 + gap_px <= t1
                         self.assertTrue(separated)
 
     def test_full_a4_prints_fit_only_two_per_sheet(self):
@@ -94,19 +99,21 @@ class MugLayoutEngineTests(unittest.TestCase):
         self.assertFalse(result.errors)
         self.assertEqual(result.sheets[0].placements[0].rotation, 90)
 
-    def test_frames_never_overhang_canvas_vertically(self):
-        first = analyze_print(self.full_print("first.jpg"))
-        second = analyze_print(self.full_print("second.jpg"))
-        sparse_path = self.root / "sparse.png"
-        sparse = Image.new("RGBA", (2000, 900), (0, 0, 0, 0))
-        ImageDraw.Draw(sparse).rectangle((176, 127, 659, 790), fill=(255, 210, 20, 255))
-        sparse.save(sparse_path)
-        result = pack_prints([first, second, analyze_print(sparse_path)], BUILTIN_PRESETS[0])
-        self.assertEqual(len(result.sheets), 2)
-        for sheet in result.sheets:
-            for placement in sheet.placements:
-                self.assertGreaterEqual(placement.frame_rect[1], 0)
-                self.assertLessEqual(placement.frame_rect[3], result.preset.height_px)
+    def test_transparent_vertical_overhang_allows_three_frames_with_four_mm_gap(self):
+        item = analyze_print(self.transparent_print())
+        items = [replace(item, path=f"{item.path}#{index}", name=f"{index}.png") for index in range(3)]
+        margins = CanvasMargins(0.3, 0.3, 0.3, 0.3)
+        result = pack_prints(items, BUILTIN_PRESETS[0], margins, gap_mm=4.0)
+        self.assertFalse(result.errors)
+        self.assertEqual([len(sheet.placements) for sheet in result.sheets], [3])
+        self.assertTrue(any(placement.frame_rect[1] < 0 or placement.frame_rect[3] > result.preset.height_px for placement in result.sheets[0].placements))
+        safe = margins.content_rect(result.preset)
+        for placement in result.sheets[0].placements:
+            left, top, right, bottom = placement.visible_bbox
+            self.assertGreaterEqual(left, safe[0])
+            self.assertGreaterEqual(top, safe[1])
+            self.assertLessEqual(right, safe[2])
+            self.assertLessEqual(bottom, safe[3])
 
     def test_forced_solo_print_gets_its_own_sheet(self):
         items = [analyze_print(self.transparent_print(f"print-{index}.png")) for index in range(3)]
@@ -117,7 +124,7 @@ class MugLayoutEngineTests(unittest.TestCase):
         self.assertEqual(len(solo_sheets[0].placements), 1)
         placement = solo_sheets[0].placements[0]
         self.assertEqual(placement.rotation, 90)
-        self.assertLessEqual(abs(placement.frame_rect[0] + placement.frame_rect[2] - result.preset.width_px), 1)
+        self.assertEqual(placement.visible_bbox[0], result.margins.left_px)
 
     def test_each_sheet_frame_group_is_centered_on_canvas_vertical_axis(self):
         item = analyze_print(self.full_print())
@@ -128,7 +135,48 @@ class MugLayoutEngineTests(unittest.TestCase):
         left = min(placement.frame_rect[0] for placement in sheet.placements)
         right = max(placement.frame_rect[2] for placement in sheet.placements)
         self.assertLessEqual(abs(left + right - result.preset.width_px), 1)
-        self.assertEqual(sheet.placements[1].frame_rect[0] - sheet.placements[0].frame_rect[2], result.preset.gap_px)
+
+    def test_matching_pair_is_pushed_to_opposite_canvas_sides_ignoring_gap(self):
+        item = analyze_print(self.full_print())
+        items = [replace(item, path=f"{item.path}#{index}", name=f"{index}.jpg") for index in range(2)]
+        margins = CanvasMargins()
+        portrait = pack_prints(items, BUILTIN_PRESETS[0], margins, gap_mm=50.0)
+        landscape = pack_prints(items, BUILTIN_PRESETS[1], margins, gap_mm=50.0)
+
+        self.assertEqual([len(sheet.placements) for sheet in portrait.sheets], [2])
+        portrait_placements = sorted(portrait.sheets[0].placements, key=lambda value: value.x)
+        self.assertTrue(all(value.rotation == 90 for value in portrait_placements))
+        self.assertEqual(portrait_placements[0].visible_bbox[0], margins.left_px)
+        self.assertEqual(portrait_placements[1].visible_bbox[2], portrait.preset.width_px - margins.right_px)
+        self.assertLess(
+            portrait_placements[1].frame_rect[0] - portrait_placements[0].frame_rect[2],
+            mm_to_px(portrait.gap_mm),
+        )
+
+        self.assertEqual([len(sheet.placements) for sheet in landscape.sheets], [2])
+        landscape_placements = sorted(landscape.sheets[0].placements, key=lambda value: value.y)
+        self.assertTrue(all(value.rotation == 0 for value in landscape_placements))
+        self.assertEqual(landscape_placements[0].visible_bbox[1], margins.top_px)
+        self.assertEqual(landscape_placements[1].visible_bbox[3], landscape.preset.height_px - margins.bottom_px)
+        self.assertLess(
+            landscape_placements[1].frame_rect[1] - landscape_placements[0].frame_rect[3],
+            mm_to_px(landscape.gap_mm),
+        )
+
+    def test_portrait_sheet_never_mixes_two_horizontal_with_vertical_print(self):
+        preset = CanvasPreset("tall", "Tall", 21.0, 50.0)
+        horizontal = PrintItem("horizontal.png", "horizontal.png", content_bbox=(297, 105, 2253, 1041))
+        vertical_only = PrintItem("vertical.png", "vertical.png", content_bbox=(0, 0, PRINT_WIDTH_PX, PRINT_HEIGHT_PX))
+        items = [
+            replace(horizontal, path="horizontal-1.png"),
+            replace(horizontal, path="horizontal-2.png"),
+            vertical_only,
+        ]
+        result = pack_prints(items, preset)
+        self.assertFalse(result.errors)
+        for sheet in result.sheets:
+            rotations = [placement.rotation for placement in sheet.placements]
+            self.assertFalse(rotations.count(0) >= 2 and 90 in rotations)
 
     def test_horizontal_frames_are_centered_on_canvas_vertical_axis(self):
         item = analyze_print(self.transparent_print())
@@ -228,13 +276,28 @@ class MugLayoutEngineTests(unittest.TestCase):
 
     def test_custom_presets_round_trip(self):
         store = MugLayoutPresetStore(self.root / "presets.json")
-        created = store.create("Мой лист", 30.0, 40.0, 2.5)
+        created = store.create("Мой лист", 30.0, 40.0)
         self.assertEqual(len(store.presets()), 5)
-        updated = CanvasPreset(created.key, "Новый лист", 31.0, 41.0, 3.0)
+        updated = CanvasPreset(created.key, "Новый лист", 31.0, 41.0)
         store.update(updated)
         self.assertEqual(store.custom_presets()[0].name, "Новый лист")
         store.delete(created.key)
         self.assertEqual(store.custom_presets(), [])
+
+    def test_legacy_preset_gap_is_ignored_and_preferences_round_trip(self):
+        presets_path = self.root / "presets.json"
+        presets_path.write_text(
+            '[{"key":"legacy","name":"Старый","width_cm":30,"height_cm":40,"gap_mm":7}]',
+            encoding="utf-8",
+        )
+        preset = MugLayoutPresetStore(presets_path).custom_presets()[0]
+        self.assertEqual((preset.width_cm, preset.height_cm), (30.0, 40.0))
+        self.assertFalse(hasattr(preset, "gap_mm"))
+
+        preferences_store = MugLayoutPreferencesStore(self.root / "settings.json")
+        expected = MugLayoutPreferences("legacy", 4.0, CanvasMargins(0.3, 0.4, 0.5, 0.6), str(self.root))
+        preferences_store.save(expected)
+        self.assertEqual(preferences_store.load(), expected)
 
 
 if __name__ == "__main__":
