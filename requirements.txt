@@ -3,3 +3,4 @@ PyMuPDF
 pdfplumber
 PyYAML
 Pillow
+pyrage>=1.2,<2

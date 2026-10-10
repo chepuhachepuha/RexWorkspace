@@ -10,11 +10,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import fitz
 from PIL import Image
 from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QComboBox, QGraphicsView, QGroupBox, QLabel, QLineEdit, QPushButton, QTabWidget, QTableWidget
 
 from rex_workspace.app import (
     DeliveryReviewDialog,
     MainWindow,
+    MugLayoutPage,
+    MugPresetDialog,
     MugLayoutPreview,
     PIPELINE_PROFILES,
     PipelineCanvas,
@@ -23,13 +26,15 @@ from rex_workspace.app import (
     ResizerPreviewDialog,
     RexResizerSettingsWidget,
     RoutePreviewDialog,
+    YandexFolderPickerDialog,
     collect_pdf_paths,
     create_application,
     evaluate_pipeline_rule,
     pipeline_period,
     render_pipeline_segments,
 )
-from rex_workspace.mug_layout_engine import CanvasPreset, LayoutSheet, Placement, PrintItem
+from rex_workspace.mug_layout_engine import CanvasPreset, LayoutSheet, Placement, PrintItem, analyze_prints, pack_prints
+from rex_workspace.mug_layout_settings import MugLayoutPresetStore
 from rex_workspace import data as workspace_data
 from rex_workspace.data import DEMO_DELIVERIES, DEMO_SUPPLIES
 from rex_workspace.parsing import ParsedArticle, ParsedDelivery, PdfIngestionService, parse_delivery
@@ -58,6 +63,7 @@ from rex_workspace.rexresizer_settings import migrate_legacy_data, range_preset_
 from rex_workspace.pipeline_profiles import PipelineProfileStore
 from rex_workspace.workflow import WorkflowRepository
 from rex_workspace.workspace_settings import WorkspaceSettings
+from rex_workspace.yandex_disk import YandexDiskService, YandexTokenStore
 
 
 class WorkspaceSmokeTests(unittest.TestCase):
@@ -68,10 +74,36 @@ class WorkspaceSmokeTests(unittest.TestCase):
     def setUp(self):
         self.state_directory = TemporaryDirectory()
         root = Path(self.state_directory.name)
+        self.yandex_calls = []
+
+        def yandex_transport(url, headers, _timeout):
+            from urllib.parse import parse_qs, urlparse
+            self.yandex_calls.append((url, headers))
+            if "/resources?" not in url:
+                return {"user": {"login": "tester"}}
+            query = parse_qs(urlparse(url).query)
+            path = query.get("path", ["/"])[0]
+            if path == "/":
+                items = [
+                    {"name": "Архив", "path": "disk:/Архив", "type": "dir"},
+                    {"name": "readme.txt", "path": "disk:/readme.txt", "type": "file"},
+                ]
+            elif path == "/Архив":
+                items = [{"name": "WB", "path": "disk:/Архив/WB", "type": "dir", "_embedded": {"total": 0}}]
+            else:
+                items = []
+            return {"_embedded": {"items": items, "total": len(items), "offset": 0, "limit": 200}}
+
+        self.yandex_service = YandexDiskService(
+            YandexTokenStore(root / "yandex_token.age", root / "yandex_identity.txt"),
+            transport=yandex_transport,
+        )
         self.window = MainWindow(
             workflow_repository=WorkflowRepository(root / "workflow.db"),
             workspace_settings=WorkspaceSettings(str(root), str(root / "disk")),
             profile_store=PipelineProfileStore(root / "profiles.json", PIPELINE_PROFILES),
+            mug_preset_store=MugLayoutPresetStore(root / "mug_presets.json"),
+            yandex_service=self.yandex_service,
         )
 
     def tearDown(self):
@@ -136,6 +168,13 @@ class WorkspaceSmokeTests(unittest.TestCase):
 
     def test_mug_layout_canvas_settings_are_reused_and_live(self):
         page = self.window.pages.widget(4)
+        page_title = next(widget for widget in page.findChildren(QLabel) if widget.text() == "Автораскладка принтов кружек")
+        self.assertFalse(page_title.wordWrap())
+        self.assertEqual(page.load_button.text(), "Загрузить")
+        self.assertEqual(page.remove_group_button.text(), "Удалить")
+        button_texts = {widget.text() for widget in page.findChildren(QPushButton)}
+        self.assertNotIn("Очистить", button_texts)
+        self.assertNotIn("Удалить выбранные принты", button_texts)
         dialog = page.canvas_settings
         changes = []
         dialog.settings_changed.connect(lambda: changes.append(dialog.current_margins()))
@@ -150,6 +189,9 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertFalse(dialog.isHidden())
         self.assertEqual(page.current_preset().name, "A4 · книжный")
         self.assertEqual(page.current_margins().left_cm, 0.7)
+        preset_dialog = MugPresetDialog()
+        self.assertTrue(hasattr(preset_dialog, "gap"))
+        preset_dialog.close()
         self.assertTrue(changes)
         self.assertGreater(page.group_list.maximumHeight(), 100)
         self.assertGreater(page.print_list.maximumHeight(), 70)
@@ -178,6 +220,92 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertLessEqual(second_size.height(), preview.height() - 24)
         self.assertNotEqual(first_size, second_size)
         self.assertNotEqual(first_region, second_region)
+
+    def test_mug_layout_print_edits_have_group_history(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = []
+            for index in range(3):
+                path = root / f"print-{index}.png"
+                Image.new("RGBA", (80, 40), (255, 100, 20, 255)).save(path)
+                paths.append(str(path.resolve()))
+            page = self.window.pages.widget(4)
+            page.schedule_layout = lambda _group_key="": None
+            page.add_paths([str(root)])
+            group = page.current_group()
+
+            page.move_path_to_separate_sheet(paths[0])
+            self.assertIn(paths[0], group.forced_solo_paths)
+            with patch("rex_workspace.app.QApplication.focusWidget", return_value=None):
+                page.undo_print_edit()
+                self.assertNotIn(paths[0], group.forced_solo_paths)
+                page.redo_print_edit()
+                self.assertIn(paths[0], group.forced_solo_paths)
+
+            page.remove_path_from_current_group(paths[0])
+            self.assertNotIn(paths[0], group.paths)
+            with patch("rex_workspace.app.QApplication.focusWidget", return_value=None):
+                page.undo_print_edit()
+                self.assertEqual(group.paths[0], paths[0])
+                self.assertIn(paths[0], group.forced_solo_paths)
+                page.redo_print_edit()
+                self.assertNotIn(paths[0], group.paths)
+
+            first_history_size = len(group.undo_stack)
+            with TemporaryDirectory() as second_directory:
+                Image.new("RGBA", (80, 40), (20, 120, 255, 255)).save(Path(second_directory) / "other.png")
+                page.add_paths([second_directory])
+                self.assertEqual(page.current_group().undo_stack, [])
+                page.group_list.setCurrentRow(0)
+                self.assertEqual(len(page.current_group().undo_stack), first_history_size)
+
+    def test_mug_layout_tiles_hover_open_and_back(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = []
+            for index in range(3):
+                path = root / f"print-{index}.png"
+                image = Image.new("RGBA", (2551, 1146), (0, 0, 0, 0))
+                image.paste((240, 80 + index * 30, 30, 255), (297, 105, 2253, 1041))
+                image.save(path)
+                paths.append(str(path.resolve()))
+            page = self.window.pages.widget(4)
+            page.schedule_layout = lambda _group_key="": None
+            page.add_paths([str(root)])
+            group = page.current_group()
+            group.forced_solo_paths.add(paths[1])
+            group.result = pack_prints(analyze_prints(group.paths), page.current_preset(), page.current_margins(), forced_solo_paths=group.forced_solo_paths)
+            page.preview_tiles.resize(620, 420)
+
+            page.set_preview_mode("tiles")
+            self.assertEqual(page.preview_stack.currentWidget(), page.preview_tiles)
+            self.assertEqual(len(page.preview_tiles._tiles), 2)
+            self.assertEqual(page.single_view_button.text(), "")
+            self.assertEqual(page.tiles_view_button.text(), "")
+            self.assertFalse(page.single_view_button.icon().isNull())
+            self.assertFalse(page.tiles_view_button.icon().isNull())
+            self.assertEqual(page.single_view_button.toolTip(), "По одной")
+            self.assertEqual(page.tiles_view_button.toolTip(), "Плитки")
+
+            page.preview_tiles._tile_hovered(0, True)
+            self.assertFalse(page.preview_tiles._hover_preview.isHidden())
+            page.preview_tiles._tile_hovered(0, False)
+            self.assertTrue(page.preview_tiles._hover_preview.isHidden())
+            page.preview_tiles.sheet_clicked.emit(1)
+            self.assertEqual(page.preview_stack.currentWidget(), page.preview_image)
+            self.assertFalse(page.back_to_tiles_button.isHidden())
+            page.back_to_tiles()
+            self.assertEqual(page.preview_stack.currentWidget(), page.preview_tiles)
+            self.assertTrue(page.back_to_tiles_button.isHidden())
+
+            page.set_preview_mode("single")
+            cached_count = len(group.preview_cache)
+            page.set_preview_mode("tiles")
+            self.assertEqual(len(group.preview_cache), cached_count)
+
+            group.preview_index = 0
+            page.next_shortcut.activated.emit()
+            self.assertEqual(group.preview_index, 1)
 
     def test_sidebar_stays_compact(self):
         sidebar = self.window.sidebar
@@ -299,6 +427,48 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertEqual(tabs.tabText(4), "RexResizer")
         tabs.setCurrentIndex(1)
         self.assertIsNotNone(tabs.currentWidget().findChild(QLineEdit, "localYandexRoot"))
+
+    def test_yandex_token_is_verified_saved_and_deleted_from_settings(self):
+        settings = self.window.settings_page
+        settings.tabs.setCurrentIndex(1)
+        token = settings.findChild(QLineEdit, "yandexToken")
+        save = settings.findChild(QPushButton, "saveYandexToken")
+        delete = settings.findChild(QPushButton, "deleteYandexToken")
+
+        self.assertEqual(token.echoMode(), QLineEdit.EchoMode.Password)
+        token.setText("secret-token")
+        save.click()
+        for _ in range(100):
+            self.app.processEvents()
+            if self.yandex_service.has_token:
+                break
+            QTest.qWait(10)
+
+        self.assertTrue(self.yandex_service.has_token)
+        self.assertEqual(settings.yandex_status.text(), "Подключён")
+        self.assertNotIn(b"secret-token", self.yandex_service.token_store.token_path.read_bytes())
+        self.assertEqual(self.window.sidebar.cloud_title.text(), "Яндекс Диск подключён")
+
+        delete.click()
+        self.assertFalse(self.yandex_service.has_token)
+        self.assertFalse(self.yandex_service.token_store.token_path.exists())
+        self.assertEqual(settings.yandex_status.text(), "Не подключён")
+
+    def test_yandex_folder_picker_loads_only_real_folders(self):
+        self.yandex_service.save_verified("secret-token")
+        dialog = YandexFolderPickerDialog(self.yandex_service.client(), "/Архив", self.window)
+        for _ in range(100):
+            self.app.processEvents()
+            root = dialog.tree.topLevelItem(0)
+            if bool(root.data(0, dialog.LOADED_ROLE)):
+                break
+            QTest.qWait(10)
+
+        root = dialog.tree.topLevelItem(0)
+        self.assertEqual(root.childCount(), 1)
+        self.assertEqual(root.child(0).text(0), "Архив")
+        self.assertEqual(dialog.selected_path(), "/Архив")
+        dialog.close()
 
     def test_general_settings_contains_shared_working_path(self):
         settings = self.window.pages.widget(7)

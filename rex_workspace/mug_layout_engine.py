@@ -48,7 +48,6 @@ class CanvasPreset:
     def gap_px(self) -> int:
         return mm_to_px(self.gap_mm)
 
-
 @dataclass(frozen=True)
 class CanvasMargins:
     left_cm: float = 0.5
@@ -208,8 +207,11 @@ def _candidate_placements(
         if bbox is None:
             continue
         frame_width, frame_height = _frame_size(rotation)
+        if frame_height > preset.height_px:
+            continue
         min_x, max_x = safe_left - bbox[0], safe_right - bbox[2]
-        min_y, max_y = safe_top - bbox[1], safe_bottom - bbox[3]
+        min_y = max(safe_top - bbox[1], 0)
+        max_y = min(safe_bottom - bbox[3], preset.height_px - frame_height)
         if min_x > max_x or min_y > max_y:
             continue
         xs = {min_x, max_x, 0, (safe_left + safe_right - frame_width) // 2}
@@ -238,7 +240,11 @@ def _feasible_orientation_count(item: PrintItem, preset: CanvasPreset, margins: 
         bbox = oriented_bbox(item.content_bbox, rotation)
         if bbox is None:
             continue
-        if safe_left - bbox[0] <= safe_right - bbox[2] and safe_top - bbox[1] <= safe_bottom - bbox[3]:
+        _frame_width, frame_height = _frame_size(rotation)
+        min_y = max(safe_top - bbox[1], 0)
+        max_y = min(safe_bottom - bbox[3], preset.height_px - frame_height)
+        min_x, max_x = safe_left - bbox[0], safe_right - bbox[2]
+        if min_x <= max_x and min_y <= max_y:
             count += 1
     return count
 
@@ -258,11 +264,34 @@ def _state_score(sheets: tuple[tuple[Placement, ...], ...], preset: CanvasPreset
     return len(sheets), -sum(value * value for value in counts), rotations, overhang, position, _state_key(sheets)
 
 
+def _center_sheet_on_vertical_axis(
+    sheet: LayoutSheet,
+    preset: CanvasPreset,
+    margins: CanvasMargins,
+) -> LayoutSheet:
+    """Center the frame group horizontally without moving visible pixels outside margins."""
+    if not sheet.placements:
+        return sheet
+    frame_left = min(placement.frame_rect[0] for placement in sheet.placements)
+    frame_right = max(placement.frame_rect[2] for placement in sheet.placements)
+    desired_shift = round((preset.width_px - frame_left - frame_right) / 2)
+    safe_left, _safe_top, safe_right, _safe_bottom = margins.content_rect(preset)
+    minimum_shift = max(safe_left - placement.visible_bbox[0] for placement in sheet.placements)
+    maximum_shift = min(safe_right - placement.visible_bbox[2] for placement in sheet.placements)
+    if minimum_shift > maximum_shift:
+        return sheet
+    shift = max(minimum_shift, min(desired_shift, maximum_shift))
+    if not shift:
+        return sheet
+    return LayoutSheet(tuple(replace(placement, x=placement.x + shift) for placement in sheet.placements))
+
+
 def pack_prints(
     items: list[PrintItem],
     preset: CanvasPreset,
     margins: CanvasMargins = CanvasMargins(),
     *,
+    forced_solo_paths=(),
     beam_width: int = 96,
 ) -> LayoutResult:
     invalid = [item for item in items if item.error or item.content_bbox is None]
@@ -275,6 +304,7 @@ def pack_prints(
         invalid.extend(replace(item, error=message) for item in valid)
         return LayoutResult(preset, (), tuple(invalid), margins)
 
+    forced_solo_keys = {str(Path(path)).casefold() for path in forced_solo_paths}
     placeable: list[PrintItem] = []
     for item in valid:
         if _candidate_placements(item, (), preset, margins):
@@ -282,13 +312,17 @@ def pack_prints(
         else:
             invalid.append(replace(item, error="Видимая область не помещается на выбранный холст"))
 
+    solo = [item for item in placeable if item.path.casefold() in forced_solo_keys]
     def restrictiveness(item: PrintItem) -> tuple:
         orientations = _feasible_orientation_count(item, preset, margins)
         bbox = item.content_bbox or (0, 0, 0, 0)
         area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
         return orientations, -area, item.path.casefold()
 
-    ordered = sorted(placeable, key=restrictiveness)
+    ordered = sorted(
+        (item for item in placeable if item.path.casefold() not in forced_solo_keys),
+        key=restrictiveness,
+    )
     states: list[tuple[tuple[Placement, ...], ...]] = [()]
     for item in ordered:
         expanded: list[tuple[tuple[Placement, ...], ...]] = []
@@ -311,9 +345,17 @@ def pack_prints(
             break
 
     best = min(states, key=lambda value: _state_score(value, preset)) if states else ()
-    sheets = tuple(
+    regular_sheets = tuple(
         LayoutSheet(tuple(sorted(sheet, key=lambda value: (value.y, value.x, value.item.path.casefold()))))
         for sheet in sorted(best, key=lambda value: (-len(value), tuple(item.item.path.casefold() for item in value)))
+    )
+    solo_sheets = tuple(
+        LayoutSheet((_candidate_placements(item, (), preset, margins)[0],))
+        for item in sorted(solo, key=lambda value: value.path.casefold())
+    )
+    sheets = tuple(
+        _center_sheet_on_vertical_axis(sheet, preset, margins)
+        for sheet in regular_sheets + solo_sheets
     )
     return LayoutResult(preset, sheets, tuple(invalid), margins)
 

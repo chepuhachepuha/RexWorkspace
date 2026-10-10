@@ -17,17 +17,20 @@
 - `workflow.db` — jobs и журнал файловых операций;
 - `pipeline_profiles.json` — профили и назначения `магазин + marketplace`;
 - `workspace.json` — рабочий каталог и локальный корень Яндекс Диска;
+- `yandex_token.age` и `yandex_identity.txt` — зашифрованный OAuth-токен и локальный age-ключ с правами `0600`;
 - `RexArticles/stores.json`, `manual_overrides.json` — папки поиска и overrides;
 - `RexResizer/settings.json`, `history.db`, `previews/` — настройки и история resize.
-- `mug_layout_presets.json` — пользовательские холсты автораскладки; список исходников и готовая раскладка не сохраняются.
+- `mug_layout_presets.json` — пользовательские холсты автораскладки с собственными зазорами; список исходников и готовая раскладка не сохраняются.
 
 Встроенные профили записываются только при первом создании `pipeline_profiles.json`. При создании job профиль копируется в `profile_snapshot`; дальнейшие изменения файла не влияют на активную поставку.
+
+Поток выбора облачной папки: `SettingsPage → проверка токена → YandexTokenStore → YandexDiskService → YandexFolderPickerDialog → ленивые GET /resources`. Проводник читает только папки; выбранный путь записывается в профиль или ручное назначение.
 
 ## Поток поставки
 
 `PDF → ParsedDelivery → WorkflowJob + ExecutionPlan → PDF operations → найденные принты → optional resize → manual scan → final operations → COMPLETED`.
 
-Независимый поток автораскладки: `папки/PNG/JPG → группы → общие настройки холста и полей → EXIF/alpha-анализ → рамка 2551 × 1146 + CanvasMargins → LayoutResult группы → адаптивный интерактивный preview → подпапки с прозрачными PNG 300 ppi`. Он не читает и не записывает `workflow.db`.
+Независимый поток автораскладки: `папки/PNG/JPG → группы + ручные solo-ограничения → общие настройки холста и полей → EXIF/alpha-анализ → рамка 2551 × 1146 + CanvasMargins → LayoutResult группы → одиночный/плиточный preview → подпапки с прозрачными PNG 300 ppi`. Он не читает и не записывает `workflow.db`.
 
 Рабочие файлы изолируются в `<working>/jobs/<job_id>/`. Человекочитаемое имя показывается в UI, но не используется как идентификатор.
 

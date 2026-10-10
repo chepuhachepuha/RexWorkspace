@@ -20,7 +20,7 @@ Rex Workspace — настольное PySide6-приложение для ло�
 3. RexResizer, только если он присутствует в снимке профиля;
 4. ручные раскладки и финальные назначения.
 
-Яндекс API пока не используется. Узлы `Яндекс Диск` отображаются в локальный корень из `workspace.json` и исполняются обычными безопасными файловыми операциями.
+Яндекс API используется для проверки OAuth-токена и выбора существующих облачных папок. Узлы `Яндекс Диск` пока исполняются через локальный корень из `workspace.json`; облачная загрузка не подключена.
 
 ## Архитектура
 
@@ -33,6 +33,7 @@ main.py → rex_workspace.app.run()
        ├─ WorkflowRepository ── workflow.db
        ├─ PipelineProfileStore ─ pipeline_profiles.json
        ├─ WorkspaceSettings ─── workspace.json
+       ├─ YandexDiskService ─── token.age + read-only REST API
        ├─ PipelineExecutor ──── ExecutionPlan
        └─ LocalRouteExecutor ── filesystem + operation journal
                  ↓
@@ -62,6 +63,7 @@ UI зависит от координатора и движков. `workflow.py`
 | `rex_workspace/file_operations.py` | Copy/move, Yandex mapping, конфликты и повторы. | `LocalRouteExecutor`, `OperationResult` |
 | `rex_workspace/pipeline_profiles.py` | Профили и назначения магазинов. | `PipelineProfileStore` |
 | `rex_workspace/workspace_settings.py` | Общие пути приложения. | `WorkspaceSettings`, `load/save_workspace_settings` |
+| `rex_workspace/yandex_disk.py` | Шифрование OAuth-токена, проверка подключения и чтение дерева папок. | `YandexTokenStore`, `YandexDiskClient`, `YandexDiskService` |
 | `rex_workspace/parsing.py` | WB/Ozon parser и асинхронный cache. | `ParsedDelivery`, `parse_delivery`, `PdfIngestionService` |
 | `rex_workspace/rexarticles_engine.py` | Indexing, matchers, override, сборка файлов. | `search_delivery`, `collect_found_prints`, `RexArticlesSearchService` |
 | `rex_workspace/rexarticles_settings.py` | Настройки RexArticles. | stores/overrides/index helpers |
@@ -99,7 +101,7 @@ UI зависит от координатора и движков. `workflow.py`
 
 ## Автораскладка принтов кружек
 
-`MugLayoutPage` — автономный инструмент вне workflow. Каждая добавленная папка рекурсивно собирается в отдельную группу и получает собственные листы; отдельные файлы образуют виртуальную группу. Общий пресет и четыре поля редактируются в немодальном окне настроек и сразу пересчитывают группы. Каждый принт приводится к жёсткой рамке 21,6 × 9,7 см при 300 ppi, а его alpha-bbox должен оставаться внутри полей холста. Рамки не пересекаются и сохраняют заданный зазор. Адаптивный preview целиком вписывает лист в панель; правый клик удаляет принт только из текущей сессии. Экспорт создаёт подпапку на группу и нумерует PNG от заданного для неё базового имени.
+`MugLayoutPage` — автономный инструмент вне workflow. Единая кнопка загрузки добавляет файлы или папки; каждая папка рекурсивно собирается в отдельную группу, а отдельные файлы образуют виртуальную группу. Общий пресет и четыре поля редактируются в немодальном окне настроек и сразу пересчитывают группы. Каждый принт приводится к жёсткой рамке 21,6 × 9,7 см при 300 ppi: рамка целиком остаётся внутри холста по вертикали, а прозрачная часть может выходить только сбоку; alpha-bbox остаётся внутри полей. Рамки не пересекаются и сохраняют зазор выбранного пресета. Общий блок листа центрируется на вертикальной оси холста. Предпросмотр поддерживает адаптивные режимы одного листа и плиток; миниатюры готовятся в worker и кэшируются в группе для мгновенного переключения. Правый клик удаляет принт или принудительно переносит его на отдельный лист; эти действия имеют отдельную undo/redo-историю для каждой группы. Экспорт создаёт подпапку на группу и нумерует PNG от заданного для неё базового имени.
 
 ## Хранилища
 
@@ -110,6 +112,8 @@ UI зависит от координатора и движков. `workflow.py`
 | `workflow.db` | Jobs, этапы, profile snapshots, планы, артефакты, ошибки и журнал операций. |
 | `pipeline_profiles.json` | Редактируемые профили и назначения `store + marketplace`. |
 | `workspace.json` | Общий рабочий каталог и `local_yandex_root`. |
+| `yandex_token.age` | OAuth-токен, зашифрованный для локального X25519-ключа. |
+| `yandex_identity.txt` | Локальный X25519-ключ age; файл имеет права `0600`. |
 | `RexArticles/` | `stores.json`, overrides и индекс. |
 | `RexResizer/` | `settings.json`, `history.db`, `previews/`. |
 | `mug_layout_presets.json` | Пользовательские размеры холста и зазоры автораскладки. |

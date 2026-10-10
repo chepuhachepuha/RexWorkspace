@@ -101,6 +101,7 @@ QPushButton#compactButton {
     background: #242b36; color: white; border: 1px solid #394252;
     border-radius: 6px; min-width: 34px; max-width: 34px; min-height: 30px;
 }
+QPushButton#compactButton:checked { background: #4452a8; border-color: #7887ff; }
 QGroupBox#settingsCard {
     background: #171d26; border: 1px solid #2b3441; border-radius: 10px;
     margin-top: 13px; padding: 14px 12px 10px 12px; font-weight: 600;
@@ -329,6 +330,17 @@ QLabel#imagePreview { background: #0c1016; border: 1px solid #262d38; border-rad
 QLabel#mugLayoutPreview {
     background: #0c1016; color: #778291; border: 1px solid #262d38;
     border-radius: 12px;
+}
+QWidget#mugLayoutTiles { background: #0c1016; border: 1px solid #262d38; border-radius: 12px; }
+QLabel#mugLayoutTile {
+    background: #121821; color: #778291; border: 1px solid #303a49;
+    border-radius: 8px;
+}
+QLabel#mugLayoutTile:hover { border-color: #7785c9; }
+QLabel#mugLayoutTile[active="true"] { border: 2px solid #7c8cff; }
+QLabel#mugLayoutHoverPreview {
+    background: #111720; border: 2px solid #7c8cff; border-radius: 10px;
+    padding: 8px;
 }
 QListWidget#mugPrintList::item { min-height: 38px; }
 QListWidget#mugGroupList::item { min-height: 36px; }

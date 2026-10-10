@@ -9,6 +9,7 @@
 | `rex_workspace/file_operations.py` | Безопасный локальный copy/move executor, Yandex mapping и повторы. | `workflow.py` |
 | `rex_workspace/pipeline_profiles.py` | JSON-профили и постоянные назначения магазинов. | `PipelineLayoutPage`, `StoreSetupDialog` |
 | `rex_workspace/workspace_settings.py` | `workspace.json`: рабочая папка и локальный Yandex root. | Settings UI |
+| `rex_workspace/yandex_disk.py` | `.age`-хранилище токена, REST-клиент и единая сессия Яндекс Диска. | Settings UI, folder picker |
 | `rex_workspace/parsing.py` | WB/Ozon parser и общий PDF cache/service. | `SuppliesPage` |
 | `rex_workspace/rexarticles_engine.py` | Поиск, matcher-ы, override и сборка найденных файлов. | `rexarticles_settings.py`, `ArticlesPage` |
 | `rex_workspace/rexarticles_settings.py` | Папки принтов, matcher и overrides. | Settings UI |
@@ -27,8 +28,9 @@
 - `WorkflowCoordinator.create_job()/confirm_pdf()/complete_articles()/complete_resize()/refresh_manual_inputs()/confirm_final()` выполняет переходы этапов.
 - `PipelineProfileStore.assign(store, marketplace, profile_key)` хранит назначение; активные job не пересчитываются.
 - `collect_found_prints(result, destination)` блокирует ненайденные позиции и копирует уникальные найденные файлы.
-- `pack_prints(items, preset, margins)` возвращает детерминированный `LayoutResult`; видимая заливка обязана находиться внутри `CanvasMargins`, а ошибки блокируют экспорт.
+- `pack_prints(items, preset, margins, forced_solo_paths=...)` возвращает детерминированный `LayoutResult`; рамка не выходит за холст по вертикали, видимая заливка остаётся внутри `CanvasMargins`, рамки сохраняют зазор пресета, блок листа центрируется по X, а указанные solo-принты получают отдельные листы.
 - `export_layout(result, directory, base_name)` последовательно сохраняет нумерованные прозрачные PNG 300 ppi и не удаляет посторонние файлы.
+- `YandexTokenStore.load()/save()/delete()` управляет локальной age-парой, а `YandexDiskClient.check_connection()/list_folders()` предоставляет read-only API для UI.
 
 ## Проверка
 

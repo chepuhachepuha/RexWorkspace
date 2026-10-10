@@ -14,6 +14,7 @@ from rex_workspace.mug_layout_engine import (
     PRINT_WIDTH_PX,
     CanvasMargins,
     CanvasPreset,
+    PrintItem,
     analyze_print,
     export_layout,
     normalize_image,
@@ -46,24 +47,26 @@ class MugLayoutEngineTests(unittest.TestCase):
     def test_transparent_a4_prints_fit_three_without_frame_overlap(self):
         item = analyze_print(self.transparent_print())
         items = [replace(item, path=f"{item.path}#{index}", name=f"{index}.png") for index in range(3)]
-        for preset in BUILTIN_PRESETS[:2]:
+        for preset, expected_counts in zip(BUILTIN_PRESETS[:2], ([3], [2, 1])):
             result = pack_prints(items, preset)
             self.assertFalse(result.errors)
-            self.assertEqual([len(sheet.placements) for sheet in result.sheets], [3])
-            sheet = result.sheets[0]
-            for placement in sheet.placements:
-                left, top, right, bottom = placement.visible_bbox
-                safe = CanvasMargins().content_rect(preset)
-                self.assertGreaterEqual(left, safe[0])
-                self.assertGreaterEqual(top, safe[1])
-                self.assertLessEqual(right, safe[2])
-                self.assertLessEqual(bottom, safe[3])
-            for first_index, first in enumerate(sheet.placements):
-                for second in sheet.placements[first_index + 1:]:
-                    l1, t1, r1, b1 = first.frame_rect
-                    l2, t2, r2, b2 = second.frame_rect
-                    separated = r1 + preset.gap_px <= l2 or r2 + preset.gap_px <= l1 or b1 + preset.gap_px <= t2 or b2 + preset.gap_px <= t1
-                    self.assertTrue(separated)
+            self.assertEqual([len(sheet.placements) for sheet in result.sheets], expected_counts)
+            for sheet in result.sheets:
+                for placement in sheet.placements:
+                    left, top, right, bottom = placement.visible_bbox
+                    safe = CanvasMargins().content_rect(preset)
+                    self.assertGreaterEqual(left, safe[0])
+                    self.assertGreaterEqual(top, safe[1])
+                    self.assertLessEqual(right, safe[2])
+                    self.assertLessEqual(bottom, safe[3])
+                    self.assertGreaterEqual(placement.frame_rect[1], 0)
+                    self.assertLessEqual(placement.frame_rect[3], preset.height_px)
+                for first_index, first in enumerate(sheet.placements):
+                    for second in sheet.placements[first_index + 1:]:
+                        l1, t1, r1, b1 = first.frame_rect
+                        l2, t2, r2, b2 = second.frame_rect
+                        separated = r1 + preset.gap_px <= l2 or r2 + preset.gap_px <= l1 or b1 + preset.gap_px <= t2 or b2 + preset.gap_px <= t1
+                        self.assertTrue(separated)
 
     def test_full_a4_prints_fit_only_two_per_sheet(self):
         item = analyze_print(self.full_print())
@@ -90,6 +93,65 @@ class MugLayoutEngineTests(unittest.TestCase):
         result = pack_prints([wide], BUILTIN_PRESETS[0], CanvasMargins())
         self.assertFalse(result.errors)
         self.assertEqual(result.sheets[0].placements[0].rotation, 90)
+
+    def test_frames_never_overhang_canvas_vertically(self):
+        first = analyze_print(self.full_print("first.jpg"))
+        second = analyze_print(self.full_print("second.jpg"))
+        sparse_path = self.root / "sparse.png"
+        sparse = Image.new("RGBA", (2000, 900), (0, 0, 0, 0))
+        ImageDraw.Draw(sparse).rectangle((176, 127, 659, 790), fill=(255, 210, 20, 255))
+        sparse.save(sparse_path)
+        result = pack_prints([first, second, analyze_print(sparse_path)], BUILTIN_PRESETS[0])
+        self.assertEqual(len(result.sheets), 2)
+        for sheet in result.sheets:
+            for placement in sheet.placements:
+                self.assertGreaterEqual(placement.frame_rect[1], 0)
+                self.assertLessEqual(placement.frame_rect[3], result.preset.height_px)
+
+    def test_forced_solo_print_gets_its_own_sheet(self):
+        items = [analyze_print(self.transparent_print(f"print-{index}.png")) for index in range(3)]
+        result = pack_prints(items, BUILTIN_PRESETS[0], forced_solo_paths={items[1].path})
+        self.assertEqual(len(result.sheets), 2)
+        solo_sheets = [sheet for sheet in result.sheets if any(value.item.path == items[1].path for value in sheet.placements)]
+        self.assertEqual(len(solo_sheets), 1)
+        self.assertEqual(len(solo_sheets[0].placements), 1)
+        placement = solo_sheets[0].placements[0]
+        self.assertEqual(placement.rotation, 90)
+        self.assertLessEqual(abs(placement.frame_rect[0] + placement.frame_rect[2] - result.preset.width_px), 1)
+
+    def test_each_sheet_frame_group_is_centered_on_canvas_vertical_axis(self):
+        item = analyze_print(self.full_print())
+        items = [replace(item, path=f"{item.path}#{index}", name=f"{index}.jpg") for index in range(2)]
+        result = pack_prints(items, BUILTIN_PRESETS[0])
+        self.assertEqual(len(result.sheets), 1)
+        sheet = result.sheets[0]
+        left = min(placement.frame_rect[0] for placement in sheet.placements)
+        right = max(placement.frame_rect[2] for placement in sheet.placements)
+        self.assertLessEqual(abs(left + right - result.preset.width_px), 1)
+        self.assertEqual(sheet.placements[1].frame_rect[0] - sheet.placements[0].frame_rect[2], result.preset.gap_px)
+
+    def test_horizontal_frames_are_centered_on_canvas_vertical_axis(self):
+        item = analyze_print(self.transparent_print())
+        items = [replace(item, path=f"{item.path}#{index}", name=f"{index}.png") for index in range(3)]
+        result = pack_prints(items, BUILTIN_PRESETS[0])
+        self.assertFalse(result.errors)
+        self.assertEqual(len(result.sheets), 1)
+        self.assertTrue(all(placement.rotation == 0 for placement in result.sheets[0].placements))
+        for placement in result.sheets[0].placements:
+            left, _top, right, _bottom = placement.frame_rect
+            self.assertLessEqual(abs(left + right - result.preset.width_px), 1)
+
+    def test_horizontal_centering_is_clamped_by_visible_margins(self):
+        preset = BUILTIN_PRESETS[0]
+        margins = CanvasMargins(5.0, 0.5, 0.5, 0.5)
+        item = PrintItem("asymmetric.png", "asymmetric.png", (2000, 900), (0, 100, 500, 1000))
+        result = pack_prints([item], preset, margins)
+        self.assertFalse(result.errors)
+        placement = result.sheets[0].placements[0]
+        safe_left, _top, safe_right, _bottom = margins.content_rect(preset)
+        self.assertEqual(placement.visible_bbox[0], safe_left)
+        self.assertLessEqual(placement.visible_bbox[2], safe_right)
+        self.assertEqual(placement.y, 0)
 
     def test_invalid_margins_block_layout(self):
         item = analyze_print(self.transparent_print())

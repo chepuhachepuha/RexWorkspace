@@ -121,6 +121,7 @@ from .theme import APP_STYLE
 from .workflow import DATABASE_FILE as WORKFLOW_DATABASE_FILE, WorkflowArtifact, WorkflowJob, WorkflowRepository, WorkflowStage
 from .workflow_service import WorkflowCoordinator, configured_store_profile, register_store
 from .workspace_settings import WorkspaceSettings, load_workspace_settings, save_workspace_settings
+from .yandex_disk import YandexDiskService, YandexFolder, YandexCredentialError
 
 
 def label(text: str, name: str = "") -> QLabel:
@@ -570,8 +571,9 @@ class RouteDestinationBlocks(QScrollArea):
 
 
 class DestinationEditorDialog(QDialog):
-    def __init__(self, destination: RouteDestination | None = None, parent=None):
+    def __init__(self, destination: RouteDestination | None = None, parent=None, yandex_service: YandexDiskService | None = None):
         super().__init__(parent)
+        self.yandex_service = yandex_service
         self.setWindowTitle("Назначение")
         self.deleted = False
         self.setFixedWidth(440)
@@ -585,9 +587,17 @@ class DestinationEditorDialog(QDialog):
         self.action.addItems(("Копировать", "Переместить"))
         self.path = QLineEdit()
         self.path.setPlaceholderText("Путь назначения")
-        for title, widget in (("Хранилище", self.storage), ("Действие", self.action), ("Путь", self.path)):
+        for title, widget in (("Хранилище", self.storage), ("Действие", self.action)):
             root.addWidget(label(title.upper(), "eyebrow"))
             root.addWidget(widget)
+        root.addWidget(label("ПУТЬ", "eyebrow"))
+        path_row = QHBoxLayout()
+        path_row.addWidget(self.path, 1)
+        self.browse_yandex = button("…", "compactButton")
+        self.browse_yandex.setToolTip("Выбрать папку на Яндекс Диске")
+        self.browse_yandex.clicked.connect(self._browse_yandex_path)
+        path_row.addWidget(self.browse_yandex)
+        root.addLayout(path_row)
         if destination:
             self.storage.setCurrentText(destination.storage)
             self.action.setCurrentText(destination.action)
@@ -606,7 +616,20 @@ class DestinationEditorDialog(QDialog):
         actions.addWidget(self.save_button)
         root.addLayout(actions)
         self.path.textChanged.connect(self._update_state)
+        self.storage.currentTextChanged.connect(self._storage_changed)
+        self._storage_changed(self.storage.currentText())
         self._update_state()
+
+    def _storage_changed(self, storage: str) -> None:
+        self.browse_yandex.setVisible(storage == "Яндекс Диск")
+
+    def _browse_yandex_path(self) -> None:
+        if self.yandex_service is None or not self.yandex_service.has_token:
+            QMessageBox.warning(self, "Яндекс Диск", "Сначала добавьте и проверьте токен в настройках")
+            return
+        dialog = YandexFolderPickerDialog(self.yandex_service.client(), self.path.text(), self)
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.selected_path():
+            self.path.setText(dialog.selected_path())
 
     def _update_state(self) -> None:
         self.save_button.setEnabled(bool(self.path.text().strip()))
@@ -718,8 +741,9 @@ class DeliveryReviewDialog(QDialog):
 
 
 class RouteReviewPage(QWidget):
-    def __init__(self, title: str, queue_title: str, items, parent=None):
+    def __init__(self, title: str, queue_title: str, items, parent=None, yandex_service: YandexDiskService | None = None):
         super().__init__(parent)
+        self.yandex_service = yandex_service
         self.items = items
         self.current_index = 0
         self.queue_rows: dict[int, RouteQueueRow] = {}
@@ -881,7 +905,7 @@ class RouteReviewPage(QWidget):
         if not self.items:
             return
         if destination is None:
-            dialog = DestinationEditorDialog(parent=self)
+            dialog = DestinationEditorDialog(parent=self, yandex_service=self.yandex_service)
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             destination = dialog.value()
@@ -897,7 +921,7 @@ class RouteReviewPage(QWidget):
             return
         current = self.items[self.current_index].destinations[index]
         if destination is None:
-            dialog = DestinationEditorDialog(current, self)
+            dialog = DestinationEditorDialog(current, self, self.yandex_service)
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             if dialog.deleted:
@@ -950,14 +974,14 @@ class RouteReviewPage(QWidget):
 
 
 class SuppliesPage(RouteReviewPage):
-    def __init__(self, ingestion: PdfIngestionService | None = None, workflow: WorkflowCoordinator | None = None, profile_store: PipelineProfileStore | None = None, parent=None):
+    def __init__(self, ingestion: PdfIngestionService | None = None, workflow: WorkflowCoordinator | None = None, profile_store: PipelineProfileStore | None = None, parent=None, yandex_service: YandexDiskService | None = None):
         self.ingestion = ingestion
         self.workflow = workflow
         self.profile_store = profile_store
         self.pending_results: dict[str, ParsedDelivery] = {}
         self.dismissed_paths: set[str] = set()
         items = self._workflow_items() if workflow else DEMO_DELIVERIES
-        super().__init__("Маршруты поставок", "PDF", items, parent)
+        super().__init__("Маршруты поставок", "PDF", items, parent, yandex_service)
         if workflow:
             self.setup_store_button = button("Настроить магазин", "secondaryButton")
             self.setup_store_button.clicked.connect(self.configure_current_store)
@@ -2381,10 +2405,10 @@ class ResizerPage(QWidget):
 
 
 class FinalProcessingPage(RouteReviewPage):
-    def __init__(self, workflow: WorkflowCoordinator | None = None, parent=None):
+    def __init__(self, workflow: WorkflowCoordinator | None = None, parent=None, yandex_service: YandexDiskService | None = None):
         self.workflow = workflow
         items = self._workflow_items(refresh_manual=True) if workflow else DEMO_FINAL_RESULTS
-        super().__init__("Финальная обработка", "Конечные результаты", items, parent)
+        super().__init__("Финальная обработка", "Конечные результаты", items, parent, yandex_service)
         self.manual_watcher = QFileSystemWatcher(self)
         self.manual_watcher.directoryChanged.connect(lambda _path: self.refresh_workflow_jobs())
         self._update_manual_watchers()
@@ -2547,6 +2571,24 @@ class MugLayoutGroup:
     preview_index: int = 0
     generation: int = 0
     calculating: bool = False
+    forced_solo_paths: set[str] = field(default_factory=set)
+    undo_stack: list[object] = field(default_factory=list)
+    redo_stack: list[object] = field(default_factory=list)
+    preview_cache: dict[tuple[str, int], object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class MugLayoutEdit:
+    kind: str
+    entries: tuple[tuple[int, str, bool], ...]
+
+
+@dataclass(frozen=True)
+class MugLayoutComputed:
+    result: LayoutResult
+    tile_previews: tuple[object, ...]
+    single_index: int
+    single_preview: object | None
 
 
 class MugLayoutWorkerSignals(QObject):
@@ -2555,22 +2597,37 @@ class MugLayoutWorkerSignals(QObject):
 
 
 class MugLayoutWorker(QRunnable):
-    def __init__(self, group_key: str, generation: int, paths: list[str], preset: CanvasPreset, margins: CanvasMargins):
+    def __init__(self, group_key: str, generation: int, paths: list[str], preset: CanvasPreset, margins: CanvasMargins, forced_solo_paths=(), preview_index: int = 0):
         super().__init__()
         self.group_key = group_key
         self.generation = generation
         self.paths = paths
         self.preset = preset
         self.margins = margins
+        self.forced_solo_paths = set(forced_solo_paths)
+        self.preview_index = preview_index
         self.signals = MugLayoutWorkerSignals()
 
     def run(self) -> None:
         try:
-            result = pack_prints(analyze_prints(self.paths), self.preset, self.margins)
+            result = pack_prints(
+                analyze_prints(self.paths), self.preset, self.margins,
+                forced_solo_paths=self.forced_solo_paths,
+            )
+            tile_previews = tuple(
+                render_sheet_preview(sheet, result.preset, result.margins, max_size=(360, 360))
+                for sheet in result.sheets
+            )
+            single_index = max(0, min(self.preview_index, len(result.sheets) - 1))
+            single_preview = (
+                render_sheet_preview(result.sheets[single_index], result.preset, result.margins)
+                if result.sheets else None
+            )
+            computed = MugLayoutComputed(result, tile_previews, single_index, single_preview)
         except Exception as error:
             self.signals.failed.emit(self.group_key, self.generation, str(error))
         else:
-            self.signals.finished.emit(self.group_key, self.generation, result)
+            self.signals.finished.emit(self.group_key, self.generation, computed)
 
 
 class MugExportWorkerSignals(QObject):
@@ -2597,29 +2654,34 @@ class MugExportWorker(QRunnable):
 
 class MugLayoutPreview(QLabel):
     remove_requested = Signal(str)
+    solo_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("mugLayoutPreview")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setMinimumSize(120, 120)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._source_pixmap = QPixmap()
         self._source_regions: list[tuple[tuple[int, int, int, int], str]] = []
         self._hit_regions: list[tuple[tuple[int, int, int, int], str]] = []
+        self._forced_solo_paths: set[str] = set()
 
     def clear_preview(self, message: str) -> None:
         self._source_pixmap = QPixmap()
         self._source_regions.clear()
         self._hit_regions.clear()
+        self._forced_solo_paths.clear()
         self.setPixmap(QPixmap())
         self.setText(message)
 
-    def set_sheet(self, image, sheet, preset: CanvasPreset) -> None:
+    def set_sheet(self, image, sheet, preset: CanvasPreset, forced_solo_paths=()) -> None:
         data = image.tobytes("raw", "RGBA")
         qt_image = QImage(data, image.width, image.height, QImage.Format.Format_RGBA8888).copy()
         self.setText("")
         self._source_pixmap = QPixmap.fromImage(qt_image)
+        self._forced_solo_paths = set(forced_solo_paths)
         scale_x = image.width / preset.width_px
         scale_y = image.height / preset.height_px
         self._source_regions = [
@@ -2678,8 +2740,189 @@ class MugLayoutPreview(QLabel):
             return super().contextMenuEvent(event)
         menu = QMenu(self)
         remove = menu.addAction("Удалить из раскладки")
-        if menu.exec(event.globalPos()) is remove:
+        solo = menu.addAction("Переместить отдельно")
+        solo.setEnabled(path not in self._forced_solo_paths)
+        selected = menu.exec(event.globalPos())
+        if selected is remove:
             self.remove_requested.emit(path)
+        elif selected is solo:
+            self.solo_requested.emit(path)
+
+    def mousePressEvent(self, event) -> None:
+        self.setFocus()
+        super().mousePressEvent(event)
+
+
+class MugLayoutTile(MugLayoutPreview):
+    clicked = Signal(int)
+    hovered = Signal(int, bool)
+
+    def __init__(self, index: int, parent=None):
+        super().__init__(parent)
+        self.index = index
+        self.setObjectName("mugLayoutTile")
+        self.setMinimumSize(40, 40)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._fit_padding = 8
+
+    def _fit_sheet(self) -> None:
+        if self._source_pixmap.isNull():
+            return
+        available_width = max(1, self.width() - self._fit_padding)
+        available_height = max(1, self.height() - self._fit_padding)
+        fitted = self._source_pixmap.scaled(
+            available_width, available_height,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.setPixmap(fitted)
+        scale_x = fitted.width() / self._source_pixmap.width()
+        scale_y = fitted.height() / self._source_pixmap.height()
+        self._hit_regions = [
+            ((round(left * scale_x), round(top * scale_y), round(right * scale_x), round(bottom * scale_y)), path)
+            for (left, top, right, bottom), path in self._source_regions
+        ]
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.index)
+        super().mouseReleaseEvent(event)
+
+    def enterEvent(self, event) -> None:
+        self.hovered.emit(self.index, True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self.hovered.emit(self.index, False)
+        super().leaveEvent(event)
+
+
+class MugLayoutTiles(QWidget):
+    remove_requested = Signal(str)
+    solo_requested = Signal(str)
+    sheet_clicked = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("mugLayoutTiles")
+        self.setMinimumSize(120, 120)
+        self._result: LayoutResult | None = None
+        self._forced_solo_paths: set[str] = set()
+        self._tiles: list[MugLayoutTile] = []
+        self._active_index = 0
+        self._hovered_index = -1
+        self._hover_cache: dict[int, QPixmap] = {}
+        self._result_token = None
+        self._hover_preview = QLabel(self)
+        self._hover_preview.setObjectName("mugLayoutHoverPreview")
+        self._hover_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._hover_preview.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._hover_preview.hide()
+
+    def clear_preview(self, message: str = "") -> None:
+        for tile in self._tiles:
+            tile.hide()
+            tile.deleteLater()
+        self._tiles.clear()
+        self._result = None
+        self._result_token = None
+        self._hovered_index = -1
+        self._hover_cache.clear()
+        self._hover_preview.hide()
+
+    def set_result(self, result: LayoutResult, forced_solo_paths=(), active_index: int = 0, preview_images=(), result_token=None) -> None:
+        if result_token is not None and result_token == self._result_token:
+            self.set_active_index(max(0, min(active_index, len(result.sheets) - 1)))
+            return
+        self.clear_preview()
+        self._result = result
+        self._result_token = result_token
+        self._forced_solo_paths = set(forced_solo_paths)
+        self._active_index = max(0, min(active_index, len(result.sheets) - 1))
+        cached_images = list(preview_images)
+        for index, sheet in enumerate(result.sheets):
+            tile = MugLayoutTile(index, self)
+            tile.setToolTip(f"Лист {index + 1}")
+            image = cached_images[index] if index < len(cached_images) else render_sheet_preview(sheet, result.preset, result.margins, max_size=(360, 360))
+            tile.set_sheet(image, sheet, result.preset, self._forced_solo_paths)
+            tile.remove_requested.connect(self.remove_requested)
+            tile.solo_requested.connect(self.solo_requested)
+            tile.clicked.connect(self.sheet_clicked)
+            tile.hovered.connect(self._tile_hovered)
+            tile.show()
+            self._tiles.append(tile)
+        self._layout_tiles()
+        self.set_active_index(self._active_index)
+
+    def set_active_index(self, index: int) -> None:
+        self._active_index = index
+        for tile in self._tiles:
+            tile.setProperty("active", tile.index == index)
+            tile.style().unpolish(tile)
+            tile.style().polish(tile)
+
+    def _layout_tiles(self) -> None:
+        count = len(self._tiles)
+        if not count or not self._result:
+            return
+        gap = 8
+        width = max(1, self.width())
+        height = max(1, self.height())
+        aspect = self._result.preset.width_px / self._result.preset.height_px
+        best_columns = 1
+        best_scale = -1.0
+        for columns in range(1, count + 1):
+            rows = (count + columns - 1) // columns
+            cell_width = (width - gap * (columns - 1)) / columns
+            cell_height = (height - gap * (rows - 1)) / rows
+            scale = min(cell_width / aspect, cell_height)
+            if scale > best_scale:
+                best_scale = scale
+                best_columns = columns
+        rows = (count + best_columns - 1) // best_columns
+        cell_width = max(1, (width - gap * (best_columns - 1)) // best_columns)
+        cell_height = max(1, (height - gap * (rows - 1)) // rows)
+        for index, tile in enumerate(self._tiles):
+            row, column = divmod(index, best_columns)
+            tile.setGeometry(column * (cell_width + gap), row * (cell_height + gap), cell_width, cell_height)
+        self._hover_preview.raise_()
+
+    def _tile_hovered(self, index: int, entered: bool) -> None:
+        if not entered:
+            if self._hovered_index == index:
+                self._hovered_index = -1
+                self._hover_preview.hide()
+            return
+        if not self._result or not (0 <= index < len(self._result.sheets)):
+            return
+        self._hovered_index = index
+        source = self._hover_cache.get(index)
+        if source is None:
+            image = render_sheet_preview(
+                self._result.sheets[index], self._result.preset, self._result.margins,
+                max_size=(720, 560),
+            )
+            data = image.tobytes("raw", "RGBA")
+            source = QPixmap.fromImage(QImage(data, image.width, image.height, QImage.Format.Format_RGBA8888).copy())
+            self._hover_cache[index] = source
+        fitted = source.scaled(
+            max(1, round(self.width() * 0.72)), max(1, round(self.height() * 0.82)),
+            Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation,
+        )
+        self._hover_preview.setPixmap(fitted)
+        popup_width, popup_height = fitted.width() + 20, fitted.height() + 20
+        self._hover_preview.setGeometry(
+            (self.width() - popup_width) // 2, (self.height() - popup_height) // 2,
+            popup_width, popup_height,
+        )
+        self._hover_preview.show()
+        self._hover_preview.raise_()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._layout_tiles()
+        if self._hovered_index >= 0:
+            self._tile_hovered(self._hovered_index, True)
 
 
 class MugPresetDialog(QDialog):
@@ -2702,11 +2945,11 @@ class MugPresetDialog(QDialog):
             field.setRange(1.0, 200.0)
             field.setDecimals(2)
             field.setSuffix(" см")
+        self.width.setValue(preset.width_cm if preset else 21.0)
+        self.height.setValue(preset.height_cm if preset else 29.7)
         self.gap.setRange(0.0, 50.0)
         self.gap.setDecimals(1)
         self.gap.setSuffix(" мм")
-        self.width.setValue(preset.width_cm if preset else 21.0)
-        self.height.setValue(preset.height_cm if preset else 29.7)
         self.gap.setValue(preset.gap_mm if preset else 2.0)
         form.addRow("Название", self.name)
         form.addRow("Ширина", self.width)
@@ -2870,6 +3113,8 @@ class MugLayoutPage(QWidget):
         self.preset_store = preset_store or MugLayoutPresetStore()
         self.groups: list[MugLayoutGroup] = []
         self._generation_counter = 0
+        self.preview_mode = "single"
+        self.tile_detail = False
         self.thread_pool = QThreadPool.globalInstance()
         self._workers = []
 
@@ -2877,7 +3122,9 @@ class MugLayoutPage(QWidget):
         root.setContentsMargins(18, 16, 18, 18)
         root.setSpacing(10)
         header = QHBoxLayout()
-        header.addWidget(label("Автораскладка принтов кружек", "pageTitle"))
+        page_title = label("Автораскладка принтов кружек", "pageTitle")
+        page_title.setWordWrap(False)
+        header.addWidget(page_title)
         header.addStretch()
         self.canvas_settings_button = button("Настройки холста", "secondaryButton")
         self.canvas_settings_button.clicked.connect(self.show_canvas_settings)
@@ -2895,37 +3142,29 @@ class MugLayoutPage(QWidget):
         controls_layout.setContentsMargins(12, 12, 12, 12)
         controls_layout.setSpacing(5)
         controls_layout.addWidget(label("Папки поставки", "sectionTitle"))
-        add_row = QHBoxLayout()
-        add_files = button("＋ Файлы", "secondaryButton")
-        add_files.clicked.connect(self.choose_files)
-        add_row.addWidget(add_files)
-        add_folder = button("＋ Папка", "secondaryButton")
-        add_folder.clicked.connect(self.choose_folder)
-        add_row.addWidget(add_folder)
-        controls_layout.addLayout(add_row)
+        group_actions = QHBoxLayout()
+        self.load_button = button("Загрузить", "secondaryButton")
+        load_menu = QMenu(self.load_button)
+        load_menu.addAction("Файлы", self.choose_files)
+        load_menu.addAction("Папку", self.choose_folder)
+        self.load_button.setMenu(load_menu)
+        group_actions.addWidget(self.load_button, 1)
+        self.remove_group_button = button("Удалить", "ghostButton")
+        self.remove_group_button.setToolTip("Удалить выделенную папку")
+        self.remove_group_button.clicked.connect(self.remove_current_group)
+        group_actions.addWidget(self.remove_group_button)
+        controls_layout.addLayout(group_actions)
         self.group_list = QListWidget()
         self.group_list.setObjectName("mugGroupList")
         self.group_list.setMinimumHeight(120)
         self.group_list.currentItemChanged.connect(self._group_selected)
         controls_layout.addWidget(self.group_list, 1)
-        list_actions = QHBoxLayout()
-        remove = button("Удалить папку", "ghostButton")
-        remove.clicked.connect(self.remove_current_group)
-        list_actions.addWidget(remove)
-        clear = button("Очистить", "ghostButton")
-        clear.clicked.connect(self.clear)
-        list_actions.addWidget(clear)
-        list_actions.addStretch()
-        controls_layout.addLayout(list_actions)
         controls_layout.addWidget(label("ПРИНТЫ В ПАПКЕ", "eyebrow"))
         self.print_list = QListWidget()
         self.print_list.setObjectName("mugPrintList")
         self.print_list.setMinimumHeight(120)
         self.print_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         controls_layout.addWidget(self.print_list, 1)
-        remove_files = button("Удалить выбранные принты", "ghostButton")
-        remove_files.clicked.connect(self.remove_selected_files)
-        controls_layout.addWidget(remove_files)
         controls_layout.addWidget(label("ИТОГОВОЕ ИМЯ", "eyebrow"))
         self.base_name = QLineEdit("Автораскладка")
         self.base_name.setPlaceholderText("Автораскладка")
@@ -2947,14 +3186,37 @@ class MugLayoutPage(QWidget):
         controls_layout.addWidget(self.export_button)
         body.addWidget(controls)
 
-        preview_panel = QFrame()
-        preview_panel.setObjectName("panel")
-        preview_layout = QVBoxLayout(preview_panel)
+        self.preview_panel = QFrame()
+        self.preview_panel.setObjectName("panel")
+        self.preview_panel.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        preview_layout = QVBoxLayout(self.preview_panel)
         preview_layout.setContentsMargins(12, 12, 12, 12)
         preview_layout.setSpacing(8)
         preview_header = QHBoxLayout()
         preview_header.addWidget(label("Предпросмотр", "sectionTitle"))
+        self.back_to_tiles_button = button("← Назад", "ghostButton")
+        self.back_to_tiles_button.clicked.connect(self.back_to_tiles)
+        self.back_to_tiles_button.hide()
+        preview_header.addWidget(self.back_to_tiles_button)
         preview_header.addStretch()
+        assets = Path(__file__).parent / "assets"
+        self.single_view_button = button("", "compactButton")
+        self.single_view_button.setCheckable(True)
+        self.single_view_button.setChecked(True)
+        self.single_view_button.setIcon(QIcon(str(assets / "mug-view-single.svg")))
+        self.single_view_button.setToolTip("По одной")
+        self.single_view_button.clicked.connect(lambda: self.set_preview_mode("single"))
+        preview_header.addWidget(self.single_view_button)
+        self.tiles_view_button = button("", "compactButton")
+        self.tiles_view_button.setCheckable(True)
+        self.tiles_view_button.setIcon(QIcon(str(assets / "mug-view-tiles.svg")))
+        self.tiles_view_button.setToolTip("Плитки")
+        self.tiles_view_button.clicked.connect(lambda: self.set_preview_mode("tiles"))
+        preview_header.addWidget(self.tiles_view_button)
+        self.preview_mode_buttons = QButtonGroup(self)
+        self.preview_mode_buttons.setExclusive(True)
+        self.preview_mode_buttons.addButton(self.single_view_button)
+        self.preview_mode_buttons.addButton(self.tiles_view_button)
         self.previous_button = button("‹", "compactButton")
         self.previous_button.clicked.connect(lambda: self.change_sheet(-1))
         preview_header.addWidget(self.previous_button)
@@ -2965,12 +3227,20 @@ class MugLayoutPage(QWidget):
         self.next_button.clicked.connect(lambda: self.change_sheet(1))
         preview_header.addWidget(self.next_button)
         preview_layout.addLayout(preview_header)
+        self.preview_stack = QStackedWidget()
         self.preview_image = MugLayoutPreview()
         self.preview_image.remove_requested.connect(self.remove_path_from_current_group)
-        preview_layout.addWidget(self.preview_image, 1)
+        self.preview_image.solo_requested.connect(self.move_path_to_separate_sheet)
+        self.preview_tiles = MugLayoutTiles()
+        self.preview_tiles.remove_requested.connect(self.remove_path_from_current_group)
+        self.preview_tiles.solo_requested.connect(self.move_path_to_separate_sheet)
+        self.preview_tiles.sheet_clicked.connect(self.open_tile_sheet)
+        self.preview_stack.addWidget(self.preview_image)
+        self.preview_stack.addWidget(self.preview_tiles)
+        preview_layout.addWidget(self.preview_stack, 1)
         self.status = label("Рамка принта: 21,6 × 9,7 см · 300 ppi", "muted")
         preview_layout.addWidget(self.status)
-        body.addWidget(preview_panel, 1)
+        body.addWidget(self.preview_panel, 1)
         root.addLayout(body, 1)
 
         self.canvas_settings = MugCanvasSettingsDialog(self.preset_store, self)
@@ -2981,6 +3251,16 @@ class MugLayoutPage(QWidget):
         self.add_preset_button = self.canvas_settings.add_preset_button
         self.edit_preset_button = self.canvas_settings.edit_preset_button
         self.delete_preset_button = self.canvas_settings.delete_preset_button
+        self.undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
+        self.undo_shortcut.activated.connect(self.undo_print_edit)
+        self.redo_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+        self.redo_shortcut.activated.connect(self.redo_print_edit)
+        self.previous_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Left), self.preview_panel)
+        self.previous_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.previous_shortcut.activated.connect(lambda: self.change_sheet(-1))
+        self.next_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Right), self.preview_panel)
+        self.next_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.next_shortcut.activated.connect(lambda: self.change_sheet(1))
         self._update_preview()
 
     def current_preset(self) -> CanvasPreset | None:
@@ -3039,6 +3319,8 @@ class MugLayoutPage(QWidget):
                 group_added = self._add_files_to_group(group, candidates)
                 added += group_added
                 if group_added:
+                    group.undo_stack.clear()
+                    group.redo_stack.clear()
                     changed_keys.append(group.key)
                 select_key = key
             elif path.is_file() and path.suffix.casefold() in MUG_IMAGE_EXTENSIONS:
@@ -3049,6 +3331,8 @@ class MugLayoutPage(QWidget):
                 group_added = self._add_files_to_group(group, [path])
                 added += group_added
                 if group_added:
+                    group.undo_stack.clear()
+                    group.redo_stack.clear()
                     changed_keys.append(group.key)
                 select_key = self.LOOSE_GROUP_KEY
         self._refresh_group_list(select_key)
@@ -3117,6 +3401,7 @@ class MugLayoutPage(QWidget):
 
     def _group_selected(self, current, _previous) -> None:
         group = self._group(current.data(Qt.ItemDataRole.UserRole)) if current else None
+        self.remove_group_button.setEnabled(group is not None)
         self.print_list.clear()
         self.base_name.blockSignals(True)
         self.base_name.setText(group.base_name if group else "Автораскладка")
@@ -3126,7 +3411,8 @@ class MugLayoutPage(QWidget):
             errors = {item.path: item.error for item in group.result.errors} if group.result else {}
             for path in group.paths:
                 error = errors.get(path, "")
-                item = QListWidgetItem(f"⚠ {Path(path).name} · {error}" if error else Path(path).name)
+                suffix = " · отдельно" if path in group.forced_solo_paths else ""
+                item = QListWidgetItem(f"⚠ {Path(path).name}{suffix} · {error}" if error else f"{Path(path).name}{suffix}")
                 item.setData(Qt.ItemDataRole.UserRole, path)
                 item.setToolTip(path)
                 if error:
@@ -3142,14 +3428,77 @@ class MugLayoutPage(QWidget):
         selected = {item.data(Qt.ItemDataRole.UserRole) for item in self.print_list.selectedItems()}
         if not selected:
             return
-        group.paths = [path for path in group.paths if path not in selected]
-        self.schedule_layout(group.key)
+        entries = tuple((index, path, path in group.forced_solo_paths) for index, path in enumerate(group.paths) if path in selected)
+        self._apply_remove_edit(group, MugLayoutEdit("remove", entries), record=True)
 
     def remove_path_from_current_group(self, path: str) -> None:
         group = self.current_group()
         if not group or path not in group.paths:
             return
-        group.paths.remove(path)
+        entry = (group.paths.index(path), path, path in group.forced_solo_paths)
+        self._apply_remove_edit(group, MugLayoutEdit("remove", (entry,)), record=True)
+
+    def move_path_to_separate_sheet(self, path: str) -> None:
+        group = self.current_group()
+        if not group or path not in group.paths or path in group.forced_solo_paths:
+            return
+        edit = MugLayoutEdit("solo", ((group.paths.index(path), path, False),))
+        group.forced_solo_paths.add(path)
+        self._record_print_edit(group, edit)
+        self.schedule_layout(group.key)
+
+    def _record_print_edit(self, group: MugLayoutGroup, edit: MugLayoutEdit) -> None:
+        group.undo_stack.append(edit)
+        group.redo_stack.clear()
+
+    def _apply_remove_edit(self, group: MugLayoutGroup, edit: MugLayoutEdit, *, record: bool) -> None:
+        removed = {path for _index, path, _forced in edit.entries}
+        group.paths = [path for path in group.paths if path not in removed]
+        group.forced_solo_paths.difference_update(removed)
+        if record:
+            self._record_print_edit(group, edit)
+        self.schedule_layout(group.key)
+
+    def undo_print_edit(self) -> None:
+        focus = QApplication.focusWidget()
+        if isinstance(focus, QLineEdit) and not focus.isReadOnly():
+            focus.undo()
+            return
+        group = self.current_group()
+        if not group or not group.undo_stack:
+            return
+        edit = group.undo_stack.pop()
+        if edit.kind == "remove":
+            for index, path, was_forced in sorted(edit.entries):
+                if path not in group.paths:
+                    group.paths.insert(min(index, len(group.paths)), path)
+                if was_forced:
+                    group.forced_solo_paths.add(path)
+        elif edit.kind == "solo":
+            for _index, path, was_forced in edit.entries:
+                if was_forced:
+                    group.forced_solo_paths.add(path)
+                else:
+                    group.forced_solo_paths.discard(path)
+        group.redo_stack.append(edit)
+        self.schedule_layout(group.key)
+
+    def redo_print_edit(self) -> None:
+        focus = QApplication.focusWidget()
+        if isinstance(focus, QLineEdit) and not focus.isReadOnly():
+            focus.redo()
+            return
+        group = self.current_group()
+        if not group or not group.redo_stack:
+            return
+        edit = group.redo_stack.pop()
+        if edit.kind == "remove":
+            removed = {path for _index, path, _forced in edit.entries}
+            group.paths = [path for path in group.paths if path not in removed]
+            group.forced_solo_paths.difference_update(removed)
+        elif edit.kind == "solo":
+            group.forced_solo_paths.update(path for _index, path, _forced in edit.entries if path in group.paths)
+        group.undo_stack.append(edit)
         self.schedule_layout(group.key)
 
     def remove_current_group(self) -> None:
@@ -3173,6 +3522,7 @@ class MugLayoutPage(QWidget):
             self._generation_counter += 1
             group.generation = self._generation_counter
             group.result = None
+            group.preview_cache.clear()
             group.calculating = bool(group.paths and self.current_preset())
             if not group.paths or not self.current_preset():
                 group.calculating = False
@@ -3187,17 +3537,28 @@ class MugLayoutPage(QWidget):
         group = self._group(group_key)
         if not group or generation != group.generation or not group.paths or not self.current_preset():
             return
-        worker = MugLayoutWorker(group.key, generation, list(group.paths), self.current_preset(), self.current_margins())
+        worker = MugLayoutWorker(
+            group.key, generation, list(group.paths), self.current_preset(), self.current_margins(),
+            group.forced_solo_paths, group.preview_index,
+        )
         worker.signals.finished.connect(self._layout_finished)
         worker.signals.failed.connect(self._layout_failed)
         self._workers.append(worker)
         self.thread_pool.start(worker)
 
-    def _layout_finished(self, group_key: str, generation: int, result: LayoutResult) -> None:
+    def _layout_finished(self, group_key: str, generation: int, computed) -> None:
         self._workers = [worker for worker in self._workers if not (getattr(worker, "group_key", None) == group_key and getattr(worker, "generation", None) == generation)]
         group = self._group(group_key)
         if not group or generation != group.generation:
             return
+        if isinstance(computed, MugLayoutComputed):
+            result = computed.result
+            for index, image in enumerate(computed.tile_previews):
+                group.preview_cache[("tile", index)] = image
+            if computed.single_preview is not None:
+                group.preview_cache[("single", computed.single_index)] = computed.single_preview
+        else:
+            result = computed
         group.result = result
         group.calculating = False
         group.preview_index = min(group.preview_index, max(0, len(result.sheets) - 1))
@@ -3229,23 +3590,79 @@ class MugLayoutPage(QWidget):
             else:
                 message = "Добавьте папки или отдельные принты"
             self.preview_image.clear_preview(message)
+            self.preview_tiles.clear_preview(message)
+            self.preview_stack.setCurrentWidget(self.preview_image)
+            self.back_to_tiles_button.hide()
             self.sheet_label.setText("Нет листов")
             self.previous_button.setEnabled(False)
             self.next_button.setEnabled(False)
             return
         group.preview_index = max(0, min(group.preview_index, len(sheets) - 1))
+        if self.preview_mode == "tiles" and not self.tile_detail:
+            previews = [self._cached_sheet_preview(group, index, "tile", (360, 360)) for index in range(len(sheets))]
+            self.preview_tiles.set_result(
+                result, group.forced_solo_paths, group.preview_index,
+                previews, (group.key, group.generation),
+            )
+            self.preview_stack.setCurrentWidget(self.preview_tiles)
+            self.back_to_tiles_button.hide()
+            self.sheet_label.setText(f"Листов: {len(sheets)}")
+            self.previous_button.setEnabled(group.preview_index > 0)
+            self.next_button.setEnabled(group.preview_index + 1 < len(sheets))
+            return
         sheet = sheets[group.preview_index]
-        image = render_sheet_preview(sheet, result.preset, result.margins)
-        self.preview_image.set_sheet(image, sheet, result.preset)
+        image = self._cached_sheet_preview(group, group.preview_index, "single", (920, 680))
+        self.preview_image.set_sheet(image, sheet, result.preset, group.forced_solo_paths)
+        self.preview_stack.setCurrentWidget(self.preview_image)
+        self.back_to_tiles_button.setVisible(self.preview_mode == "tiles" and self.tile_detail)
         self.sheet_label.setText(f"Лист {group.preview_index + 1} из {len(sheets)}")
         self.previous_button.setEnabled(group.preview_index > 0)
         self.next_button.setEnabled(group.preview_index + 1 < len(sheets))
+
+    def _cached_sheet_preview(self, group: MugLayoutGroup, index: int, kind: str, max_size: tuple[int, int]):
+        key = (kind, index)
+        image = group.preview_cache.get(key)
+        if image is None:
+            result = group.result
+            if result is None or not (0 <= index < len(result.sheets)):
+                return None
+            image = render_sheet_preview(result.sheets[index], result.preset, result.margins, max_size=max_size)
+            group.preview_cache[key] = image
+        return image
 
     def change_sheet(self, offset: int) -> None:
         group = self.current_group()
         if not group or not group.result:
             return
-        group.preview_index += offset
+        group.preview_index = max(0, min(group.preview_index + offset, len(group.result.sheets) - 1))
+        if self.preview_mode == "tiles" and not self.tile_detail:
+            self.preview_tiles.set_active_index(group.preview_index)
+            self.previous_button.setEnabled(group.preview_index > 0)
+            self.next_button.setEnabled(group.preview_index + 1 < len(group.result.sheets))
+            return
+        self._update_preview()
+
+    def set_preview_mode(self, mode: str) -> None:
+        self.preview_mode = mode if mode in {"single", "tiles"} else "single"
+        self.tile_detail = False
+        self.single_view_button.setChecked(self.preview_mode == "single")
+        self.tiles_view_button.setChecked(self.preview_mode == "tiles")
+        self._update_preview()
+
+    def open_tile_sheet(self, index: int) -> None:
+        group = self.current_group()
+        if not group or not group.result or not (0 <= index < len(group.result.sheets)):
+            return
+        group.preview_index = index
+        self.preview_mode = "tiles"
+        self.tile_detail = True
+        self.tiles_view_button.setChecked(True)
+        self._update_preview()
+
+    def back_to_tiles(self) -> None:
+        if self.preview_mode != "tiles":
+            return
+        self.tile_detail = False
         self._update_preview()
 
     def _base_name_changed(self, value: str) -> None:
@@ -3650,66 +4067,160 @@ class PipelineTemplateEditor(QFrame):
         return "".join(self.segment_list.item(index).text() for index in range(self.segment_list.count()))
 
 
-class YandexFolderPickerDialog(QDialog):
-    DEMO_FOLDERS = {
-        "/Поставки": {"Ручная": ("Kristabell 28.09", "28.09"), "Resize": ("Lika Dress 28.09",), "Готовые": ()},
-        "/Архив": {"WB": ("28.09",), "Ozon": ("28.09",)},
-    }
+class YandexRequestSignals(QObject):
+    finished = Signal(object)
+    failed = Signal(str)
 
-    def __init__(self, current_path: str = "", parent=None):
+
+class YandexRequestWorker(QRunnable):
+    def __init__(self, operation):
+        super().__init__()
+        self.operation = operation
+        self.signals = YandexRequestSignals()
+
+    def run(self) -> None:
+        try:
+            result = self.operation()
+        except Exception as error:
+            self.signals.failed.emit(str(error))
+        else:
+            self.signals.finished.emit(result)
+
+
+class YandexFolderPickerDialog(QDialog):
+    PATH_ROLE = Qt.ItemDataRole.UserRole
+    LOADED_ROLE = Qt.ItemDataRole.UserRole + 1
+    LOADING_ROLE = Qt.ItemDataRole.UserRole + 2
+
+    def __init__(self, client, current_path: str = "", parent=None):
         super().__init__(parent)
+        self.client = client
+        self.current_path = self._normalise_path(current_path)
+        self._workers = []
+        self._failed_item = None
         self.setWindowTitle("Папка Яндекс Диска")
-        self.resize(440, 520)
+        self.resize(500, 560)
         layout = QVBoxLayout(self)
         layout.addWidget(label("Выберите папку Яндекс Диска", "dialogTitle"))
+        self.status = label("Загрузка папок…", "muted")
+        layout.addWidget(self.status)
         self.tree = QTreeWidget()
         self.tree.setObjectName("yandexFolderTree")
         self.tree.setHeaderHidden(True)
         self.tree.setIndentation(24)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tree.itemExpanded.connect(self._expanded)
+        self.tree.currentItemChanged.connect(lambda _current, _previous: self._update_choose_state())
         layout.addWidget(self.tree, 1)
-        selected_item = None
-        for root_path, folders in self.DEMO_FOLDERS.items():
-            root_item = self._item(root_path, root_path)
-            self.tree.addTopLevelItem(root_item)
-            if root_path == current_path:
-                selected_item = root_item
-            for folder_name, children in folders.items():
-                folder_path = f"{root_path}/{folder_name}"
-                folder_item = self._item(folder_name, folder_path)
-                root_item.addChild(folder_item)
-                if folder_path == current_path:
-                    selected_item = folder_item
-                for child in children:
-                    child_path = f"{folder_path}/{child}"
-                    child_item = self._item(child, child_path)
-                    folder_item.addChild(child_item)
-                    if child_path == current_path:
-                        selected_item = child_item
-                folder_item.setExpanded(True)
-            root_item.setExpanded(True)
-        if selected_item:
-            self.tree.setCurrentItem(selected_item)
         actions = QHBoxLayout()
+        self.retry_button = button("Повторить", "secondaryButton")
+        self.retry_button.clicked.connect(self._retry)
+        self.retry_button.hide()
+        actions.addWidget(self.retry_button)
         actions.addStretch()
         cancel = button("Отмена", "ghostButton")
         cancel.clicked.connect(self.reject)
         actions.addWidget(cancel)
-        choose = button("Выбрать", "primaryButton")
-        choose.clicked.connect(self.accept)
-        actions.addWidget(choose)
+        self.choose_button = button("Выбрать", "primaryButton")
+        self.choose_button.clicked.connect(self.accept)
+        self.choose_button.setEnabled(False)
+        actions.addWidget(self.choose_button)
         layout.addLayout(actions)
 
+        root_item = self._item("Яндекс Диск", "/", True)
+        self.tree.addTopLevelItem(root_item)
+        self.tree.setCurrentItem(root_item)
+        root_item.setExpanded(True)
+        self._load(root_item)
+
     @staticmethod
-    def _item(title: str, path: str) -> QTreeWidgetItem:
+    def _normalise_path(path: str) -> str:
+        value = str(path or "/").strip()
+        if value.startswith("disk:"):
+            value = value[5:]
+        return "/" + value.lstrip("/")
+
+    @classmethod
+    def _item(cls, title: str, path: str, has_children: bool) -> QTreeWidgetItem:
         item = QTreeWidgetItem([title])
-        item.setData(0, Qt.ItemDataRole.UserRole, path)
+        item.setData(0, cls.PATH_ROLE, path)
+        item.setData(0, cls.LOADED_ROLE, not has_children)
+        item.setData(0, cls.LOADING_ROLE, False)
         item.setIcon(0, QApplication.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon))
+        if has_children:
+            item.addChild(QTreeWidgetItem(["Загрузка…"]))
         return item
+
+    def _expanded(self, item: QTreeWidgetItem) -> None:
+        if not bool(item.data(0, self.LOADED_ROLE)) and not bool(item.data(0, self.LOADING_ROLE)):
+            self._load(item)
+
+    def _load(self, item: QTreeWidgetItem) -> None:
+        path = str(item.data(0, self.PATH_ROLE) or "/")
+        item.setData(0, self.LOADING_ROLE, True)
+        self.status.setText(f"Загрузка: {path}")
+        self.retry_button.hide()
+        worker = YandexRequestWorker(lambda: self.client.list_all_folders(path))
+        worker.signals.finished.connect(lambda folders, target=item, task=worker: self._loaded(target, folders, task))
+        worker.signals.failed.connect(lambda message, target=item, task=worker: self._load_failed(target, message, task))
+        self._workers.append(worker)
+        QThreadPool.globalInstance().start(worker)
+
+    def _loaded(self, item: QTreeWidgetItem, folders, worker) -> None:
+        self._forget_worker(worker)
+        item.takeChildren()
+        for folder in folders:
+            item.addChild(self._item(folder.name, folder.path, folder.has_children))
+        item.setData(0, self.LOADING_ROLE, False)
+        item.setData(0, self.LOADED_ROLE, True)
+        self.status.setText(f"Папок: {len(folders)}")
+        self._failed_item = None
+        self.retry_button.hide()
+        self._advance_current_path(item)
+
+    def _load_failed(self, item: QTreeWidgetItem, message: str, worker) -> None:
+        self._forget_worker(worker)
+        item.takeChildren()
+        item.setData(0, self.LOADING_ROLE, False)
+        item.setData(0, self.LOADED_ROLE, False)
+        item.addChild(QTreeWidgetItem(["Не удалось загрузить папки"]))
+        self.status.setText(message or "Не удалось загрузить папки")
+        self._failed_item = item
+        self.retry_button.show()
+
+    def _forget_worker(self, worker) -> None:
+        self._workers = [value for value in self._workers if value is not worker]
+
+    def _retry(self) -> None:
+        if self._failed_item is not None:
+            self._load(self._failed_item)
+
+    def _advance_current_path(self, parent: QTreeWidgetItem) -> None:
+        target = self.current_path
+        parent_path = str(parent.data(0, self.PATH_ROLE) or "/")
+        if target == parent_path:
+            self.tree.setCurrentItem(parent)
+            return
+        prefix = "/" if parent_path == "/" else f"{parent_path.rstrip('/')}/"
+        if not target.startswith(prefix):
+            return
+        for index in range(parent.childCount()):
+            child = parent.child(index)
+            child_path = str(child.data(0, self.PATH_ROLE) or "")
+            if target == child_path or target.startswith(f"{child_path.rstrip('/')}/"):
+                self.tree.setCurrentItem(child)
+                if target != child_path:
+                    child.setExpanded(True)
+                    self._expanded(child)
+                return
+
+    def _update_choose_state(self) -> None:
+        item = self.tree.currentItem()
+        self.choose_button.setEnabled(bool(item and item.data(0, self.PATH_ROLE)))
 
     def selected_path(self) -> str:
         item = self.tree.currentItem()
-        return str(item.data(0, Qt.ItemDataRole.UserRole)) if item else ""
+        return str(item.data(0, self.PATH_ROLE)) if item and item.data(0, self.PATH_ROLE) else ""
 
 
 class PipelineNodePalette(QListWidget):
@@ -4746,9 +5257,10 @@ class PipelineLayoutPage(QWidget):
         "manual": "Ручная работа",
     }
 
-    def __init__(self, profile_store: PipelineProfileStore | None = None, parent=None):
+    def __init__(self, profile_store: PipelineProfileStore | None = None, parent=None, yandex_service: YandexDiskService | None = None):
         super().__init__(parent)
         self.profile_store = profile_store
+        self.yandex_service = yandex_service
         self.profiles = copy.deepcopy(profile_store.profiles() if profile_store else list(PIPELINE_PROFILES))
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 18)
@@ -5306,7 +5818,10 @@ class PipelineLayoutPage(QWidget):
     def _browse_node_path(self, node: PipelineNode, key: str, field: QLineEdit) -> None:
         is_yandex = node.node_type == "folder" and node.config.get("storage") == "Яндекс Диск"
         if is_yandex:
-            dialog = YandexFolderPickerDialog(field.text(), self)
+            if self.yandex_service is None or not self.yandex_service.has_token:
+                QMessageBox.warning(self, "Яндекс Диск", "Сначала добавьте и проверьте токен в настройках")
+                return
+            dialog = YandexFolderPickerDialog(self.yandex_service.client(), field.text(), self)
             if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.selected_path():
                 return
             selected = dialog.selected_path()
@@ -6161,10 +6676,13 @@ class RexResizerSettingsWidget(QWidget):
 
 class SettingsPage(QWidget):
     settings_changed = Signal(object)
+    yandex_connection_changed = Signal(bool, str)
 
-    def __init__(self, workspace_settings: WorkspaceSettings | None = None, parent=None):
+    def __init__(self, workspace_settings: WorkspaceSettings | None = None, parent=None, yandex_service: YandexDiskService | None = None):
         super().__init__(parent)
         self.workspace_settings = workspace_settings or load_workspace_settings()
+        self.yandex_service = yandex_service or YandexDiskService()
+        self._yandex_workers = []
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 18)
         root.setSpacing(10)
@@ -6195,10 +6713,37 @@ class SettingsPage(QWidget):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(16, 16, 16, 16)
-        token_panel = QFrame()
-        token_panel.setObjectName("softPanel")
-        token_layout = QHBoxLayout(token_panel)
-        token_layout.addWidget(label("Локальная замена Яндекс Диска", "sectionTitle"))
+        connection_panel = QFrame()
+        connection_panel.setObjectName("softPanel")
+        connection_layout = QVBoxLayout(connection_panel)
+        connection_layout.addWidget(label("Подключение Яндекс Диска", "sectionTitle"))
+        connection_layout.addWidget(label("Вставьте OAuth-токен с правом чтения Диска. Токен хранится локально в зашифрованном .age-файле.", "muted"))
+        token_row = QHBoxLayout()
+        self.yandex_token = QLineEdit()
+        self.yandex_token.setObjectName("yandexToken")
+        self.yandex_token.setEchoMode(QLineEdit.EchoMode.Password)
+        self.yandex_token.setPlaceholderText("Токен сохранён" if self.yandex_service.has_token else "OAuth-токен")
+        token_row.addWidget(self.yandex_token, 1)
+        self.save_yandex_token = button("Проверить и сохранить", "primaryButton")
+        self.save_yandex_token.setObjectName("saveYandexToken")
+        self.save_yandex_token.clicked.connect(self._verify_and_save_yandex_token)
+        token_row.addWidget(self.save_yandex_token)
+        self.delete_yandex_token = button("Удалить токен", "dangerButton")
+        self.delete_yandex_token.setObjectName("deleteYandexToken")
+        self.delete_yandex_token.clicked.connect(self._delete_yandex_token)
+        self.delete_yandex_token.setEnabled(self.yandex_service.has_token)
+        token_row.addWidget(self.delete_yandex_token)
+        connection_layout.addLayout(token_row)
+        initial_status = self.yandex_service.credential_error or ("Токен сохранён · проверка при обращении" if self.yandex_service.has_token else "Не подключён")
+        self.yandex_status = label(initial_status, "muted")
+        self.yandex_status.setObjectName("yandexConnectionStatus")
+        connection_layout.addWidget(self.yandex_status)
+        layout.addWidget(connection_panel)
+
+        local_panel = QFrame()
+        local_panel.setObjectName("softPanel")
+        token_layout = QHBoxLayout(local_panel)
+        token_layout.addWidget(label("Локальная замена для отправки", "sectionTitle"))
         self.local_yandex_path = QLineEdit(self.workspace_settings.local_yandex_root)
         self.local_yandex_path.setObjectName("localYandexRoot")
         self.local_yandex_path.setReadOnly(True)
@@ -6207,10 +6752,61 @@ class SettingsPage(QWidget):
         choose_root.clicked.connect(self._choose_yandex_root)
         token_layout.addWidget(choose_root)
         token_layout.addWidget(label("Локальный режим", "connectedChip"))
-        layout.addWidget(token_panel)
-        layout.addWidget(label("Пути и шаблоны назначений задаются узлами «Папка» в сохранённых профилях конвейера. До подключения API все назначения Яндекс Диска выполняются внутри выбранной локальной папки.", "muted"))
+        layout.addWidget(local_panel)
+        layout.addWidget(label("Проводник уже использует API. Копирование и перемещение workflow на этом этапе по-прежнему выполняются внутри локальной папки-замены.", "muted"))
         layout.addStretch()
         return page
+
+    def _verify_and_save_yandex_token(self) -> None:
+        token = self.yandex_token.text().strip()
+        if not token:
+            self.yandex_status.setText("Введите OAuth-токен")
+            return
+        self.save_yandex_token.setEnabled(False)
+        self.yandex_status.setText("Проверка подключения…")
+        worker = YandexRequestWorker(lambda: self.yandex_service.verify(token))
+        worker.signals.finished.connect(lambda result, value=token, task=worker: self._yandex_verified(value, result, task))
+        worker.signals.failed.connect(lambda message, task=worker: self._yandex_verification_failed(message, task))
+        self._yandex_workers.append(worker)
+        QThreadPool.globalInstance().start(worker)
+
+    def _yandex_verified(self, token: str, _result, worker) -> None:
+        self._forget_yandex_worker(worker)
+        try:
+            self.yandex_service.save_verified(token)
+        except (ValueError, YandexCredentialError) as error:
+            self._set_yandex_status(False, str(error))
+            return
+        self.yandex_token.clear()
+        self.yandex_token.setPlaceholderText("Токен сохранён")
+        self.delete_yandex_token.setEnabled(True)
+        self._set_yandex_status(True, "Подключён")
+
+    def _yandex_verification_failed(self, message: str, worker) -> None:
+        self._forget_yandex_worker(worker)
+        self._set_yandex_status(False, message or "Ошибка подключения")
+
+    def _forget_yandex_worker(self, worker) -> None:
+        self._yandex_workers = [value for value in self._yandex_workers if value is not worker]
+        self.save_yandex_token.setEnabled(True)
+
+    def _set_yandex_status(self, connected: bool, message: str) -> None:
+        self.yandex_status.setText(message)
+        self.yandex_status.setProperty("connected", connected)
+        self.yandex_status.style().unpolish(self.yandex_status)
+        self.yandex_status.style().polish(self.yandex_status)
+        self.yandex_connection_changed.emit(connected, message)
+
+    def _delete_yandex_token(self) -> None:
+        try:
+            self.yandex_service.delete()
+        except OSError:
+            self._set_yandex_status(False, "Не удалось удалить сохранённый токен")
+            return
+        self.yandex_token.clear()
+        self.yandex_token.setPlaceholderText("OAuth-токен")
+        self.delete_yandex_token.setEnabled(False)
+        self._set_yandex_status(False, "Не подключён")
 
     def _general_tab(self) -> QWidget:
         page = QWidget()
@@ -6393,14 +6989,22 @@ class Sidebar(QFrame):
         cloud_layout = QVBoxLayout(cloud)
         cloud_layout.setContentsMargins(11, 10, 11, 10)
         cloud_top = QHBoxLayout()
-        cloud_top.addWidget(StatusDot())
-        cloud_top.addWidget(label("Яндекс Диск подключён", "cloudTitle"), 1)
+        self.cloud_dot = StatusDot()
+        cloud_top.addWidget(self.cloud_dot)
+        self.cloud_title = label("Яндекс Диск не подключён", "cloudTitle")
+        cloud_top.addWidget(self.cloud_title, 1)
         cloud_layout.addLayout(cloud_top)
-        cloud_layout.addWidget(label("Синхронизация активна", "muted"))
+        self.cloud_detail = label("Добавьте токен в настройках", "muted")
+        cloud_layout.addWidget(self.cloud_detail)
         layout.addWidget(cloud)
         self.cloud_status = cloud
         self._animation = None
         self.set_expanded(False, animate=False)
+
+    def set_yandex_status(self, connected: bool, message: str) -> None:
+        self.cloud_dot.setVisible(connected)
+        self.cloud_title.setText("Яндекс Диск подключён" if connected else "Яндекс Диск не подключён")
+        self.cloud_detail.setText(message)
 
     def set_expanded(self, expanded: bool, *, animate: bool = True) -> None:
         self._expanded = False
@@ -6419,7 +7023,7 @@ class Sidebar(QFrame):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, workflow_repository: WorkflowRepository | None = None, workspace_settings: WorkspaceSettings | None = None, profile_store: PipelineProfileStore | None = None, mug_preset_store: MugLayoutPresetStore | None = None):
+    def __init__(self, workflow_repository: WorkflowRepository | None = None, workspace_settings: WorkspaceSettings | None = None, profile_store: PipelineProfileStore | None = None, mug_preset_store: MugLayoutPresetStore | None = None, yandex_service: YandexDiskService | None = None):
         super().__init__()
         self.setWindowTitle("Rex Workspace")
         self.resize(1240, 790)
@@ -6437,15 +7041,16 @@ class MainWindow(QMainWindow):
         self.profile_store = profile_store or PipelineProfileStore(defaults=PIPELINE_PROFILES)
         self.workflow_repository = workflow_repository or WorkflowRepository(WORKFLOW_DATABASE_FILE)
         self.workflow = WorkflowCoordinator(self.workflow_repository, self.profile_store, self.workspace_settings)
+        self.yandex_service = yandex_service or YandexDiskService()
         self.pages = QStackedWidget()
-        self.pages.addWidget(SuppliesPage(self.ingestion, self.workflow, self.profile_store))
+        self.pages.addWidget(SuppliesPage(self.ingestion, self.workflow, self.profile_store, yandex_service=self.yandex_service))
         self.pages.addWidget(ArticlesPage(self.ingestion, self.workflow))
         self.pages.addWidget(ResizerPage(self.workflow))
-        self.pages.addWidget(FinalProcessingPage(self.workflow))
+        self.pages.addWidget(FinalProcessingPage(self.workflow, yandex_service=self.yandex_service))
         self.pages.addWidget(MugLayoutPage(mug_preset_store))
         self.pages.addWidget(HistoryPage(self.workflow))
-        self.pages.addWidget(PipelineLayoutPage(self.profile_store))
-        self.pages.addWidget(SettingsPage(self.workspace_settings))
+        self.pages.addWidget(PipelineLayoutPage(self.profile_store, yandex_service=self.yandex_service))
+        self.pages.addWidget(SettingsPage(self.workspace_settings, yandex_service=self.yandex_service))
         self.articles_page = self.pages.widget(1)
         self.resizer_page = self.pages.widget(2)
         self.mug_layout_page = self.pages.widget(4)
@@ -6456,12 +7061,25 @@ class MainWindow(QMainWindow):
         self.sidebar.page_selected.connect(self.pages.setCurrentIndex)
         self.pages.currentChanged.connect(self._refresh_page)
         self.settings_page.settings_changed.connect(self._workspace_settings_changed)
+        self.settings_page.yandex_connection_changed.connect(self.sidebar.set_yandex_status)
+        if self.yandex_service.has_token:
+            self.sidebar.set_yandex_status(False, "Токен сохранён · проверка при обращении")
+        elif self.yandex_service.credential_error:
+            self.sidebar.set_yandex_status(False, self.yandex_service.credential_error)
         layout.addWidget(self.sidebar)
         layout.addWidget(self.pages, 1)
 
     def _workspace_settings_changed(self, settings: WorkspaceSettings) -> None:
         self.workspace_settings = settings
         self.workflow.settings = settings
+
+    def closeEvent(self, event) -> None:
+        # Late parser results must not reopen setup dialogs after the window closes.
+        try:
+            self.ingestion.result_ready.disconnect()
+        except RuntimeError:
+            pass
+        super().closeEvent(event)
 
     def _refresh_page(self, index: int) -> None:
         page = self.pages.widget(index)
