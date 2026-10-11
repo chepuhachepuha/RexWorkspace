@@ -2100,7 +2100,7 @@ class ResizerPage(QWidget):
                     combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
                     combo.setMinimumWidth(0)
                     combo.updateGeometry()
-                    combo.setMinimumWidth(combo.sizeHint().width() + 12)
+                    combo.setMinimumWidth(combo.sizeHint().width() + 6)
         self.table.horizontalHeader().resizeSections()
 
     def load_files(self) -> None:
@@ -2226,6 +2226,8 @@ class ResizerPage(QWidget):
     def _cell_input(value) -> QLineEdit:
         field = QLineEdit(str(value))
         field.setObjectName("resizerCellInput")
+        field.setProperty("resizerMainCell", True)
+        field.setTextMargins(6, 0, 6, 0)
         field.setAlignment(Qt.AlignmentFlag.AlignCenter)
         return field
 
@@ -2325,9 +2327,6 @@ class ResizerPage(QWidget):
         combo.addItems([""] + values)
         combo.setCurrentText(current)
         combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
-        combo.setMinimumWidth(0)
-        combo.updateGeometry()
-        combo.setMinimumWidth(combo.sizeHint().width() + 12)
         combo.blockSignals(False)
 
     def _sync_resizer_row(self, row: int, config: dict) -> None:
@@ -2345,10 +2344,15 @@ class ResizerPage(QWidget):
             height_input.setText(str(data["height"]))
 
     def _sync_resizer_base(self, base: str, config: dict) -> None:
-        for row, data in enumerate(self.files):
-            if data["base"] == base:
-                self._sync_resizer_row(row, config)
-        self._resize_choice_columns(config)
+        self.table.setUpdatesEnabled(False)
+        try:
+            for row, data in enumerate(self.files):
+                if data["base"] == base:
+                    self._sync_resizer_row(row, config)
+            self._resize_choice_columns(config)
+        finally:
+            self.table.setUpdatesEnabled(True)
+            self.table.viewport().update()
 
     def _cell_changed(self, item: QTableWidgetItem) -> None:
         if item.row() >= len(self.files):

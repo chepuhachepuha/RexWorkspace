@@ -606,6 +606,39 @@ class WorkspaceSmokeTests(unittest.TestCase):
                 combo = resizer.table.cellWidget(0, column)
                 self.assertTrue(combo.property("resizerMainCell"))
                 self.assertGreaterEqual(combo.width(), combo.sizeHint().width())
+            for column in (2, 6, 7):
+                self.assertTrue(resizer.table.cellWidget(0, column).property("resizerMainCell"))
+
+    def test_rexresizer_parameter_editors_have_uniform_six_pixel_gaps(self):
+        resizer = self.window.pages.widget(2)
+        self.window.pages.setCurrentIndex(2)
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "spacing.png"
+            Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(source)
+            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
+                resizer.add_paths([str(source)])
+            self.window.resize(1600, 800)
+            self.window.show()
+            self.app.processEvents()
+
+            image = resizer.table.viewport().grab().toImage()
+            editor_colours = {"#202833", "#2b3543"}
+
+            def painted_span(column):
+                editor = resizer.table.cellWidget(0, column)
+                geometry = editor.geometry()
+                y = geometry.center().y()
+                painted = [
+                    x for x in range(geometry.left(), geometry.right() + 1)
+                    if image.pixelColor(x, y).name() in editor_colours
+                ]
+                self.assertTrue(painted, f"Редактор столбца {column} не отрисован")
+                return min(painted), max(painted)
+
+            spans = [painted_span(column) for column in range(2, 8)]
+            gaps = [right_span[0] - left_span[1] - 1 for left_span, right_span in zip(spans, spans[1:])]
+            for gap in gaps:
+                self.assertAlmostEqual(gap, 6, delta=1, msg=f"Неодинаковые отступы: {gaps}; границы: {spans}")
 
     def test_rexresizer_parameter_change_keeps_existing_row_widgets(self):
         resizer = self.window.pages.widget(2)
@@ -621,6 +654,32 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.assertIs(resizer.table.cellWidget(0, 0), preview)
             self.assertIs(resizer.table.cellWidget(0, 5), placement)
             self.assertEqual(resizer.files[0]["placement"], "Грудь")
+
+    def test_rexresizer_parameter_switch_batches_table_repaint(self):
+        resizer = self.window.pages.widget(2)
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "switch.png"
+            Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(source)
+            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
+                resizer.add_paths([str(source)])
+            config = self._range_config()
+            resizer.files[0]["store"] = "Настя"
+            with patch("rex_workspace.app.load_resizer_config", return_value=config):
+                resizer._render()
+                placement = resizer.table.cellWidget(0, 5)
+                update_states = []
+                resize_columns = resizer._resize_choice_columns
+
+                def record_resize(current_config=None):
+                    update_states.append(resizer.table.updatesEnabled())
+                    resize_columns(current_config)
+
+                with patch.object(resizer, "_resize_choice_columns", side_effect=record_resize):
+                    changed_value = "" if placement.currentText() else "Грудь"
+                    resizer._combo_changed(0, "placement", changed_value)
+
+            self.assertEqual(update_states, [False])
+            self.assertTrue(resizer.table.updatesEnabled())
 
     def test_rexresizer_preview_shows_all_database_information(self):
         data = {"name": "ART.png", "path": "/missing.png", "base": "ART"}

@@ -302,6 +302,7 @@ QTableWidget#resizerTable::item, QTableWidget#printSizesTable::item {
     background: transparent; border: 0; border-bottom: 1px solid #222936;
     padding: 4px 6px; color: #d7dde6;
 }
+QTableWidget#resizerTable::item { padding-left: 0; padding-right: 0; }
 QTableWidget#resizerTable::item:selected, QTableWidget#printSizesTable::item:selected {
     background: #27304a; color: white;
 }
@@ -315,7 +316,7 @@ QComboBox#resizerCellCombo, QComboBox#resizerPresetTarget {
 }
 QComboBox#resizerCellCombo:hover, QComboBox#resizerPresetTarget:hover { background: #27313e; border-color: #46536a; }
 QComboBox#resizerCellCombo:focus, QComboBox#resizerPresetTarget:focus { background: #27313e; border-color: #6877dc; }
-QComboBox#resizerCellCombo[resizerMainCell="true"] { margin: 0 6px; }
+QComboBox#resizerCellCombo[resizerMainCell="true"] { margin: 0 3px; }
 QComboBox#resizerCellCombo::drop-down, QComboBox#resizerPresetTarget::drop-down {
     subcontrol-origin: padding; subcontrol-position: center right;
     width: 20px; border: 0;
@@ -332,6 +333,9 @@ QComboBox#resizerCellCombo QAbstractItemView::item, QComboBox#resizerPresetTarge
 QLineEdit#resizerCellInput {
     background: #202833; color: #eef1f5; border: 1px solid #2b3543;
     border-radius: 6px; min-height: 28px; max-height: 28px; padding: 0 6px;
+}
+QLineEdit#resizerCellInput[resizerMainCell="true"] {
+    margin-left: 3px; margin-right: 3px; padding-left: 0px; padding-right: 0px;
 }
 QLineEdit#resizerCellInput:hover { background: #27313e; border-color: #46536a; }
 QLineEdit#resizerCellInput:focus { background: #27313e; border-color: #7c8cff; }
