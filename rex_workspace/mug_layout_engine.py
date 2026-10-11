@@ -185,21 +185,35 @@ def _overlap(first: Placement, second: Placement, gap: int) -> bool:
     )
 
 
-def _required_gap(first: Placement, second: Placement, preset: CanvasPreset, gap: int) -> int:
+def _is_opposite_edges_pair(placements: tuple[Placement, ...], preset: CanvasPreset) -> bool:
+    if len(placements) != 2:
+        return False
     portrait = preset.height_px > preset.width_px
     landscape = preset.width_px > preset.height_px
-    if portrait and first.rotation == second.rotation == 90:
-        return 0
-    if landscape and first.rotation == second.rotation == 0:
-        return 0
-    return gap
+    rotations = {placement.rotation for placement in placements}
+    return (portrait and rotations == {90}) or (landscape and rotations == {0})
+
+
+def _sheet_spacing_allowed(placements: tuple[Placement, ...], preset: CanvasPreset, gap: int) -> bool:
+    required_gap = 0 if _is_opposite_edges_pair(placements, preset) else gap
+    return all(
+        not _overlap(first, second, required_gap)
+        for index, first in enumerate(placements)
+        for second in placements[index + 1:]
+    )
 
 
 def _orientation_mix_allowed(existing: tuple[Placement, ...], placement: Placement, preset: CanvasPreset) -> bool:
-    if preset.height_px <= preset.width_px:
-        return True
     rotations = [value.rotation for value in existing] + [placement.rotation]
-    return not (rotations.count(0) >= 2 and 90 in rotations)
+    if preset.height_px > preset.width_px:
+        if rotations.count(0) >= 2 and 90 in rotations:
+            return False
+        if rotations.count(90) >= 2 and len(rotations) > 2:
+            return False
+    elif preset.width_px > preset.height_px:
+        if rotations.count(0) >= 2 and len(rotations) > 2:
+            return False
+    return True
 
 
 def _placement_overhang(placement: Placement, preset: CanvasPreset) -> int:
@@ -236,7 +250,7 @@ def _candidate_placements(
                 placement = Placement(item, x, y, rotation)
                 if not _orientation_mix_allowed(existing, placement, preset):
                     continue
-                if any(_overlap(placement, other, _required_gap(placement, other, preset, gap_px)) for other in existing):
+                if not _sheet_spacing_allowed(existing + (placement,), preset, gap_px):
                     continue
                 visible = placement.visible_bbox
                 if visible[0] < safe_left or visible[1] < safe_top or visible[2] > safe_right or visible[3] > safe_bottom:
@@ -292,16 +306,30 @@ def _center_sheet_on_vertical_axis(
     if len(sheet.placements) == 2 and portrait and all(value.rotation == 90 for value in sheet.placements):
         left, right = sorted(sheet.placements, key=lambda value: (value.x, value.item.path.casefold()))
         safe_left, _safe_top, safe_right, _safe_bottom = margins.content_rect(preset)
-        left = replace(left, x=left.x + safe_left - left.visible_bbox[0])
-        right = replace(right, x=right.x + safe_right - right.visible_bbox[2])
-        return LayoutSheet((left, right))
+        left_bbox = oriented_bbox(left.item.content_bbox, left.rotation)
+        right_bbox = oriented_bbox(right.item.content_bbox, right.rotation)
+        assert left_bbox is not None and right_bbox is not None
+        frame_width, _frame_height = left.frame_size
+        left_min, left_max = safe_left - left_bbox[0], safe_right - left_bbox[2]
+        right_min, right_max = safe_left - right_bbox[0], safe_right - right_bbox[2]
+        left = replace(left, x=max(left_min, min(0, left_max)))
+        right = replace(right, x=max(right_min, min(preset.width_px - frame_width, right_max)))
+        if not _overlap(left, right, 0):
+            return LayoutSheet((left, right))
     landscape = preset.width_px > preset.height_px
     if len(sheet.placements) == 2 and landscape and all(value.rotation == 0 for value in sheet.placements):
         top, bottom = sorted(sheet.placements, key=lambda value: (value.y, value.item.path.casefold()))
         _safe_left, safe_top, _safe_right, safe_bottom = margins.content_rect(preset)
-        top = replace(top, y=top.y + safe_top - top.visible_bbox[1])
-        bottom = replace(bottom, y=bottom.y + safe_bottom - bottom.visible_bbox[3])
-        sheet = LayoutSheet((top, bottom))
+        top_bbox = oriented_bbox(top.item.content_bbox, top.rotation)
+        bottom_bbox = oriented_bbox(bottom.item.content_bbox, bottom.rotation)
+        assert top_bbox is not None and bottom_bbox is not None
+        _frame_width, frame_height = top.frame_size
+        top_min, top_max = safe_top - top_bbox[1], safe_bottom - top_bbox[3]
+        bottom_min, bottom_max = safe_top - bottom_bbox[1], safe_bottom - bottom_bbox[3]
+        top = replace(top, y=max(top_min, min(0, top_max)))
+        bottom = replace(bottom, y=max(bottom_min, min(preset.height_px - frame_height, bottom_max)))
+        if not _overlap(top, bottom, 0):
+            sheet = LayoutSheet((top, bottom))
     frame_left = min(placement.frame_rect[0] for placement in sheet.placements)
     frame_right = max(placement.frame_rect[2] for placement in sheet.placements)
     desired_shift = round((preset.width_px - frame_left - frame_right) / 2)

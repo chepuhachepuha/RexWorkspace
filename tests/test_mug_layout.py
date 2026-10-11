@@ -50,10 +50,10 @@ class MugLayoutEngineTests(unittest.TestCase):
         Image.new("RGB", (PRINT_WIDTH_PX, PRINT_HEIGHT_PX), (30, 80, 160)).save(path, quality=95, dpi=(DPI, DPI))
         return path
 
-    def test_transparent_a4_prints_fit_three_without_frame_overlap(self):
+    def test_transparent_a4_prints_follow_orientation_capacity_rules(self):
         item = analyze_print(self.transparent_print())
         items = [replace(item, path=f"{item.path}#{index}", name=f"{index}.png") for index in range(3)]
-        for preset, expected_counts in zip(BUILTIN_PRESETS[:2], ([3], [3])):
+        for preset, expected_counts in zip(BUILTIN_PRESETS[:2], ([3], [2, 1])):
             result = pack_prints(items, preset)
             self.assertFalse(result.errors)
             self.assertEqual([len(sheet.placements) for sheet in result.sheets], expected_counts)
@@ -137,8 +137,8 @@ class MugLayoutEngineTests(unittest.TestCase):
         self.assertLessEqual(abs(left + right - result.preset.width_px), 1)
 
     def test_matching_pair_is_pushed_to_opposite_canvas_sides_ignoring_gap(self):
-        item = analyze_print(self.full_print())
-        items = [replace(item, path=f"{item.path}#{index}", name=f"{index}.jpg") for index in range(2)]
+        item = PrintItem("edge.png", "edge.png", content_bbox=(75, 100, 2475, 1046))
+        items = [replace(item, path=f"edge-{index}.png", name=f"{index}.png") for index in range(2)]
         margins = CanvasMargins()
         portrait = pack_prints(items, BUILTIN_PRESETS[0], margins, gap_mm=50.0)
         landscape = pack_prints(items, BUILTIN_PRESETS[1], margins, gap_mm=50.0)
@@ -146,8 +146,10 @@ class MugLayoutEngineTests(unittest.TestCase):
         self.assertEqual([len(sheet.placements) for sheet in portrait.sheets], [2])
         portrait_placements = sorted(portrait.sheets[0].placements, key=lambda value: value.x)
         self.assertTrue(all(value.rotation == 90 for value in portrait_placements))
-        self.assertEqual(portrait_placements[0].visible_bbox[0], margins.left_px)
-        self.assertEqual(portrait_placements[1].visible_bbox[2], portrait.preset.width_px - margins.right_px)
+        self.assertEqual(portrait_placements[0].frame_rect[0], 0)
+        self.assertEqual(portrait_placements[1].frame_rect[2], portrait.preset.width_px)
+        self.assertGreaterEqual(portrait_placements[0].visible_bbox[0], margins.left_px)
+        self.assertLessEqual(portrait_placements[1].visible_bbox[2], portrait.preset.width_px - margins.right_px)
         self.assertLess(
             portrait_placements[1].frame_rect[0] - portrait_placements[0].frame_rect[2],
             mm_to_px(portrait.gap_mm),
@@ -156,8 +158,10 @@ class MugLayoutEngineTests(unittest.TestCase):
         self.assertEqual([len(sheet.placements) for sheet in landscape.sheets], [2])
         landscape_placements = sorted(landscape.sheets[0].placements, key=lambda value: value.y)
         self.assertTrue(all(value.rotation == 0 for value in landscape_placements))
-        self.assertEqual(landscape_placements[0].visible_bbox[1], margins.top_px)
-        self.assertEqual(landscape_placements[1].visible_bbox[3], landscape.preset.height_px - margins.bottom_px)
+        self.assertEqual(landscape_placements[0].frame_rect[1], 0)
+        self.assertEqual(landscape_placements[1].frame_rect[3], landscape.preset.height_px)
+        self.assertGreaterEqual(landscape_placements[0].visible_bbox[1], margins.top_px)
+        self.assertLessEqual(landscape_placements[1].visible_bbox[3], landscape.preset.height_px - margins.bottom_px)
         self.assertLess(
             landscape_placements[1].frame_rect[1] - landscape_placements[0].frame_rect[3],
             mm_to_px(landscape.gap_mm),
@@ -177,6 +181,38 @@ class MugLayoutEngineTests(unittest.TestCase):
         for sheet in result.sheets:
             rotations = [placement.rotation for placement in sheet.placements]
             self.assertFalse(rotations.count(0) >= 2 and 90 in rotations)
+
+    def test_portrait_sheet_with_two_vertical_prints_is_closed_for_third(self):
+        vertical_only = PrintItem("vertical.png", "vertical.png", content_bbox=(0, 0, PRINT_WIDTH_PX, PRINT_HEIGHT_PX))
+        tiny = PrintItem("tiny.png", "tiny.png", content_bbox=(1220, 540, 1320, 640))
+        items = [
+            replace(vertical_only, path="vertical-1.png"),
+            replace(vertical_only, path="vertical-2.png"),
+            tiny,
+        ]
+        result = pack_prints(items, BUILTIN_PRESETS[0])
+        self.assertFalse(result.errors)
+        self.assertEqual(sorted(len(sheet.placements) for sheet in result.sheets), [1, 2])
+        for sheet in result.sheets:
+            rotations = [placement.rotation for placement in sheet.placements]
+            if rotations.count(90) >= 2:
+                self.assertEqual(len(rotations), 2)
+
+    def test_landscape_sheet_with_two_horizontal_prints_is_closed_for_third(self):
+        horizontal = PrintItem("horizontal.png", "horizontal.png", content_bbox=(0, 0, PRINT_WIDTH_PX, PRINT_HEIGHT_PX))
+        tiny = PrintItem("tiny.png", "tiny.png", content_bbox=(1220, 540, 1320, 640))
+        items = [
+            replace(horizontal, path="horizontal-1.png"),
+            replace(horizontal, path="horizontal-2.png"),
+            tiny,
+        ]
+        result = pack_prints(items, BUILTIN_PRESETS[1])
+        self.assertFalse(result.errors)
+        self.assertEqual(sorted(len(sheet.placements) for sheet in result.sheets), [1, 2])
+        for sheet in result.sheets:
+            rotations = [placement.rotation for placement in sheet.placements]
+            if rotations.count(0) >= 2:
+                self.assertEqual(len(rotations), 2)
 
     def test_horizontal_frames_are_centered_on_canvas_vertical_axis(self):
         item = analyze_print(self.transparent_print())

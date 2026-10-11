@@ -28,7 +28,7 @@
 - `WorkflowCoordinator.create_job()/confirm_pdf()/complete_articles()/complete_resize()/refresh_manual_inputs()/confirm_final()` выполняет переходы этапов.
 - `PipelineProfileStore.assign(store, marketplace, profile_key)` хранит назначение; активные job не пересчитываются.
 - `collect_found_prints(result, destination)` блокирует ненайденные позиции и копирует уникальные найденные файлы.
-- `pack_prints(items, preset, margins, gap_mm=..., forced_solo_paths=...)` возвращает детерминированный `LayoutResult`; видимая заливка остаётся внутри `CanvasMargins`, специальные пары расходятся к противоположным полям без глобального зазора, запрещённая смесь ориентаций отбрасывается, а указанные solo-принты получают отдельные листы.
+- `pack_prints(items, preset, margins, gap_mm=..., forced_solo_paths=...)` возвращает детерминированный `LayoutResult`; видимая заливка остаётся внутри `CanvasMargins`, специальные пары расходятся жёсткими рамками к противоположным краям без глобального зазора, запрещённые смеси ориентаций и третий принт рядом с парой вертикальных рамок на книжном либо горизонтальных рамок на альбомном отбрасываются, а указанные solo-принты получают отдельные листы.
 - `export_layout(result, directory, base_name)` последовательно сохраняет нумерованные прозрачные PNG 300 ppi и не удаляет посторонние файлы.
 - `YandexTokenStore.load()/save()/delete()` управляет локальной age-парой, а `YandexDiskClient.check_connection()/list_folders()` предоставляет read-only API для UI.
 
