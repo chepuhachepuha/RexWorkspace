@@ -11,7 +11,7 @@ import fitz
 from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QComboBox, QGraphicsView, QGroupBox, QLabel, QLineEdit, QPushButton, QTabWidget, QTableWidget
+from PySide6.QtWidgets import QComboBox, QGraphicsView, QGroupBox, QHeaderView, QLabel, QLineEdit, QPushButton, QSplitter, QTabWidget, QTableWidget
 
 from rex_workspace.app import (
     DeliveryReviewDialog,
@@ -529,6 +529,63 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertEqual(resizer.table.columnCount(), 8)
         self.assertTrue(resizer.table.alternatingRowColors())
 
+    def test_rexresizer_folder_panel_is_resizable_and_only_file_column_absorbs_width(self):
+        self.window.resize(1400, 800)
+        self.window.pages.setCurrentIndex(2)
+        self.window.show()
+        self.app.processEvents()
+        resizer = self.window.pages.widget(2)
+        self.assertIsInstance(resizer.body_splitter, QSplitter)
+        self.assertAlmostEqual(resizer.body_splitter.sizes()[0], 247, delta=2)
+        before = [resizer.table.columnWidth(column) for column in range(resizer.table.columnCount())]
+        available = sum(resizer.body_splitter.sizes())
+        resizer.body_splitter.setSizes([327, available - 327])
+        self.app.processEvents()
+        after = [resizer.table.columnWidth(column) for column in range(resizer.table.columnCount())]
+        self.assertGreater(resizer.body_splitter.sizes()[0], 247)
+        self.assertLess(after[1], before[1])
+        self.assertEqual(after[:1] + after[2:], before[:1] + before[2:])
+
+    def test_rexresizer_choice_columns_fit_longest_available_value(self):
+        resizer = self.window.pages.widget(2)
+        config = self._range_config()
+        store = "Никита озон"
+        image_type = "Особый тип принта с длинным названием"
+        placement = "Очень длинное расположение принта"
+        config["stores"][store] = {"types": [image_type], "placements": [placement], "presets": {}}
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "adaptive.png"
+            Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(source)
+            with patch("rex_workspace.app.load_resizer_config", return_value=config), patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
+                resizer.add_paths([str(source)])
+                resizer.files[0].update(store=store, type=image_type, placement=placement)
+                resizer._render()
+            resizer.show()
+            self.app.processEvents()
+            for column, value in ((3, store), (4, image_type), (5, placement)):
+                combo = resizer.table.cellWidget(0, column)
+                self.assertEqual(resizer.table.horizontalHeader().sectionResizeMode(column), QHeaderView.ResizeMode.ResizeToContents)
+                self.assertEqual(combo.currentText(), value)
+                self.assertGreaterEqual(combo.width(), combo.sizeHint().width())
+
+    def test_rexresizer_action_buttons_share_size_and_vertical_alignment(self):
+        resizer = self.window.pages.widget(2)
+        self.window.pages.setCurrentIndex(2)
+        self.window.show()
+        self.app.processEvents()
+        self.assertEqual(resizer.process_action.size(), resizer.continue_action.size())
+        self.assertEqual(resizer.process_action.size().width(), 190)
+        self.assertEqual(resizer.process_action.size().height(), 40)
+        toolbar_layout = resizer.process_action.parentWidget().layout()
+        actions = resizer.toolbar.findChildren(QPushButton, options=Qt.FindChildOption.FindDirectChildrenOnly)
+        self.assertEqual(len(actions), 5)
+        for action in actions:
+            alignment = toolbar_layout.itemAt(toolbar_layout.indexOf(action)).alignment()
+            self.assertTrue(alignment & Qt.AlignmentFlag.AlignVCenter)
+            self.assertEqual(action.geometry().center().y(), resizer.toolbar.rect().center().y())
+        self.assertTrue(resizer.process_action.property("resizerAction"))
+        self.assertTrue(resizer.continue_action.property("resizerAction"))
+
     def test_rexresizer_rows_have_preview_and_setting_dropdowns(self):
         resizer = self.window.pages.widget(2)
         with TemporaryDirectory() as directory:
@@ -543,6 +600,12 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.assertIsInstance(resizer.table.cellWidget(0, 2), QLineEdit)
             self.assertIsInstance(resizer.table.cellWidget(0, 6), QLineEdit)
             self.assertIsInstance(resizer.table.cellWidget(0, 7), QLineEdit)
+            resizer.show()
+            self.app.processEvents()
+            for column in (3, 4, 5):
+                combo = resizer.table.cellWidget(0, column)
+                self.assertTrue(combo.property("resizerMainCell"))
+                self.assertGreaterEqual(combo.width(), combo.sizeHint().width())
 
     def test_rexresizer_parameter_change_keeps_existing_row_widgets(self):
         resizer = self.window.pages.widget(2)
@@ -904,12 +967,22 @@ class WorkspaceSmokeTests(unittest.TestCase):
                 self.assertAlmostEqual(result.info["dpi"][0], 300, delta=1)
 
     def test_rexresizer_database_uses_article_sidebar_and_size_details(self):
-        size_rows = [{"size": "XL", "width": 28, "height": 36, "store": "Store", "type": "Обычные", "placement": "Грудь"}]
+        size_rows = [{
+            "size": "XL", "width": 28, "height": 36,
+            "store": "Store with a long name", "type": "Надписи/аниме принты", "placement": "Большой принт на спине",
+        }]
         with patch("rex_workspace.app.print_names", return_value=["ART-001", "ART-002"]), patch("rex_workspace.app.print_sizes", return_value=size_rows), patch("rex_workspace.app.print_preview", return_value=None):
             dialog = PrintDatabaseDialog(self.window)
             self.assertEqual(dialog.names.objectName(), "printArticleList")
             self.assertEqual(dialog.sizes.objectName(), "printSizesTable")
             self.assertEqual(dialog.sizes.columnCount(), 6)
+            self.assertTrue(dialog.sizes.alternatingRowColors())
+            self.assertFalse(dialog.sizes.showGrid())
+            self.assertTrue(all(dialog.sizes.horizontalHeader().sectionResizeMode(column) == QHeaderView.ResizeMode.Stretch for column in (0, 1, 2)))
+            self.assertTrue(all(dialog.sizes.horizontalHeader().sectionResizeMode(column) == QHeaderView.ResizeMode.ResizeToContents for column in (3, 4, 5)))
+            dialog.show()
+            self.app.processEvents()
+            self.assertGreaterEqual(dialog.sizes.horizontalHeader().length(), dialog.sizes.viewport().width())
             self.assertEqual(dialog.names.count(), 2)
             dialog.names.setCurrentRow(0)
             self.app.processEvents()
@@ -921,6 +994,21 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.assertEqual(size_editor.focusPolicy(), Qt.FocusPolicy.ClickFocus)
             self.assertEqual(dialog.sizes.rowHeight(0), 36)
             self.assertIsInstance(dialog.sizes.cellWidget(0, 3).findChild(QComboBox), QComboBox)
+            for column, value in ((3, size_rows[0]["store"]), (4, size_rows[0]["type"]), (5, size_rows[0]["placement"])):
+                container = dialog.sizes.cellWidget(0, column)
+                editor = container.findChild(QComboBox)
+                self.assertEqual(editor.currentText(), value)
+                self.assertGreaterEqual(editor.width(), editor.sizeHint().width())
+                self.assertGreater(editor.geometry().top(), 0)
+                self.assertLess(editor.geometry().bottom(), container.rect().bottom())
+            store_container = dialog.sizes.cellWidget(0, 3)
+            type_container = dialog.sizes.cellWidget(0, 4)
+            store_editor = store_container.findChild(QComboBox)
+            type_editor = type_container.findChild(QComboBox)
+            store_right = store_container.geometry().left() + store_editor.geometry().right()
+            type_left = type_container.geometry().left() + type_editor.geometry().left()
+            self.assertGreater(type_left - store_right - 1, 0)
+            self.assertLessEqual(type_left - store_right - 1, 6)
             self.assertNotIn("Источник", [dialog.sizes.horizontalHeaderItem(index).text() for index in range(dialog.sizes.columnCount())])
             self.assertEqual(dialog.preview.objectName(), "printDatabasePreview")
             updated_row = {**size_rows[0], "width": 29, "reference_type": ""}

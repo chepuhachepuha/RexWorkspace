@@ -1281,7 +1281,7 @@ class ArticlesPage(QWidget):
         toolbar = QFrame()
         toolbar.setObjectName("articlesToolbar")
         toolbar_layout = QHBoxLayout(toolbar)
-        toolbar_layout.setContentsMargins(10, 9, 10, 9)
+        toolbar_layout.setContentsMargins(10, 10, 10, 10)
         toolbar_layout.setSpacing(8)
         load = button("📂  Загрузить", "articlesToolButton")
         load.clicked.connect(self.load_pdfs)
@@ -1610,13 +1610,13 @@ class PrintDatabaseDialog(QDialog):
         self.sizes.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.sizes.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.sizes.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.sizes.setAlternatingRowColors(True)
+        self.sizes.setShowGrid(False)
         table_header = self.sizes.horizontalHeader()
-        table_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for column, width in ((0, 115), (1, 90), (2, 90)):
-            table_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
-            table_header.resizeSection(column, width)
+        for column in (0, 1, 2):
+            table_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
         for column in (3, 4, 5):
-            table_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
+            table_header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         table_header.setMinimumSectionSize(90)
         self.sizes.currentCellChanged.connect(self._selected_database_row)
         detail_splitter = QSplitter(Qt.Orientation.Vertical)
@@ -1699,9 +1699,7 @@ class PrintDatabaseDialog(QDialog):
         self.sizes.setRowCount(len(rows))
         for row_index, row in enumerate(rows):
             self._build_database_row(row_index, row)
-        for column in (3, 4, 5):
-            width = max(120, self.sizes.sizeHintForColumn(column) + 34)
-            self.sizes.setColumnWidth(column, width)
+        self._resize_database_choice_columns()
         self._loading_rows = False
         if rows:
             self.sizes.setCurrentCell(0, 0)
@@ -1725,6 +1723,7 @@ class PrintDatabaseDialog(QDialog):
         combo = QComboBox()
         combo.setObjectName("resizerCellCombo")
         combo.setFixedHeight(28)
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         choices = ([""] if allow_empty else []) + list(values)
         if current and current not in choices:
             choices.append(current)
@@ -1740,10 +1739,19 @@ class PrintDatabaseDialog(QDialog):
         container = QWidget()
         container.setObjectName("databaseCellContainer")
         layout = QHBoxLayout(container)
-        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setContentsMargins(3, 3, 3, 3)
         layout.setSpacing(0)
         layout.addWidget(editor)
         return container
+
+    def _resize_database_choice_columns(self) -> None:
+        for column in (3, 4, 5):
+            for row in range(self.sizes.rowCount()):
+                combo = self._database_editor(row, column, QComboBox)
+                if isinstance(combo, QComboBox):
+                    combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+                    combo.updateGeometry()
+        self.sizes.horizontalHeader().resizeSections()
 
     def _database_editor(self, row: int, column: int, editor_type):
         container = self.sizes.cellWidget(row, column)
@@ -1884,6 +1892,7 @@ class PrintDatabaseDialog(QDialog):
                 combo.blockSignals(False)
         finally:
             self._loading_rows = False
+        self._resize_database_choice_columns()
 
     def _selected_database_row(self, row: int, _column: int, _previous_row: int, _previous_column: int) -> None:
         if row >= 0:
@@ -1980,34 +1989,42 @@ class ResizerPage(QWidget):
         workspace_root.addLayout(heading)
 
         toolbar = QFrame()
+        self.toolbar = toolbar
         toolbar.setObjectName("articlesToolbar")
+        toolbar.setFixedHeight(60)
         toolbar_layout = QHBoxLayout(toolbar)
         toolbar_layout.setContentsMargins(10, 9, 10, 9)
         toolbar_layout.setSpacing(8)
         database_action = button("▣  База принтов", "articlesToolButton")
         database_action.clicked.connect(self.show_database)
-        toolbar_layout.addWidget(database_action)
+        toolbar_layout.addWidget(database_action, 0, Qt.AlignmentFlag.AlignVCenter)
         load_action = button("📂  Загрузить файлы", "articlesToolButton")
         load_action.clicked.connect(self.load_files)
-        toolbar_layout.addWidget(load_action)
+        toolbar_layout.addWidget(load_action, 0, Qt.AlignmentFlag.AlignVCenter)
         clear_action = button("⌫  Очистить", "articlesToolButton")
         clear_action.clicked.connect(self.clear)
-        toolbar_layout.addWidget(clear_action)
+        toolbar_layout.addWidget(clear_action, 0, Qt.AlignmentFlag.AlignVCenter)
         toolbar_layout.addStretch()
         self.process_action = button("▶  Обработать пачку", "primaryButton")
+        self.process_action.setProperty("resizerAction", True)
+        self.process_action.setFixedSize(190, 40)
         self.process_action.clicked.connect(self.process)
-        toolbar_layout.addWidget(self.process_action)
+        toolbar_layout.addWidget(self.process_action, 0, Qt.AlignmentFlag.AlignVCenter)
         self.continue_action = button("Подтвердить результаты", "secondaryButton")
+        self.continue_action.setProperty("resizerAction", True)
+        self.continue_action.setFixedSize(190, 40)
         self.continue_action.setEnabled(False)
         self.continue_action.clicked.connect(self.complete_workflow_results)
-        toolbar_layout.addWidget(self.continue_action)
+        toolbar_layout.addWidget(self.continue_action, 0, Qt.AlignmentFlag.AlignVCenter)
+        QTimer.singleShot(0, self._equalise_action_buttons)
         workspace_root.addWidget(toolbar)
 
-        body = QHBoxLayout()
-        body.setSpacing(14)
+        self.body_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.body_splitter.setObjectName("resizerBodySplitter")
+        self.body_splitter.setChildrenCollapsible(False)
         folders = QFrame()
         folders.setObjectName("panel")
-        folders.setFixedWidth(190)
+        folders.setMinimumWidth(140)
         folders_layout = QVBoxLayout(folders)
         folders_layout.addWidget(label("Папки", "sectionTitle"))
         self.folder_list = QListWidget()
@@ -2017,7 +2034,7 @@ class ResizerPage(QWidget):
         remove_folder = button("Убрать выбранную", "ghostButton")
         remove_folder.clicked.connect(self.remove_selected_folder)
         folders_layout.addWidget(remove_folder)
-        body.addWidget(folders)
+        self.body_splitter.addWidget(folders)
         files = QFrame()
         files.setObjectName("panel")
         files_layout = QVBoxLayout(files)
@@ -2029,6 +2046,8 @@ class ResizerPage(QWidget):
         table_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         table_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         table_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for column in (3, 4, 5):
+            table_header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         table_header.resizeSection(0, 42)
         for column, width in ((2, 76), (3, 125), (4, 125), (5, 135), (6, 80), (7, 80)):
             table_header.resizeSection(column, width)
@@ -2038,8 +2057,11 @@ class ResizerPage(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.itemChanged.connect(self._cell_changed)
         files_layout.addWidget(self.table)
-        body.addWidget(files, 1)
-        workspace_root.addLayout(body, 1)
+        self.body_splitter.addWidget(files)
+        self.body_splitter.setStretchFactor(0, 0)
+        self.body_splitter.setStretchFactor(1, 1)
+        workspace_root.addWidget(self.body_splitter, 1)
+        QTimer.singleShot(0, self._set_initial_folder_width)
         self.status = label("", "muted")
         self.status.hide()
 
@@ -2060,6 +2082,26 @@ class ResizerPage(QWidget):
         self.views.addWidget(database_page)
         if self.workflow:
             self.refresh_workflow_jobs()
+
+    def _equalise_action_buttons(self) -> None:
+        for action in (self.process_action, self.continue_action):
+            action.setFixedSize(190, 40)
+
+    def _set_initial_folder_width(self) -> None:
+        available = self.body_splitter.width() - self.body_splitter.handleWidth()
+        if available > 247:
+            self.body_splitter.setSizes([247, available - 247])
+
+    def _resize_choice_columns(self, config: dict | None = None) -> None:
+        for column in (3, 4, 5):
+            for row in range(self.table.rowCount()):
+                combo = self.table.cellWidget(row, column)
+                if isinstance(combo, QComboBox):
+                    combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+                    combo.setMinimumWidth(0)
+                    combo.updateGeometry()
+                    combo.setMinimumWidth(combo.sizeHint().width() + 12)
+        self.table.horizontalHeader().resizeSections()
 
     def load_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "Выберите изображения", "", "Images (*.png *.jpg *.jpeg *.bmp *.webp)")
@@ -2149,18 +2191,24 @@ class ResizerPage(QWidget):
             self.table.setCellWidget(row, 2, size_input)
             store_combo = QComboBox()
             store_combo.setObjectName("resizerCellCombo")
+            store_combo.setProperty("resizerMainCell", True)
+            store_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
             store_combo.addItems([""] + resizer_stores(config))
             store_combo.setCurrentText(data["store"])
             store_combo.currentTextChanged.connect(lambda value, current_row=row: self._combo_changed(current_row, "store", value))
             self.table.setCellWidget(row, 3, store_combo)
             type_combo = QComboBox()
             type_combo.setObjectName("resizerCellCombo")
+            type_combo.setProperty("resizerMainCell", True)
+            type_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
             type_combo.addItems([""] + resizer_store_types(data["store"], config))
             type_combo.setCurrentText(data["type"])
             type_combo.currentTextChanged.connect(lambda value, current_row=row: self._combo_changed(current_row, "type", value))
             self.table.setCellWidget(row, 4, type_combo)
             place_combo = QComboBox()
             place_combo.setObjectName("resizerCellCombo")
+            place_combo.setProperty("resizerMainCell", True)
+            place_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
             place_combo.addItems([""] + resizer_store_placements(data["store"], config))
             place_combo.setCurrentText(data["placement"])
             place_combo.currentTextChanged.connect(lambda value, current_row=row: self._combo_changed(current_row, "placement", value))
@@ -2171,6 +2219,7 @@ class ResizerPage(QWidget):
             height_input = self._cell_input(data["height"])
             height_input.editingFinished.connect(lambda current_row=row, field=height_input: self._field_edited(current_row, "height", field.text()))
             self.table.setCellWidget(row, 7, height_input)
+        self._resize_choice_columns(config)
         self.table.blockSignals(False)
 
     @staticmethod
@@ -2275,6 +2324,10 @@ class ResizerPage(QWidget):
         combo.clear()
         combo.addItems([""] + values)
         combo.setCurrentText(current)
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        combo.setMinimumWidth(0)
+        combo.updateGeometry()
+        combo.setMinimumWidth(combo.sizeHint().width() + 12)
         combo.blockSignals(False)
 
     def _sync_resizer_row(self, row: int, config: dict) -> None:
@@ -2295,6 +2348,7 @@ class ResizerPage(QWidget):
         for row, data in enumerate(self.files):
             if data["base"] == base:
                 self._sync_resizer_row(row, config)
+        self._resize_choice_columns(config)
 
     def _cell_changed(self, item: QTableWidgetItem) -> None:
         if item.row() >= len(self.files):
@@ -7061,7 +7115,7 @@ class MainWindow(QMainWindow):
     def __init__(self, workflow_repository: WorkflowRepository | None = None, workspace_settings: WorkspaceSettings | None = None, profile_store: PipelineProfileStore | None = None, mug_preset_store: MugLayoutPresetStore | None = None, yandex_service: YandexDiskService | None = None, mug_preferences_store: MugLayoutPreferencesStore | None = None):
         super().__init__()
         self.setWindowTitle("Rex Workspace")
-        self.resize(1240, 790)
+        self.resize(1488, 948)
         self.setMinimumSize(1040, 680)
         self.setAcceptDrops(True)
         root = QWidget()

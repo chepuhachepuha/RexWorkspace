@@ -63,6 +63,14 @@ QPushButton#secondaryButton {
     border-radius: 9px; min-height: 36px; padding: 0 13px;
 }
 QPushButton#secondaryButton:hover { background: #2b3441; }
+QPushButton#primaryButton[resizerAction="true"],
+QPushButton#secondaryButton[resizerAction="true"] {
+    border-radius: 9px; min-height: 38px; max-height: 38px;
+    padding: 0; font-weight: 600;
+}
+QPushButton#primaryButton[resizerAction="true"] { border: 1px solid #7c8cff; }
+QPushButton#secondaryButton[resizerAction="true"] { border: 1px solid #394252; }
+QPushButton#primaryButton[resizerAction="true"]:disabled { border-color: #252b36; }
 QPushButton#ghostButton {
     background: transparent; color: #aeb8c7; border: 0;
     border-radius: 8px; min-height: 34px; padding: 0 9px;
@@ -285,22 +293,29 @@ QTreeWidget#rexArticlesTree {
 }
 QTreeWidget#rexArticlesTree::item { min-height: 30px; padding: 2px 6px; border-bottom: 1px solid #1f2630; }
 QTreeWidget#rexArticlesTree::item:hover { background: #19202a; }
-QTableWidget#resizerTable {
+QTableWidget#resizerTable, QTableWidget#printSizesTable {
     background: #141a22; alternate-background-color: #19202a;
     border: 1px solid #262d38; border-radius: 10px;
     padding: 4px; gridline-color: transparent; selection-background-color: #27304a;
 }
-QTableWidget#resizerTable::item {
+QTableWidget#resizerTable::item, QTableWidget#printSizesTable::item {
     background: transparent; border: 0; border-bottom: 1px solid #222936;
-    padding: 4px 7px; color: #d7dde6;
+    padding: 4px 6px; color: #d7dde6;
 }
-QTableWidget#resizerTable::item:selected { background: #27304a; color: white; }
+QTableWidget#resizerTable::item:selected, QTableWidget#printSizesTable::item:selected {
+    background: #27304a; color: white;
+}
+QSplitter#resizerBodySplitter::handle {
+    background: transparent; width: 14px;
+}
+QSplitter#resizerBodySplitter::handle:hover { background: #262d38; border-radius: 3px; }
 QComboBox#resizerCellCombo, QComboBox#resizerPresetTarget {
     background: #202833; border: 1px solid #2b3543; border-radius: 6px;
     min-height: 28px; max-height: 28px; padding: 0 22px 0 8px;
 }
 QComboBox#resizerCellCombo:hover, QComboBox#resizerPresetTarget:hover { background: #27313e; border-color: #46536a; }
 QComboBox#resizerCellCombo:focus, QComboBox#resizerPresetTarget:focus { background: #27313e; border-color: #6877dc; }
+QComboBox#resizerCellCombo[resizerMainCell="true"] { margin: 0 6px; }
 QComboBox#resizerCellCombo::drop-down, QComboBox#resizerPresetTarget::drop-down {
     subcontrol-origin: padding; subcontrol-position: center right;
     width: 20px; border: 0;
