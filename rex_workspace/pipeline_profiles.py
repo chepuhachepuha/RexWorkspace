@@ -11,6 +11,29 @@ from pathlib import Path
 
 APP_DIR = Path.home() / "Library" / "Application Support" / "Rex Workspace"
 PROFILES_FILE = APP_DIR / "pipeline_profiles.json"
+REMOVED_STORAGE = "Требует настройки"
+LEGACY_YANDEX_STORAGE = "Яндекс Диск"
+
+
+def migrate_removed_yandex_destinations(profiles) -> tuple[list[dict], bool]:
+    """Keep old destinations visible but make them impossible to execute."""
+    result = copy.deepcopy(list(profiles))
+    changed = False
+    for profile in result:
+        migrated_nodes = []
+        for node in profile.get("nodes", ()):
+            values = list(node)
+            if len(values) >= 5 and values[1] == "folder" and isinstance(values[4], dict):
+                config = copy.deepcopy(values[4])
+                if config.get("storage") == LEGACY_YANDEX_STORAGE:
+                    config.setdefault("legacy_path", str(config.get("path", "")))
+                    config["storage"] = REMOVED_STORAGE
+                    config["path"] = ""
+                    values[4] = config
+                    changed = True
+            migrated_nodes.append(tuple(values) if isinstance(node, tuple) else values)
+        profile["nodes"] = tuple(migrated_nodes) if isinstance(profile.get("nodes"), tuple) else migrated_nodes
+    return result, changed
 
 
 def _assignment_key(store: str, marketplace: str) -> str:
@@ -21,9 +44,14 @@ def _assignment_key(store: str, marketplace: str) -> str:
 class PipelineProfileStore:
     def __init__(self, path: Path = PROFILES_FILE, defaults=()):
         self.path = Path(path)
-        self._defaults = copy.deepcopy(list(defaults))
+        self._defaults, _changed = migrate_removed_yandex_destinations(defaults)
         if not self.path.exists():
             self._write({"profiles": self._defaults, "assignments": {}})
+        else:
+            value = self._read()
+            value["profiles"], changed = migrate_removed_yandex_destinations(value["profiles"])
+            if changed:
+                self._write(value)
 
     def _read(self) -> dict:
         try:
@@ -53,8 +81,16 @@ class PipelineProfileStore:
         return copy.deepcopy(list(self._read()["profiles"]))
 
     def save_profiles(self, profiles) -> None:
+        profiles = list(profiles)
+        for profile in profiles:
+            for node in profile.get("nodes", ()):
+                if len(node) < 5 or node[1] != "folder" or not isinstance(node[4], dict):
+                    continue
+                config = node[4]
+                if config.get("storage", "Локально") != "Локально" or not str(config.get("path", "")).strip():
+                    raise ValueError("Все назначения должны использовать настроенные локальные папки")
         value = self._read()
-        value["profiles"] = copy.deepcopy(list(profiles))
+        value["profiles"] = copy.deepcopy(profiles)
         self._write(value)
 
     def assign(self, store: str, marketplace: str, profile_key: str) -> None:

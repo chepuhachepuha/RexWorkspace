@@ -25,24 +25,16 @@ class OperationResult:
 
 
 class LocalRouteExecutor:
-    def __init__(self, repository: WorkflowRepository, local_yandex_root: Path | str):
+    def __init__(self, repository: WorkflowRepository):
         self.repository = repository
-        self.local_yandex_root = Path(local_yandex_root).expanduser() if str(local_yandex_root).strip() else None
 
     def destination_directory(self, action: PlannedAction) -> Path:
+        if action.storage != "Локально":
+            raise ValueError("Назначение использует удалённое хранилище. Выберите локальную папку")
         raw = Path(action.path).expanduser()
-        if action.storage != "Яндекс Диск":
-            if not raw.is_absolute():
-                raise ValueError("Локальный путь назначения должен быть абсолютным")
-            return raw
-        if self.local_yandex_root is None:
-            raise ValueError("Не выбрана локальная папка-замена Яндекс Диска")
-        root = self.local_yandex_root.resolve()
-        relative = Path(str(action.path).lstrip("/"))
-        candidate = (root / relative).resolve()
-        if candidate != root and root not in candidate.parents:
-            raise ValueError("Путь Яндекс Диска выходит за локальный корень")
-        return candidate
+        if not raw.is_absolute():
+            raise ValueError("Локальный путь назначения должен быть абсолютным")
+        return raw
 
     @staticmethod
     def _operation_key(job_id: str, source: Path, destination: Path, action: PlannedAction) -> str:
@@ -62,15 +54,16 @@ class LocalRouteExecutor:
         return digest.hexdigest()
 
     def execute(self, job_id: str, operations) -> list[OperationResult]:
-        values = list(operations)
-        move_sources = [str(Path(source).resolve()) for source, action in values if action.action == "Переместить"]
+        values = [
+            (Path(source), action, self.destination_directory(action))
+            for source, action in operations
+        ]
+        move_sources = [str(source.resolve()) for source, action, _directory in values if action.action == "Переместить"]
         if len(move_sources) != len(set(move_sources)):
             raise ValueError("Для одного источника допускается только одно перемещение")
         ordered = sorted(values, key=lambda item: item[1].action == "Переместить")
         results = []
-        for source_value, action in ordered:
-            source = Path(source_value)
-            directory = self.destination_directory(action)
+        for source, action, directory in ordered:
             destination = directory if source.is_dir() else directory / source.name
             operation_key = self._operation_key(job_id, source, destination, action)
             previous = self.repository.operation(operation_key)

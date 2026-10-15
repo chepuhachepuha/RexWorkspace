@@ -115,6 +115,28 @@ class MugLayoutEngineTests(unittest.TestCase):
             self.assertLessEqual(right, safe[2])
             self.assertLessEqual(bottom, safe[3])
 
+    def test_a3_sheets_never_contain_more_than_four_prints(self):
+        cases = (
+            (BUILTIN_PRESETS[2], (0, 1000, 100, 1100)),
+            (BUILTIN_PRESETS[3], (2400, 0, 2500, 100)),
+        )
+        for preset, bbox in cases:
+            item = PrintItem("tiny.png", "tiny.png", content_bbox=bbox)
+            items = [replace(item, path=f"{preset.key}-tiny-{index}.png") for index in range(6)]
+            result = pack_prints(items, preset, beam_width=512)
+            self.assertFalse(result.errors)
+            self.assertEqual(sum(len(sheet.placements) for sheet in result.sheets), len(items))
+            self.assertTrue(all(len(sheet.placements) <= 4 for sheet in result.sheets))
+            self.assertEqual(sorted(len(sheet.placements) for sheet in result.sheets), [2, 4])
+
+    def test_custom_a3_size_uses_the_same_four_print_capacity(self):
+        preset = CanvasPreset("custom-a3", "Custom A3", 42.0, 29.7)
+        item = PrintItem("tiny.png", "tiny.png", content_bbox=(2400, 0, 2500, 100))
+        items = [replace(item, path=f"custom-tiny-{index}.png") for index in range(5)]
+        result = pack_prints(items, preset, beam_width=512)
+        self.assertFalse(result.errors)
+        self.assertEqual(sorted(len(sheet.placements) for sheet in result.sheets), [1, 4])
+
     def test_forced_solo_print_gets_its_own_sheet(self):
         items = [analyze_print(self.transparent_print(f"print-{index}.png")) for index in range(3)]
         result = pack_prints(items, BUILTIN_PRESETS[0], forced_solo_paths={items[1].path})
@@ -150,6 +172,8 @@ class MugLayoutEngineTests(unittest.TestCase):
         self.assertEqual(portrait_placements[1].frame_rect[2], portrait.preset.width_px)
         self.assertGreaterEqual(portrait_placements[0].visible_bbox[0], margins.left_px)
         self.assertLessEqual(portrait_placements[1].visible_bbox[2], portrait.preset.width_px - margins.right_px)
+        portrait_y = round((portrait.preset.height_px - portrait_placements[0].frame_size[1]) / 2)
+        self.assertEqual([value.y for value in portrait_placements], [portrait_y, portrait_y])
         self.assertLess(
             portrait_placements[1].frame_rect[0] - portrait_placements[0].frame_rect[2],
             mm_to_px(portrait.gap_mm),
@@ -162,10 +186,37 @@ class MugLayoutEngineTests(unittest.TestCase):
         self.assertEqual(landscape_placements[1].frame_rect[3], landscape.preset.height_px)
         self.assertGreaterEqual(landscape_placements[0].visible_bbox[1], margins.top_px)
         self.assertLessEqual(landscape_placements[1].visible_bbox[3], landscape.preset.height_px - margins.bottom_px)
+        landscape_x = round((landscape.preset.width_px - landscape_placements[0].frame_size[0]) / 2)
+        self.assertEqual([value.x for value in landscape_placements], [landscape_x, landscape_x])
         self.assertLess(
             landscape_placements[1].frame_rect[1] - landscape_placements[0].frame_rect[3],
             mm_to_px(landscape.gap_mm),
         )
+
+    def test_matching_pair_axis_center_is_clamped_by_visible_margins(self):
+        item = PrintItem("full.png", "full.png", content_bbox=(0, 0, PRINT_WIDTH_PX, PRINT_HEIGHT_PX))
+        items = [replace(item, path=f"full-{index}.png") for index in range(2)]
+
+        portrait_margins = CanvasMargins(top_cm=5.0)
+        portrait = pack_prints(items, BUILTIN_PRESETS[0], portrait_margins)
+        portrait_placements = portrait.sheets[0].placements
+        self.assertEqual(len({value.y for value in portrait_placements}), 1)
+        self.assertEqual(portrait_placements[0].y, portrait_margins.top_px)
+
+        landscape_margins = CanvasMargins(left_cm=5.0)
+        landscape = pack_prints(items, BUILTIN_PRESETS[1], landscape_margins)
+        landscape_placements = landscape.sheets[0].placements
+        self.assertEqual(len({value.x for value in landscape_placements}), 1)
+        self.assertEqual(landscape_placements[0].x, landscape_margins.left_px)
+
+        for result in (portrait, landscape):
+            safe = result.margins.content_rect(result.preset)
+            for placement in result.sheets[0].placements:
+                left, top, right, bottom = placement.visible_bbox
+                self.assertGreaterEqual(left, safe[0])
+                self.assertGreaterEqual(top, safe[1])
+                self.assertLessEqual(right, safe[2])
+                self.assertLessEqual(bottom, safe[3])
 
     def test_portrait_sheet_never_mixes_two_horizontal_with_vertical_print(self):
         preset = CanvasPreset("tall", "Tall", 21.0, 50.0)

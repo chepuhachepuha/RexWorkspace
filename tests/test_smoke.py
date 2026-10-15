@@ -26,7 +26,6 @@ from rex_workspace.app import (
     ResizerPreviewDialog,
     RexResizerSettingsWidget,
     RoutePreviewDialog,
-    YandexFolderPickerDialog,
     collect_pdf_paths,
     create_application,
     evaluate_pipeline_rule,
@@ -63,7 +62,6 @@ from rex_workspace.rexresizer_settings import migrate_legacy_data, range_preset_
 from rex_workspace.pipeline_profiles import PipelineProfileStore
 from rex_workspace.workflow import WorkflowRepository
 from rex_workspace.workspace_settings import WorkspaceSettings
-from rex_workspace.yandex_disk import YandexDiskService, YandexTokenStore
 
 
 class WorkspaceSmokeTests(unittest.TestCase):
@@ -74,37 +72,12 @@ class WorkspaceSmokeTests(unittest.TestCase):
     def setUp(self):
         self.state_directory = TemporaryDirectory()
         root = Path(self.state_directory.name)
-        self.yandex_calls = []
-
-        def yandex_transport(url, headers, _timeout):
-            from urllib.parse import parse_qs, urlparse
-            self.yandex_calls.append((url, headers))
-            if "/resources?" not in url:
-                return {"user": {"login": "tester"}}
-            query = parse_qs(urlparse(url).query)
-            path = query.get("path", ["/"])[0]
-            if path == "/":
-                items = [
-                    {"name": "Архив", "path": "disk:/Архив", "type": "dir"},
-                    {"name": "readme.txt", "path": "disk:/readme.txt", "type": "file"},
-                ]
-            elif path == "/Архив":
-                items = [{"name": "WB", "path": "disk:/Архив/WB", "type": "dir", "_embedded": {"total": 0}}]
-            else:
-                items = []
-            return {"_embedded": {"items": items, "total": len(items), "offset": 0, "limit": 200}}
-
-        self.yandex_service = YandexDiskService(
-            YandexTokenStore(root / "yandex_token.age", root / "yandex_identity.txt"),
-            transport=yandex_transport,
-        )
         self.window = MainWindow(
             workflow_repository=WorkflowRepository(root / "workflow.db"),
-            workspace_settings=WorkspaceSettings(str(root), str(root / "disk")),
+            workspace_settings=WorkspaceSettings(str(root)),
             profile_store=PipelineProfileStore(root / "profiles.json", PIPELINE_PROFILES),
             mug_preset_store=MugLayoutPresetStore(root / "mug_presets.json"),
             mug_preferences_store=MugLayoutPreferencesStore(root / "mug_settings.json"),
-            yandex_service=self.yandex_service,
         )
 
     def tearDown(self):
@@ -406,7 +379,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertFalse(supplies.confirm_button.isEnabled())
         missing = 0
         supplies.select_delivery(missing)
-        destination = workspace_data.RouteDestination("Локальная папка", "Копировать", "/tmp/Поставки/Проверка", "Ручная правка", True)
+        destination = workspace_data.RouteDestination("Локально", "Копировать", "/tmp/Поставки/Проверка", "Ручная правка", True)
         try:
             supplies.add_destination(destination)
             self.assertTrue(supplies.confirm_button.isEnabled())
@@ -436,63 +409,20 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertNotIn("Слова выбранной папки", labels)
         self.assertEqual(final_page.destination_list.count(), 0)
 
-    def test_settings_contains_yandex_folder_section(self):
+    def test_settings_are_local_only(self):
         settings = self.window.pages.widget(7)
         tabs = settings.findChild(QTabWidget)
         self.assertIsNotNone(tabs)
-        self.assertEqual(tabs.count(), 5)
-        self.assertEqual(tabs.tabText(1), "Папки Яндекс Диска")
-        self.assertEqual(tabs.tabText(2), "Общее")
-        self.assertEqual(tabs.tabText(3), "RexArticles")
-        self.assertEqual(tabs.tabText(4), "RexResizer")
-        tabs.setCurrentIndex(1)
-        self.assertIsNotNone(tabs.currentWidget().findChild(QLineEdit, "localYandexRoot"))
-
-    def test_yandex_token_is_verified_saved_and_deleted_from_settings(self):
-        settings = self.window.settings_page
-        settings.tabs.setCurrentIndex(1)
-        token = settings.findChild(QLineEdit, "yandexToken")
-        save = settings.findChild(QPushButton, "saveYandexToken")
-        delete = settings.findChild(QPushButton, "deleteYandexToken")
-
-        self.assertEqual(token.echoMode(), QLineEdit.EchoMode.Password)
-        token.setText("secret-token")
-        save.click()
-        for _ in range(100):
-            self.app.processEvents()
-            if self.yandex_service.has_token:
-                break
-            QTest.qWait(10)
-
-        self.assertTrue(self.yandex_service.has_token)
-        self.assertEqual(settings.yandex_status.text(), "Подключён")
-        self.assertNotIn(b"secret-token", self.yandex_service.token_store.token_path.read_bytes())
-        self.assertEqual(self.window.sidebar.cloud_title.text(), "Яндекс Диск подключён")
-
-        delete.click()
-        self.assertFalse(self.yandex_service.has_token)
-        self.assertFalse(self.yandex_service.token_store.token_path.exists())
-        self.assertEqual(settings.yandex_status.text(), "Не подключён")
-
-    def test_yandex_folder_picker_loads_only_real_folders(self):
-        self.yandex_service.save_verified("secret-token")
-        dialog = YandexFolderPickerDialog(self.yandex_service.client(), "/Архив", self.window)
-        for _ in range(100):
-            self.app.processEvents()
-            root = dialog.tree.topLevelItem(0)
-            if bool(root.data(0, dialog.LOADED_ROLE)):
-                break
-            QTest.qWait(10)
-
-        root = dialog.tree.topLevelItem(0)
-        self.assertEqual(root.childCount(), 1)
-        self.assertEqual(root.child(0).text(0), "Архив")
-        self.assertEqual(dialog.selected_path(), "/Архив")
-        dialog.close()
+        self.assertEqual(tabs.count(), 4)
+        self.assertEqual([tabs.tabText(index) for index in range(tabs.count())], [
+            "Подтипы и ключевые слова", "Общее", "RexArticles", "RexResizer",
+        ])
+        self.assertIsNone(settings.findChild(QLineEdit, "yandexToken"))
+        self.assertIsNone(self.window.sidebar.findChild(QLabel, "cloudTitle"))
 
     def test_general_settings_contains_shared_working_path(self):
         settings = self.window.pages.widget(7)
-        settings.tabs.setCurrentIndex(2)
+        settings.tabs.setCurrentIndex(1)
         general = settings.tabs.currentWidget()
         parent_path = general.findChild(QLineEdit, "workingParentPath")
         working_path = general.findChild(QLineEdit, "workingFolderPath")
@@ -522,11 +452,12 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertTrue(any("База принтов" in text for text in texts))
         self.assertTrue(any("Загрузить файлы" in text for text in texts))
         self.assertTrue(any("Обработать пачку" in text for text in texts))
+        self.assertTrue(any("Обработать все" in text for text in texts))
         self.assertTrue(all(widget.objectName() == "articlesToolButton" for widget in buttons[:3]))
         self.assertNotIn("Выбрать папку", texts)
         self.assertFalse(any("Перетащите изображения" in widget.text() for widget in resizer.findChildren(QLabel)))
         self.assertFalse(any("Настройки" in text for text in texts))
-        self.assertEqual(resizer.table.columnCount(), 8)
+        self.assertEqual(resizer.table.columnCount(), 9)
         self.assertTrue(resizer.table.alternatingRowColors())
 
     def test_rexresizer_folder_panel_is_resizable_and_only_file_column_absorbs_width(self):
@@ -545,6 +476,147 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertGreater(resizer.body_splitter.sizes()[0], 247)
         self.assertLess(after[1], before[1])
         self.assertEqual(after[:1] + after[2:], before[:1] + before[2:])
+
+    def test_rexresizer_folder_selection_filters_rows_and_preserves_values(self):
+        resizer = self.window.pages.widget(2)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            first_folder = root / "Папка 2"
+            second_folder = root / "Папка 10"
+            first_folder.mkdir()
+            second_folder.mkdir()
+            first = first_folder / "first [M].png"
+            second = second_folder / "second [L].png"
+            loose = root / "loose [XL].png"
+            for path in (first, second, loose):
+                Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(path)
+            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
+                resizer.add_paths([str(first_folder), str(second_folder), str(loose)])
+
+            self.assertEqual(resizer.folder_list.count(), 4)
+            first_item = self._resizer_scope_item(resizer, ("folder", str(first_folder.resolve())))
+            all_item = self._resizer_scope_item(resizer, resizer.ALL_SCOPE)
+            single_item = self._resizer_scope_item(resizer, resizer.SINGLE_SCOPE)
+            resizer.folder_list.setCurrentItem(first_item)
+            self.assertEqual(resizer.table.rowCount(), 1)
+            self.assertEqual(resizer.table.item(0, 1).text(), first.name)
+            resizer.files[0]["width"] = "17"
+            resizer.folder_list.setCurrentItem(single_item)
+            self.assertEqual(resizer.table.item(0, 1).text(), loose.name)
+            resizer.folder_list.setCurrentItem(first_item)
+            self.assertEqual(resizer.table.cellWidget(0, 6).text(), "17")
+            resizer.folder_list.setCurrentItem(all_item)
+            self.assertEqual(resizer.table.rowCount(), 3)
+            self.assertFalse(resizer.process_action.isEnabled())
+
+    def test_rexresizer_batch_and_all_processing_use_expected_groups(self):
+        resizer = self.window.pages.widget(2)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            first_folder = root / "first"
+            second_folder = root / "second"
+            first_folder.mkdir()
+            second_folder.mkdir()
+            first = first_folder / "first.png"
+            second = second_folder / "second.png"
+            loose = root / "loose.png"
+            for path in (first, second, loose):
+                Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(path)
+            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
+                resizer.add_paths([str(first_folder), str(second_folder), str(loose)])
+            for data in resizer.files:
+                data["width"] = "10"
+
+            first_item = self._resizer_scope_item(resizer, ("folder", str(first_folder.resolve())))
+            second_item = self._resizer_scope_item(resizer, ("folder", str(second_folder.resolve())))
+            resizer.folder_list.setCurrentItem(first_item)
+            captured = []
+            with patch.object(resizer.resize_service, "process", side_effect=lambda tasks: captured.append(tasks)):
+                resizer.process()
+            self.assertEqual([Path(task["path"]).name for task in captured[-1]], [first.name])
+            resizer._batch_finished()
+
+            second_item = self._resizer_scope_item(resizer, ("folder", str(second_folder.resolve())))
+            second_item.setCheckState(Qt.CheckState.Unchecked)
+            with patch.object(resizer.resize_service, "process", side_effect=lambda tasks: captured.append(tasks)):
+                resizer.process_all()
+            self.assertEqual({Path(task["path"]).name for task in captured[-1]}, {first.name, loose.name})
+            resizer._batch_finished()
+
+    def test_rexresizer_processed_folder_requires_explicit_reprocessing(self):
+        resizer = self.window.pages.widget(2)
+        with TemporaryDirectory() as directory:
+            folder = Path(directory) / "processed"
+            folder.mkdir()
+            source = folder / "ready.png"
+            Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(source)
+            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
+                resizer.add_paths([str(folder)])
+            data = resizer.files[0]
+            data["width"] = "10"
+            output = resizer._output_for(data)
+            output.parent.mkdir()
+            Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(output)
+            resizer._refresh_folders()
+            folder_item = self._resizer_scope_item(resizer, ("folder", str(folder.resolve())))
+            self.assertEqual(folder_item.checkState(), Qt.CheckState.Unchecked)
+            self.assertEqual(resizer._eligible_all_files(), [])
+            folder_item.setCheckState(Qt.CheckState.Checked)
+            self.assertEqual(resizer._eligible_all_files(), [data])
+
+    def test_rexresizer_global_values_and_row_removal_are_scope_local(self):
+        resizer = self.window.pages.widget(2)
+        config = self._range_config()
+        config["stores"]["Другой"] = {"types": ["Новый тип"], "placements": ["Грудь"], "presets": {}}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            first_folder = root / "first"
+            second_folder = root / "second"
+            first_folder.mkdir()
+            second_folder.mkdir()
+            first = first_folder / "first.png"
+            second = second_folder / "second.png"
+            for path in (first, second):
+                Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(path)
+            with patch("rex_workspace.app.load_resizer_config", return_value=config), patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
+                resizer.add_paths([str(first_folder), str(second_folder)])
+                first_item = self._resizer_scope_item(resizer, ("folder", str(first_folder.resolve())))
+                resizer.folder_list.setCurrentItem(first_item)
+                resizer.global_store.setCurrentText("Другой")
+                resizer.global_type.setCurrentText("Новый тип")
+            first_data = next(data for data in resizer.files if Path(data["path"]).name == first.name)
+            second_data = next(data for data in resizer.files if Path(data["path"]).name == second.name)
+            self.assertEqual((first_data["store"], first_data["type"]), ("Другой", "Новый тип"))
+            self.assertNotEqual(second_data["store"], "Другой")
+            resizer.remove_file(first_data)
+            self.assertTrue(first.exists())
+            self.assertNotIn(first_data, resizer.files)
+
+    def test_rexresizer_async_result_tracks_file_across_folder_switch(self):
+        resizer = self.window.pages.widget(2)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            first_folder = root / "first"
+            second_folder = root / "second"
+            first_folder.mkdir()
+            second_folder.mkdir()
+            first = first_folder / "first.png"
+            second = second_folder / "second.png"
+            for path in (first, second):
+                Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(path)
+            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
+                resizer.add_paths([str(first_folder), str(second_folder)])
+            first_data = next(data for data in resizer.files if Path(data["path"]).name == first.name)
+            first_data["width"] = "10"
+            resizer.folder_list.setCurrentItem(self._resizer_scope_item(resizer, ("folder", str(first_folder.resolve()))))
+            with patch.object(resizer.resize_service, "process"):
+                resizer.process()
+            resizer.folder_list.setCurrentItem(self._resizer_scope_item(resizer, ("folder", str(second_folder.resolve()))))
+            with patch("rex_workspace.app.save_history"):
+                resizer._item_finished(0, True, "")
+            self.assertEqual(first_data["status"], "Готово")
+            self.assertEqual(resizer.table.item(0, 1).text(), second.name)
+            resizer._batch_finished()
 
     def test_rexresizer_choice_columns_fit_longest_available_value(self):
         resizer = self.window.pages.widget(2)
@@ -573,17 +645,20 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.window.pages.setCurrentIndex(2)
         self.window.show()
         self.app.processEvents()
-        self.assertEqual(resizer.process_action.size(), resizer.continue_action.size())
-        self.assertEqual(resizer.process_action.size().width(), 190)
+        self.assertEqual(resizer.process_action.size().width(), 95)
         self.assertEqual(resizer.process_action.size().height(), 40)
+        self.assertEqual(resizer.process_all_action.size(), resizer.continue_action.size())
+        self.assertEqual(resizer.process_all_action.size().width(), 190)
+        self.assertEqual(resizer.process_all_action.size().height(), 40)
         toolbar_layout = resizer.process_action.parentWidget().layout()
         actions = resizer.toolbar.findChildren(QPushButton, options=Qt.FindChildOption.FindDirectChildrenOnly)
-        self.assertEqual(len(actions), 5)
+        self.assertEqual(len(actions), 6)
         for action in actions:
             alignment = toolbar_layout.itemAt(toolbar_layout.indexOf(action)).alignment()
             self.assertTrue(alignment & Qt.AlignmentFlag.AlignVCenter)
             self.assertEqual(action.geometry().center().y(), resizer.toolbar.rect().center().y())
         self.assertTrue(resizer.process_action.property("resizerAction"))
+        self.assertTrue(resizer.process_all_action.property("resizerAction"))
         self.assertTrue(resizer.continue_action.property("resizerAction"))
 
     def test_rexresizer_rows_have_preview_and_setting_dropdowns(self):
@@ -600,6 +675,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.assertIsInstance(resizer.table.cellWidget(0, 2), QLineEdit)
             self.assertIsInstance(resizer.table.cellWidget(0, 6), QLineEdit)
             self.assertIsInstance(resizer.table.cellWidget(0, 7), QLineEdit)
+            self.assertEqual(resizer.table.cellWidget(0, 8).text(), "×")
             resizer.show()
             self.app.processEvents()
             for column in (3, 4, 5):
@@ -694,7 +770,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
 
     def test_rexresizer_settings_hide_result_organization(self):
         settings = self.window.pages.widget(7)
-        settings.tabs.setCurrentIndex(4)
+        settings.tabs.setCurrentIndex(3)
         rex_page = settings.tabs.currentWidget()
         groups = [group.title() for group in rex_page.findChildren(QGroupBox)]
         self.assertNotIn("Организация результатов", groups)
@@ -745,7 +821,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
 
     def test_rexarticles_settings_keeps_original_sections(self):
         settings = self.window.pages.widget(7)
-        settings.tabs.setCurrentIndex(3)
+        settings.tabs.setCurrentIndex(2)
         rex_page = settings.tabs.currentWidget()
         self.assertIsNone(rex_page.findChild(QTabWidget, "rexArticlesSettingsTabs"))
         labels = [widget.text() for widget in rex_page.findChildren(type(settings.tabs.tabBar())) if hasattr(widget, "text")]
@@ -1152,12 +1228,24 @@ class WorkspaceSmokeTests(unittest.TestCase):
         classifier = next(node for node in sorting.nodes.values() if node.node_type == "classifier")
         self.assertEqual(classifier.outputs, ("orders", "stickers", "Не определено"))
 
-    def test_pipeline_yandex_folder_ends_branch(self):
+    def test_pipeline_folder_can_continue_branch(self):
         layout_page = self.window.pages.widget(6)
         canvas = layout_page.current_canvas()
         added = canvas.add_node("articles")
-        self.assertFalse(canvas.connect_nodes("result", "Далее", added.key))
-        self.assertEqual(canvas.nodes["result"].outputs, ())
+        self.assertTrue(canvas.connect_nodes("result", "Далее", added.key))
+        self.assertEqual(canvas.nodes["result"].outputs, ("Далее",))
+
+    def test_pipeline_legacy_folder_uses_system_local_picker(self):
+        layout_page = self.window.pages.widget(6)
+        node = layout_page.current_canvas().nodes["result"]
+        self.assertEqual(node.config["storage"], "Требует настройки")
+        with TemporaryDirectory() as directory:
+            field = QLineEdit()
+            with patch("rex_workspace.app.QFileDialog.getExistingDirectory", return_value=directory):
+                layout_page._browse_node_path(node, "path", field)
+            self.assertEqual(node.config["storage"], "Локально")
+            self.assertEqual(node.config["path"], directory)
+            self.assertNotIn("legacy_path", node.config)
 
     def test_pipeline_parallel_move_is_marked_invalid(self):
         layout_page = self.window.pages.widget(6)
@@ -1434,6 +1522,14 @@ class WorkspaceSmokeTests(unittest.TestCase):
         buttons = [button.text() for button in dialog.findChildren(QPushButton)]
         self.assertIn("Подтвердить отправку", buttons)
         dialog.close()
+
+    @staticmethod
+    def _resizer_scope_item(resizer, scope):
+        for index in range(resizer.folder_list.count()):
+            item = resizer.folder_list.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == scope:
+                return item
+        raise AssertionError(f"Область RexResizer не найдена: {scope}")
 
     @staticmethod
     def _range_config():

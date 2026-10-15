@@ -132,7 +132,7 @@ class WorkflowCoordinator:
         return self.repository.jobs(stage)
 
     def actual_destination(self, action: PlannedAction) -> str:
-        return str(LocalRouteExecutor(self.repository, self.settings.local_yandex_root).destination_directory(action))
+        return str(LocalRouteExecutor(self.repository).destination_directory(action))
 
     def reconfigure_job(self, job_id: str, store: str, profile: dict) -> WorkflowJob:
         job = self._job(job_id)
@@ -164,7 +164,7 @@ class WorkflowCoordinator:
         plan = ExecutionPlan.from_dict(job.execution_plan)
         if plan.errors or not plan.pdf_actions:
             raise ValueError("Для PDF не рассчитаны корректные назначения")
-        executor = LocalRouteExecutor(self.repository, self.settings.local_yandex_root)
+        executor = LocalRouteExecutor(self.repository)
         try:
             results = executor.execute(job.job_id, [(Path(job.source_path), action) for action in plan.pdf_actions])
         except Exception as error:
@@ -293,7 +293,7 @@ class WorkflowCoordinator:
             self._persist_error(job, error)
             raise error
         try:
-            LocalRouteExecutor(self.repository, self.settings.local_yandex_root).execute(job.job_id, operations)
+            LocalRouteExecutor(self.repository).execute(job.job_id, operations)
         except Exception as error:
             self._persist_error(job, error)
             raise

@@ -278,16 +278,6 @@ QTreeWidget {
     background: #11161d; alternate-background-color: #171c24;
     border: 0; outline: 0;
 }
-QTreeWidget#yandexFolderTree { show-decoration-selected: 1; }
-QTreeWidget#yandexFolderTree::item { min-height: 29px; padding: 1px 6px; border-radius: 0; }
-QTreeWidget#yandexFolderTree::item:hover { background: #19202a; }
-QTreeWidget#yandexFolderTree::item:selected { background: #27304a; color: #eef1ff; }
-QTreeWidget#yandexFolderTree::branch:has-siblings:!adjoins-item { border-image: url(rex_workspace/assets/tree-line.svg) 0; }
-QTreeWidget#yandexFolderTree::branch:has-siblings:adjoins-item { border-image: url(rex_workspace/assets/tree-tee.svg) 0; }
-QTreeWidget#yandexFolderTree::branch:!has-siblings:adjoins-item { border-image: url(rex_workspace/assets/tree-end.svg) 0; }
-QTreeWidget#yandexFolderTree::branch:closed:has-children { image: url(rex_workspace/assets/tree-chevron-right.svg); }
-QTreeWidget#yandexFolderTree::branch:open:has-children { image: url(rex_workspace/assets/tree-chevron-down.svg); }
-QTreeWidget#yandexFolderTree::branch:selected { background: #27304a; }
 QTreeWidget#rexArticlesTree {
     background: #11161d; border: 1px solid #262d38; border-radius: 9px;
 }

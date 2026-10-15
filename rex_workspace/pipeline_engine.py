@@ -203,8 +203,8 @@ class PipelineExecutor:
             if node_type == "folder":
                 if not str(config.get("path", "")).strip():
                     result.errors.append(f"У папки {node_key} не задан основной путь")
-                if config.get("storage") == "Яндекс Диск" and edges:
-                    result.errors.append("Папка Яндекс Диска должна завершать ветку")
+                if config.get("storage", "Локально") != "Локально":
+                    result.errors.append(f"У папки {node_key} требуется выбрать локальное хранилище")
             for port in connected:
                 targets = [nodes.get(target) for edge_port, target in edges if edge_port == port]
                 if len(targets) > 1 and any(
@@ -289,8 +289,8 @@ class PipelineExecutor:
                     source_node=artifact_source,
                 )
                 (result.pdf_actions if artifact_kind == "pdf" else result.final_actions).append(action)
-                if action.storage == "Яндекс Диск":
-                    return
+                if action.storage == "Локально" and action.path and not Path(action.path).expanduser().is_absolute():
+                    result.errors.append(f"Локальный путь папки {node_key} должен быть абсолютным")
 
             edges = outgoing.get(node_key, ())
             if node_type == "marketplace":

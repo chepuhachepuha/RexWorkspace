@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -28,7 +29,7 @@ class RouteDestination:
     def is_valid(self) -> bool:
         if not (self.storage.strip() and self.action.strip() and self.path.strip()):
             return False
-        return self.storage != "Яндекс Диск" or bool(self.resolved_path.strip())
+        return self.storage == "Локально" and Path(self.path).expanduser().is_absolute()
 
 
 @dataclass
@@ -127,8 +128,8 @@ DEMO_DELIVERIES = [
         processing_path="RexArticles  ›  Папка на компьютере",
         profile="Ручная печать WB",
         destinations=[
-            RouteDestination("Локальная папка", "Копировать", "/Работа/Поставки/Kristabell 28.09", "Папка поставок"),
-            RouteDestination("Яндекс Диск", "Копировать", "/Архив/WB/28.09", "Архив WB"),
+            RouteDestination("Локально", "Копировать", "/Работа/Поставки/Kristabell 28.09", "Папка поставок"),
+            RouteDestination("Локально", "Копировать", "/Архив/WB/28.09", "Архив WB"),
         ],
     ),
     DeliveryPdf(
@@ -140,10 +141,10 @@ DEMO_DELIVERIES = [
         ["/Поставки/Resize/Lika Dress 28.09"],
         article_count=71,
         print_type="Resize",
-        processing_path="RexArticles  ›  Resize  ›  Яндекс Диск",
+        processing_path="RexArticles  ›  Resize  ›  Локальная папка",
         profile="Resize Ozon",
         destinations=[
-            RouteDestination("Яндекс Диск", "Переместить", "/Поставки/Resize/Lika Dress 28.09", "Resize"),
+            RouteDestination("Локально", "Переместить", "/Поставки/Resize/Lika Dress 28.09", "Resize"),
         ],
     ),
     DeliveryPdf(
@@ -168,7 +169,7 @@ DEMO_FINAL_RESULTS = [
         "kristabell_utro_28-09.pdf",
         "Kristabell",
         "Ручная печать WB",
-        [RouteDestination("Яндекс Диск", "Переместить", "/Печать/Ручная/Kristabell 28.09", "Печать вручную")],
+        [RouteDestination("Локально", "Переместить", "/Печать/Ручная/Kristabell 28.09", "Печать вручную")],
     ),
     FinalRouteReview(
         "Kristabell_layout_28.09.pdf",
@@ -177,7 +178,7 @@ DEMO_FINAL_RESULTS = [
         "kristabell_utro_28-09.pdf",
         "Kristabell",
         "Ручная печать WB",
-        [RouteDestination("Локальная папка", "Копировать", "/Раскладки/Готовые", "Готовая раскладка")],
+        [RouteDestination("Локально", "Копировать", "/Раскладки/Готовые", "Готовая раскладка")],
     ),
     FinalRouteReview(
         "Lika Dress 28.09",
@@ -186,7 +187,7 @@ DEMO_FINAL_RESULTS = [
         "lika_dress_utro_28-09.pdf",
         "Lika Dress",
         "Resize Ozon",
-        [RouteDestination("Яндекс Диск", "Переместить", "/Печать/Resize/Lika Dress 28.09", "Результат Resize")],
+        [RouteDestination("Локально", "Переместить", "/Печать/Resize/Lika Dress 28.09", "Результат Resize")],
     ),
 ]
 
@@ -236,7 +237,7 @@ DEMO_SUPPLIES = [
         "Финальная обработка",
         88,
         "Проверить названия и отправить",
-        "Поставка готова к отправке на Яндекс Диск",
+        "Поставка готова к отправке в локальную папку",
         parsed_stores=(("DStrend", 34),),
         tags=("авто", "готовые"),
         matched_keyword="авто",

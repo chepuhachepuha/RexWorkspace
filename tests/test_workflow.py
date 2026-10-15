@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,16 +11,38 @@ class WorkspaceSettingsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "workspace.json"
-            settings = WorkspaceSettings(
-                working_parent=directory,
-                local_yandex_root=str(Path(directory) / "disk"),
-            )
+            settings = WorkspaceSettings(working_parent=directory)
             save_workspace_settings(settings, path)
 
             restored = load_workspace_settings(path)
 
             self.assertEqual(restored, settings)
             self.assertEqual(restored.working_root, Path(directory) / "Найденные_принты_все")
+
+    def test_removed_cloud_state_is_cleaned_idempotently(self):
+        from rex_workspace.workspace_settings import cleanup_removed_yandex_state
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "workspace.json"
+            path.write_text(json.dumps({"working_parent": directory, "local_yandex_root": "/old"}), encoding="utf-8")
+            (root / "yandex_token.age").write_text("token", encoding="utf-8")
+            (root / "yandex_identity.txt").write_text("key", encoding="utf-8")
+
+            self.assertEqual(cleanup_removed_yandex_state(path, root), ())
+            self.assertEqual(cleanup_removed_yandex_state(path, root), ())
+            self.assertFalse((root / "yandex_token.age").exists())
+            self.assertFalse((root / "yandex_identity.txt").exists())
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"working_parent": directory})
+
+    def test_removed_cloud_cleanup_reports_access_error(self):
+        from rex_workspace.workspace_settings import cleanup_removed_yandex_state
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch("pathlib.Path.unlink", side_effect=PermissionError):
+                warnings = cleanup_removed_yandex_state(root / "missing.json", root)
+            self.assertEqual(len(warnings), 2)
 
 
 class WorkflowRepositoryTests(unittest.TestCase):
@@ -95,6 +118,24 @@ class PipelineProfileStoreTests(unittest.TestCase):
             self.assertEqual([item["key"] for item in restored.profiles()], ["manual"])
             self.assertIn("New Store · OZON", restored.profiles()[0]["assignments"])
 
+    def test_legacy_cloud_folder_is_migrated_once(self):
+        from rex_workspace.pipeline_profiles import PipelineProfileStore, REMOVED_STORAGE
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profiles.json"
+            path.write_text(json.dumps({"profiles": [{"key": "old", "nodes": [["out", "folder", 0, 0, {"storage": "Яндекс Диск", "path": "/Архив"}]]}], "assignments": {}}), encoding="utf-8")
+
+            store = PipelineProfileStore(path)
+            config = store.profiles()[0]["nodes"][0][4]
+            self.assertEqual(config["storage"], REMOVED_STORAGE)
+            self.assertEqual(config["path"], "")
+            self.assertEqual(config["legacy_path"], "/Архив")
+            with self.assertRaisesRegex(ValueError, "локальные папки"):
+                store.save_profiles(store.profiles())
+            first = path.read_text(encoding="utf-8")
+            PipelineProfileStore(path)
+            self.assertEqual(path.read_text(encoding="utf-8"), first)
+
 
 class PipelineExecutorTests(unittest.TestCase):
     def test_plan_separates_pdf_and_final_actions_around_tools(self):
@@ -107,7 +148,7 @@ class PipelineExecutorTests(unittest.TestCase):
                 ("pdf", "folder", 0, 0, {"storage": "Локально", "action": "Копировать", "path": "/pdf", "template": "{store}"}),
                 ("articles", "articles", 0, 0, {}),
                 ("resizer", "resizer", 0, 0, {}),
-                ("result", "folder", 0, 0, {"storage": "Яндекс Диск", "action": "Переместить", "path": "/ready", "template": "{store} {date}"}),
+                ("result", "folder", 0, 0, {"storage": "Локально", "action": "Переместить", "path": "/ready", "template": "{store} {date}"}),
             ),
             "edges": (
                 ("entry", "PDF", "pdf"), ("pdf", "Далее", "articles"),
@@ -194,7 +235,7 @@ class PipelineExecutorTests(unittest.TestCase):
             "nodes": (
                 ("entry", "entry", 0, 0, {}),
                 ("market", "marketplace", 0, 0, {}),
-                ("disk", "folder", 0, 0, {"storage": "Яндекс Диск", "action": "Копировать", "path": "/ready"}),
+                ("disk", "folder", 0, 0, {"storage": "Требует настройки", "action": "Копировать", "path": "", "legacy_path": "/ready"}),
                 ("after", "folder", 0, 0, {"storage": "Локально", "action": "Копировать", "path": "/after"}),
                 ("orphan", "folder", 0, 0, {"storage": "Локально", "action": "Копировать", "path": "/orphan"}),
             ),
@@ -204,12 +245,12 @@ class PipelineExecutorTests(unittest.TestCase):
         plan = PipelineExecutor().plan(profile, {"store": "Store", "marketplace": "WB"})
 
         self.assertTrue(any("Не все выходы" in error for error in plan.errors))
-        self.assertTrue(any("завершать ветку" in error for error in plan.errors))
+        self.assertTrue(any("локальное хранилище" in error for error in plan.errors))
         self.assertTrue(any("orphan" in error and "не подключен" in error for error in plan.errors))
 
 
 class LocalRouteExecutorTests(unittest.TestCase):
-    def test_yandex_path_stays_inside_root_and_copy_runs_before_move(self):
+    def test_copy_runs_before_move(self):
         from rex_workspace.file_operations import LocalRouteExecutor
         from rex_workspace.pipeline_engine import PlannedAction
         from rex_workspace.workflow import WorkflowRepository
@@ -219,13 +260,13 @@ class LocalRouteExecutorTests(unittest.TestCase):
             source = root / "supply.pdf"
             source.write_bytes(b"pdf")
             repository = WorkflowRepository(root / "workflow.db")
-            executor = LocalRouteExecutor(repository, root / "disk")
-            copy_action = PlannedAction("pdf", "pdf", "Яндекс Диск", "Копировать", "/archive", "copy")
+            executor = LocalRouteExecutor(repository)
+            copy_action = PlannedAction("pdf", "pdf", "Локально", "Копировать", str(root / "archive"), "copy")
             move_action = PlannedAction("pdf", "pdf", "Локально", "Переместить", str(root / "inbox"), "move")
 
             results = executor.execute("job", [(source, move_action), (source, copy_action)])
 
-            self.assertTrue((root / "disk" / "archive" / "supply.pdf").is_file())
+            self.assertTrue((root / "archive" / "supply.pdf").is_file())
             self.assertTrue((root / "inbox" / "supply.pdf").is_file())
             self.assertFalse(source.exists())
             self.assertEqual([item.action for item in results], ["Копировать", "Переместить"])
@@ -242,7 +283,7 @@ class LocalRouteExecutorTests(unittest.TestCase):
             destination = root / "ready"
             action = PlannedAction("final", "prints", "Локально", "Копировать", str(destination), "result")
             repository = WorkflowRepository(root / "workflow.db")
-            executor = LocalRouteExecutor(repository, root / "disk")
+            executor = LocalRouteExecutor(repository)
             executor.execute("job", [(source, action)])
             executor.execute("job", [(source, action)])
             self.assertEqual((destination / source.name).read_bytes(), b"one")
@@ -259,29 +300,23 @@ class LocalRouteExecutorTests(unittest.TestCase):
                 executor.execute("other-job", [(other, action)])
             self.assertEqual((destination / source.name).read_bytes(), b"changed")
 
-    def test_yandex_parent_traversal_is_rejected(self):
+    def test_removed_storage_is_rejected_before_write(self):
         from rex_workspace.file_operations import LocalRouteExecutor
         from rex_workspace.pipeline_engine import PlannedAction
         from rex_workspace.workflow import WorkflowRepository
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            executor = LocalRouteExecutor(WorkflowRepository(root / "workflow.db"), root / "disk")
-            action = PlannedAction("final", "prints", "Яндекс Диск", "Копировать", "../escape", "result")
-            with self.assertRaises(ValueError):
-                executor.destination_directory(action)
-
-    def test_yandex_destination_requires_configured_root(self):
-        from rex_workspace.file_operations import LocalRouteExecutor
-        from rex_workspace.pipeline_engine import PlannedAction
-        from rex_workspace.workflow import WorkflowRepository
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            executor = LocalRouteExecutor(WorkflowRepository(root / "workflow.db"), "")
-            action = PlannedAction("final", "prints", "Яндекс Диск", "Копировать", "/ready", "result")
-            with self.assertRaisesRegex(ValueError, "Не выбрана"):
-                executor.destination_directory(action)
+            source = root / "print.png"
+            source.write_bytes(b"image")
+            executor = LocalRouteExecutor(WorkflowRepository(root / "workflow.db"))
+            local = PlannedAction("final", "prints", "Локально", "Копировать", str(root / "local"), "local")
+            action = PlannedAction("final", "prints", "Требует настройки", "Копировать", str(root / "ready"), "result")
+            with self.assertRaisesRegex(ValueError, "Выберите локальную папку"):
+                executor.execute("job", [(source, local), (source, action)])
+            self.assertTrue(source.exists())
+            self.assertFalse((root / "local").exists())
+            self.assertFalse((root / "ready").exists())
 
     def test_two_moves_of_same_source_are_rejected_before_writes(self):
         from rex_workspace.file_operations import LocalRouteExecutor
@@ -292,7 +327,7 @@ class LocalRouteExecutorTests(unittest.TestCase):
             root = Path(directory)
             source = root / "supply.pdf"
             source.write_bytes(b"pdf")
-            executor = LocalRouteExecutor(WorkflowRepository(root / "workflow.db"), root / "disk")
+            executor = LocalRouteExecutor(WorkflowRepository(root / "workflow.db"))
             first = PlannedAction("pdf", "pdf", "Локально", "Переместить", str(root / "one"), "one")
             second = PlannedAction("pdf", "pdf", "Локально", "Переместить", str(root / "two"), "two")
             with self.assertRaisesRegex(ValueError, "одно перемещение"):
@@ -354,9 +389,9 @@ class WorkflowCoordinatorTests(unittest.TestCase):
                     ("entry", "entry", 0, 0, {}),
                     ("pdf", "folder", 0, 0, {"storage": "Локально", "action": "Копировать", "path": str(root / "pdf")}),
                     ("articles", "articles", 0, 0, {}),
-                    ("prints", "folder", 0, 0, {"storage": "Яндекс Диск", "action": "Копировать", "path": "/prints/{store}"}),
+                    ("prints", "folder", 0, 0, {"storage": "Локально", "action": "Копировать", "path": str(root / "prints" / "{store}")}),
                     ("manual", "manual", 0, 0, {"input_path": str(root / "manual" / "{store}")}),
-                    ("layouts", "folder", 0, 0, {"storage": "Яндекс Диск", "action": "Копировать", "path": "/layouts/{store}"}),
+                    ("layouts", "folder", 0, 0, {"storage": "Локально", "action": "Копировать", "path": str(root / "layouts" / "{store}")}),
                 ),
                 "edges": (
                     ("entry", "PDF", "pdf"), ("pdf", "Далее", "articles"),
@@ -366,7 +401,7 @@ class WorkflowCoordinatorTests(unittest.TestCase):
             }
             repository = WorkflowRepository(root / "workflow.db")
             profiles = PipelineProfileStore(root / "profiles.json", (profile,))
-            settings = WorkspaceSettings(str(root / "work"), str(root / "disk"))
+            settings = WorkspaceSettings(str(root / "work"))
             coordinator = WorkflowCoordinator(repository, profiles, settings)
             parsed = ParsedDelivery(str(pdf), "WB", "Store", (ParsedArticle("A", "M", ""),), "Готово")
             job = coordinator.create_job(parsed, profile)
@@ -389,8 +424,8 @@ class WorkflowCoordinatorTests(unittest.TestCase):
             self.assertEqual(restored.stage, WorkflowStage.COMPLETED)
             self.assertEqual(Path(restored.print_folder).parent.name, restored.job_id)
             self.assertEqual(set(restored.confirmations), {"pdf", "articles", "final"})
-            self.assertTrue((root / "disk" / "prints" / "Store").is_dir())
-            self.assertTrue((root / "disk" / "layouts" / "Store" / "layout.pdf").is_file())
+            self.assertTrue((root / "prints" / "Store").is_dir())
+            self.assertTrue((root / "layouts" / "Store" / "layout.pdf").is_file())
 
     def test_resizer_stage_only_exists_when_profile_contains_resizer(self):
         from rex_workspace.pipeline_profiles import PipelineProfileStore
@@ -416,7 +451,7 @@ class WorkflowCoordinatorTests(unittest.TestCase):
                 ), "edges": (("entry", "PDF", "pdf"), ("pdf", "Далее", "articles"), ("articles", "Далее", "resizer"), ("resizer", "Далее", "result")),
             }
             repository = WorkflowRepository(root / "workflow.db")
-            coordinator = WorkflowCoordinator(repository, PipelineProfileStore(root / "profiles.json", (profile,)), WorkspaceSettings(str(root / "work"), str(root / "disk")))
+            coordinator = WorkflowCoordinator(repository, PipelineProfileStore(root / "profiles.json", (profile,)), WorkspaceSettings(str(root / "work")))
             job = coordinator.create_job(ParsedDelivery(str(pdf), "WB", "Store", (ParsedArticle("A", "M", ""),), "Готово"), profile)
             coordinator.confirm_pdf(job.job_id)
             coordinator.complete_articles(job.job_id, DeliverySearchResult(str(pdf), "Store", "WB", (ArticleSearchResult("A", "M", "", "Найден", str(image), (str(image),)),)))
@@ -472,7 +507,7 @@ class WorkflowCoordinatorTests(unittest.TestCase):
             (target / "A.png").write_bytes(b"two")
             profile = {"key": "p", "title": "P", "nodes": [], "edges": []}
             repository = WorkflowRepository(root / "workflow.db")
-            coordinator = WorkflowCoordinator(repository, PipelineProfileStore(root / "profiles.json", (profile,)), WorkspaceSettings(str(root), str(root / "disk")))
+            coordinator = WorkflowCoordinator(repository, PipelineProfileStore(root / "profiles.json", (profile,)), WorkspaceSettings(str(root)))
             job = WorkflowJob.create(str(root / "supply.pdf"), "WB", "Store", (), "p", profile)
             job.stage = WorkflowStage.FINAL_REVIEW
             job.print_folder = str(prints)
@@ -504,7 +539,7 @@ class WorkflowCoordinatorTests(unittest.TestCase):
             coordinator = WorkflowCoordinator(
                 repository,
                 PipelineProfileStore(root / "profiles.json", (profile,)),
-                WorkspaceSettings(str(root), str(root / "disk")),
+                WorkspaceSettings(str(root)),
             )
             first = WorkflowJob.create(str(root / "one.pdf"), "WB", "One", (), "p", profile)
             first.stage = WorkflowStage.FINAL_REVIEW
@@ -536,7 +571,7 @@ class WorkflowCoordinatorTests(unittest.TestCase):
             coordinator = WorkflowCoordinator(
                 repository,
                 PipelineProfileStore(root / "profiles.json", (profile,)),
-                WorkspaceSettings(str(root), str(root / "disk")),
+                WorkspaceSettings(str(root)),
             )
             job = WorkflowJob.create(str(root / "supply.pdf"), "WB", "Store", (), "p", profile)
             job.stage = WorkflowStage.FINAL_REVIEW
@@ -575,7 +610,7 @@ class WorkflowCoordinatorTests(unittest.TestCase):
             coordinator = WorkflowCoordinator(
                 repository,
                 PipelineProfileStore(root / "profiles.json", (profile,)),
-                WorkspaceSettings(str(root), str(root / "disk")),
+                WorkspaceSettings(str(root)),
             )
             job = WorkflowJob.create(str(root / "supply.pdf"), "WB", "Store", (), "p", profile)
             job.stage = WorkflowStage.MANUAL_WAIT
@@ -617,7 +652,7 @@ class WorkflowCoordinatorTests(unittest.TestCase):
                 "edges": (("entry", "PDF", "classifier"), ("classifier", "orders", "orders"), ("classifier", "Не определено", "review")),
             }
             repository = WorkflowRepository(root / "workflow.db")
-            coordinator = WorkflowCoordinator(repository, PipelineProfileStore(root / "profiles.json", (profile,)), WorkspaceSettings(str(root), str(root / "disk")))
+            coordinator = WorkflowCoordinator(repository, PipelineProfileStore(root / "profiles.json", (profile,)), WorkspaceSettings(str(root)))
 
             job = coordinator.create_job(ParsedDelivery(str(pdf), "WB", "Store", (), "Готово"), profile)
 
@@ -642,7 +677,7 @@ class WorkflowCoordinatorTests(unittest.TestCase):
             coordinator = WorkflowCoordinator(
                 WorkflowRepository(root / "workflow.db"),
                 PipelineProfileStore(root / "profiles.json", (profile,)),
-                WorkspaceSettings(str(root), str(root / "disk")),
+                WorkspaceSettings(str(root)),
             )
             parsed = ParsedDelivery(str(root / "broken.pdf"), "WB", "Store", (), "Требует проверки", "артикулы не найдены")
 
@@ -683,6 +718,24 @@ class WorkflowUiTests(unittest.TestCase):
         finally:
             dialog.close()
 
+    def test_legacy_destination_requires_local_folder_selection(self):
+        from rex_workspace.app import DestinationEditorDialog, create_application
+        from rex_workspace.data import RouteDestination
+
+        create_application([])
+        with tempfile.TemporaryDirectory() as directory:
+            dialog = DestinationEditorDialog(RouteDestination("Яндекс Диск", "Копировать", "/Архив", "old"))
+            try:
+                self.assertEqual(dialog.path.text(), "")
+                self.assertFalse(dialog.save_button.isEnabled())
+                with patch("rex_workspace.app.QFileDialog.getExistingDirectory", return_value=directory):
+                    dialog._browse_local_path()
+                self.assertTrue(dialog.save_button.isEnabled())
+                self.assertEqual(dialog.value().storage, "Локально")
+                self.assertEqual(dialog.value().path, directory)
+            finally:
+                dialog.close()
+
     def test_store_setup_requires_explicit_profile_and_existing_print_folder(self):
         from rex_workspace.app import StoreSetupDialog, create_application
 
@@ -718,7 +771,7 @@ class WorkflowUiTests(unittest.TestCase):
             pdf.write_bytes(b"pdf")
             repository = WorkflowRepository(root / "workflow.db")
             profiles = PipelineProfileStore(root / "profiles.json", PIPELINE_PROFILES)
-            coordinator = WorkflowCoordinator(repository, profiles, WorkspaceSettings(str(root), str(root / "disk")))
+            coordinator = WorkflowCoordinator(repository, profiles, WorkspaceSettings(str(root)))
             page = SuppliesPage(None, coordinator, profiles)
             page.add_pdf_paths((str(pdf),))
 
@@ -745,7 +798,7 @@ class WorkflowUiTests(unittest.TestCase):
             pdf.write_bytes(b"pdf")
             repository = WorkflowRepository(root / "workflow.db")
             profiles = PipelineProfileStore(root / "profiles.json", PIPELINE_PROFILES)
-            coordinator = WorkflowCoordinator(repository, profiles, WorkspaceSettings(str(root), str(root / "disk")))
+            coordinator = WorkflowCoordinator(repository, profiles, WorkspaceSettings(str(root)))
             job = WorkflowJob.create(str(pdf), "WB", "Store", (), PIPELINE_PROFILES[0]["key"], dict(PIPELINE_PROFILES[0]))
             repository.save_job(job)
             page = SuppliesPage(None, coordinator, profiles)
@@ -774,13 +827,13 @@ class WorkflowUiTests(unittest.TestCase):
             profile = dict(PIPELINE_PROFILES[0])
             repository = WorkflowRepository(root / "workflow.db")
             profiles = PipelineProfileStore(root / "profiles.json", PIPELINE_PROFILES)
-            coordinator = WorkflowCoordinator(repository, profiles, WorkspaceSettings(str(root), str(root / "disk")))
+            coordinator = WorkflowCoordinator(repository, profiles, WorkspaceSettings(str(root)))
             long_path = str(root / ("очень-длинный-путь-" * 8))
             job = WorkflowJob.create(str(root / "supply.pdf"), "WB", "Store", (), profile["key"], profile)
             plan = ExecutionPlan(
                 pdf_actions=[
                     PlannedAction("pdf", "pdf", "Локально", "Копировать", long_path, "local"),
-                    PlannedAction("pdf", "pdf", "Яндекс Диск", "Копировать", "/cloud", "cloud"),
+                    PlannedAction("pdf", "pdf", "Требует настройки", "Копировать", "", "legacy"),
                 ],
                 requires_articles=True,
                 requires_resizer=True,
@@ -822,7 +875,7 @@ class WorkflowUiTests(unittest.TestCase):
             repository.save_job(job)
             window = MainWindow(
                 workflow_repository=repository,
-                workspace_settings=WorkspaceSettings(str(root), str(root / "disk")),
+                workspace_settings=WorkspaceSettings(str(root)),
                 profile_store=PipelineProfileStore(root / "profiles.json", PIPELINE_PROFILES),
             )
             try:
@@ -850,7 +903,7 @@ class WorkflowUiTests(unittest.TestCase):
             repository.save_job(job)
             window = MainWindow(
                 workflow_repository=repository,
-                workspace_settings=WorkspaceSettings(str(root), str(root / "disk")),
+                workspace_settings=WorkspaceSettings(str(root)),
                 profile_store=PipelineProfileStore(root / "profiles.json", PIPELINE_PROFILES),
             )
             try:
@@ -883,7 +936,7 @@ class WorkflowUiTests(unittest.TestCase):
             repository.save_job(resizer)
             window = MainWindow(
                 workflow_repository=repository,
-                workspace_settings=WorkspaceSettings(str(root), str(root / "disk")),
+                workspace_settings=WorkspaceSettings(str(root)),
                 profile_store=PipelineProfileStore(root / "profiles.json", PIPELINE_PROFILES),
             )
             try:
@@ -898,7 +951,7 @@ class WorkflowUiTests(unittest.TestCase):
 
         create_application([])
         with tempfile.TemporaryDirectory() as directory:
-            store = PipelineProfileStore(Path(directory) / "profiles.json", PIPELINE_PROFILES)
+            store = PipelineProfileStore(Path(directory) / "profiles.json", ({"key": "base", "title": "Базовый", "assignments": (), "nodes": (("entry", "entry", 0, 0, {}),), "edges": ()},))
             page = PipelineLayoutPage(store)
             page.create_empty_profile("Новый")
             with patch("rex_workspace.app.QMessageBox.information"):
@@ -926,7 +979,7 @@ class WorkflowUiTests(unittest.TestCase):
             repository.save_job(job)
             window = MainWindow(
                 workflow_repository=repository,
-                workspace_settings=WorkspaceSettings(str(root), str(root / "disk")),
+                workspace_settings=WorkspaceSettings(str(root)),
                 profile_store=PipelineProfileStore(root / "profiles.json", PIPELINE_PROFILES),
             )
             try:
@@ -957,7 +1010,7 @@ class WorkflowUiTests(unittest.TestCase):
             repository.save_job(job)
             window = MainWindow(
                 workflow_repository=repository,
-                workspace_settings=WorkspaceSettings(str(root), str(root / "disk")),
+                workspace_settings=WorkspaceSettings(str(root)),
                 profile_store=PipelineProfileStore(root / "profiles.json", PIPELINE_PROFILES),
             )
             try:

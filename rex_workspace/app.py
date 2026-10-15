@@ -44,7 +44,6 @@ from PySide6.QtWidgets import (
     QSplitter,
     QSizePolicy,
     QStackedWidget,
-    QStyle,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -67,7 +66,7 @@ from .data import (
 )
 from .parsing import ParsedArticle, ParsedDelivery, PdfIngestionService, parse_delivery
 from .pipeline_engine import ExecutionPlan, PipelineExecutor, PlannedAction, resolve_period
-from .pipeline_profiles import PipelineProfileStore
+from .pipeline_profiles import PipelineProfileStore, REMOVED_STORAGE
 from .mug_layout_engine import (
     SUPPORTED_EXTENSIONS as MUG_IMAGE_EXTENSIONS,
     CanvasMargins,
@@ -120,8 +119,7 @@ from .rexresizer_settings import (
 from .theme import APP_STYLE
 from .workflow import DATABASE_FILE as WORKFLOW_DATABASE_FILE, WorkflowArtifact, WorkflowJob, WorkflowRepository, WorkflowStage
 from .workflow_service import WorkflowCoordinator, configured_store_profile, register_store
-from .workspace_settings import WorkspaceSettings, load_workspace_settings, save_workspace_settings
-from .yandex_disk import YandexDiskService, YandexFolder, YandexCredentialError
+from .workspace_settings import WorkspaceSettings, cleanup_removed_yandex_state, load_workspace_settings, save_workspace_settings
 
 
 def label(text: str, name: str = "") -> QLabel:
@@ -308,7 +306,7 @@ class SupplyDetail(QWidget):
             "RexArticles": 2,
             "Финальная обработка": 3,
         }.get(supply.stage, 0)
-        step_data = (("Получение", "PDF загружен"), ("Яндекс Диск", "Маршрут PDF"), ("RexArticles", "Поиск принтов"), ("Готово", "Материалы"))
+        step_data = (("Получение", "PDF загружен"), ("Маршрут", "Распределение PDF"), ("RexArticles", "Поиск принтов"), ("Готово", "Материалы"))
         for index, (title, detail) in enumerate(step_data):
             state = "done" if index < stage_index else "current" if index == stage_index else "idle"
             card = StepCard("✓" if state == "done" else str(index + 1), title, detail, state)
@@ -571,9 +569,8 @@ class RouteDestinationBlocks(QScrollArea):
 
 
 class DestinationEditorDialog(QDialog):
-    def __init__(self, destination: RouteDestination | None = None, parent=None, yandex_service: YandexDiskService | None = None):
+    def __init__(self, destination: RouteDestination | None = None, parent=None):
         super().__init__(parent)
-        self.yandex_service = yandex_service
         self.setWindowTitle("Назначение")
         self.deleted = False
         self.setFixedWidth(440)
@@ -581,27 +578,29 @@ class DestinationEditorDialog(QDialog):
         root.setContentsMargins(20, 20, 20, 20)
         root.setSpacing(10)
         root.addWidget(label("Назначение", "dialogTitle"))
-        self.storage = QComboBox()
-        self.storage.addItems(("Локально", "Яндекс Диск"))
         self.action = QComboBox()
         self.action.addItems(("Копировать", "Переместить"))
         self.path = QLineEdit()
-        self.path.setPlaceholderText("Путь назначения")
-        for title, widget in (("Хранилище", self.storage), ("Действие", self.action)):
+        self.path.setPlaceholderText("Выберите локальную папку")
+        for title, widget in (("Действие", self.action),):
             root.addWidget(label(title.upper(), "eyebrow"))
             root.addWidget(widget)
+        legacy_destination = bool(destination and destination.storage != "Локально")
+        if legacy_destination:
+            root.addWidget(label("Устаревшее назначение отключено. Выберите новую локальную папку.", "warningChip"))
+            if destination.path:
+                root.addWidget(label(f"Прежний путь: {destination.path}", "muted"))
         root.addWidget(label("ПУТЬ", "eyebrow"))
         path_row = QHBoxLayout()
         path_row.addWidget(self.path, 1)
-        self.browse_yandex = button("…", "compactButton")
-        self.browse_yandex.setToolTip("Выбрать папку на Яндекс Диске")
-        self.browse_yandex.clicked.connect(self._browse_yandex_path)
-        path_row.addWidget(self.browse_yandex)
+        browse = button("…", "compactButton")
+        browse.setToolTip("Выбрать локальную папку")
+        browse.clicked.connect(self._browse_local_path)
+        path_row.addWidget(browse)
         root.addLayout(path_row)
         if destination:
-            self.storage.setCurrentText(destination.storage)
             self.action.setCurrentText(destination.action)
-            self.path.setText(destination.path)
+            self.path.setText("" if legacy_destination else destination.path)
         actions = QHBoxLayout()
         if destination is not None:
             remove = button("Удалить назначение", "dangerButton")
@@ -616,26 +615,19 @@ class DestinationEditorDialog(QDialog):
         actions.addWidget(self.save_button)
         root.addLayout(actions)
         self.path.textChanged.connect(self._update_state)
-        self.storage.currentTextChanged.connect(self._storage_changed)
-        self._storage_changed(self.storage.currentText())
         self._update_state()
 
-    def _storage_changed(self, storage: str) -> None:
-        self.browse_yandex.setVisible(storage == "Яндекс Диск")
-
-    def _browse_yandex_path(self) -> None:
-        if self.yandex_service is None or not self.yandex_service.has_token:
-            QMessageBox.warning(self, "Яндекс Диск", "Сначала добавьте и проверьте токен в настройках")
-            return
-        dialog = YandexFolderPickerDialog(self.yandex_service.client(), self.path.text(), self)
-        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.selected_path():
-            self.path.setText(dialog.selected_path())
+    def _browse_local_path(self) -> None:
+        selected = QFileDialog.getExistingDirectory(self, "Выберите папку назначения", self.path.text())
+        if selected:
+            self.path.setText(selected)
 
     def _update_state(self) -> None:
-        self.save_button.setEnabled(bool(self.path.text().strip()))
+        path = Path(self.path.text().strip()).expanduser()
+        self.save_button.setEnabled(path.is_absolute())
 
     def value(self) -> RouteDestination:
-        return RouteDestination(self.storage.currentText(), self.action.currentText(), self.path.text().strip(), "Ручная правка", True)
+        return RouteDestination("Локально", self.action.currentText(), self.path.text().strip(), "Ручная правка", True)
 
     def _delete(self) -> None:
         self.deleted = True
@@ -741,9 +733,8 @@ class DeliveryReviewDialog(QDialog):
 
 
 class RouteReviewPage(QWidget):
-    def __init__(self, title: str, queue_title: str, items, parent=None, yandex_service: YandexDiskService | None = None):
+    def __init__(self, title: str, queue_title: str, items, parent=None):
         super().__init__(parent)
-        self.yandex_service = yandex_service
         self.items = items
         self.current_index = 0
         self.queue_rows: dict[int, RouteQueueRow] = {}
@@ -905,7 +896,7 @@ class RouteReviewPage(QWidget):
         if not self.items:
             return
         if destination is None:
-            dialog = DestinationEditorDialog(parent=self, yandex_service=self.yandex_service)
+            dialog = DestinationEditorDialog(parent=self)
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             destination = dialog.value()
@@ -921,7 +912,7 @@ class RouteReviewPage(QWidget):
             return
         current = self.items[self.current_index].destinations[index]
         if destination is None:
-            dialog = DestinationEditorDialog(current, self, self.yandex_service)
+            dialog = DestinationEditorDialog(current, self)
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             if dialog.deleted:
@@ -974,14 +965,14 @@ class RouteReviewPage(QWidget):
 
 
 class SuppliesPage(RouteReviewPage):
-    def __init__(self, ingestion: PdfIngestionService | None = None, workflow: WorkflowCoordinator | None = None, profile_store: PipelineProfileStore | None = None, parent=None, yandex_service: YandexDiskService | None = None):
+    def __init__(self, ingestion: PdfIngestionService | None = None, workflow: WorkflowCoordinator | None = None, profile_store: PipelineProfileStore | None = None, parent=None):
         self.ingestion = ingestion
         self.workflow = workflow
         self.profile_store = profile_store
         self.pending_results: dict[str, ParsedDelivery] = {}
         self.dismissed_paths: set[str] = set()
         items = self._workflow_items() if workflow else DEMO_DELIVERIES
-        super().__init__("Маршруты поставок", "PDF", items, parent, yandex_service)
+        super().__init__("Маршруты поставок", "PDF", items, parent)
         if workflow:
             self.setup_store_button = button("Настроить магазин", "secondaryButton")
             self.setup_store_button.clicked.connect(self.configure_current_store)
@@ -1962,6 +1953,8 @@ class ResizerPreviewDialog(QDialog):
 
 class ResizerPage(QWidget):
     settings_requested = Signal()
+    ALL_SCOPE = ("all", "")
+    SINGLE_SCOPE = ("single", "")
 
     def __init__(self, workflow: WorkflowCoordinator | None = None, parent=None):
         super().__init__(parent)
@@ -1969,6 +1962,11 @@ class ResizerPage(QWidget):
         self.workflow_jobs: dict[str, str] = {}
         self.files: list[dict] = []
         self.folder_paths: list[str] = []
+        self.visible_files: list[dict] = []
+        self.active_scope = self.ALL_SCOPE
+        self.excluded_folder_paths: set[str] = set()
+        self.force_reprocess_paths: set[str] = set()
+        self._processing = False
         self.resize_service = ResizeService(self)
         self.resize_service.item_finished.connect(self._item_finished)
         self.resize_service.batch_finished.connect(self._batch_finished)
@@ -2007,9 +2005,14 @@ class ResizerPage(QWidget):
         toolbar_layout.addStretch()
         self.process_action = button("▶  Обработать пачку", "primaryButton")
         self.process_action.setProperty("resizerAction", True)
-        self.process_action.setFixedSize(190, 40)
+        self.process_action.setFixedSize(95, 40)
         self.process_action.clicked.connect(self.process)
         toolbar_layout.addWidget(self.process_action, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.process_all_action = button("▶  Обработать все", "primaryButton")
+        self.process_all_action.setProperty("resizerAction", True)
+        self.process_all_action.setFixedSize(190, 40)
+        self.process_all_action.clicked.connect(self.process_all)
+        toolbar_layout.addWidget(self.process_all_action, 0, Qt.AlignmentFlag.AlignVCenter)
         self.continue_action = button("Подтвердить результаты", "secondaryButton")
         self.continue_action.setProperty("resizerAction", True)
         self.continue_action.setFixedSize(190, 40)
@@ -2028,27 +2031,44 @@ class ResizerPage(QWidget):
         folders_layout = QVBoxLayout(folders)
         folders_layout.addWidget(label("Папки", "sectionTitle"))
         self.folder_list = QListWidget()
-        self.folder_list.addItem("Отдельные файлы")
+        self.folder_list.addItem("Все файлы · 0")
         self.folder_list.setCurrentRow(0)
         folders_layout.addWidget(self.folder_list)
-        remove_folder = button("Убрать выбранную", "ghostButton")
-        remove_folder.clicked.connect(self.remove_selected_folder)
-        folders_layout.addWidget(remove_folder)
+        self.remove_folder_action = button("Убрать выбранную", "ghostButton")
+        self.remove_folder_action.clicked.connect(self.remove_selected_folder)
+        folders_layout.addWidget(self.remove_folder_action)
         self.body_splitter.addWidget(folders)
         files = QFrame()
         files.setObjectName("panel")
         files_layout = QVBoxLayout(files)
-        self.table = QTableWidget(0, 8)
+        group_defaults = QHBoxLayout()
+        group_defaults.setSpacing(8)
+        group_defaults.addWidget(label("Для выбранной группы:", "muted"))
+        group_defaults.addWidget(label("Магазин", "muted"))
+        self.global_store = QComboBox()
+        self.global_store.setObjectName("resizerGlobalStore")
+        self.global_store.currentTextChanged.connect(self.apply_global_store)
+        group_defaults.addWidget(self.global_store)
+        group_defaults.addWidget(label("Тип", "muted"))
+        self.global_type = QComboBox()
+        self.global_type.setObjectName("resizerGlobalType")
+        self.global_type.currentTextChanged.connect(self.apply_global_type)
+        group_defaults.addWidget(self.global_type)
+        group_defaults.addStretch()
+        files_layout.addLayout(group_defaults)
+        self.table = QTableWidget(0, 9)
         self.table.setObjectName("resizerTable")
-        self.table.setHorizontalHeaderLabels(("", "Файл", "Размер", "Магазин", "Тип", "Расположение", "Ширина", "Высота"))
+        self.table.setHorizontalHeaderLabels(("", "Файл", "Размер", "Магазин", "Тип", "Расположение", "Ширина", "Высота", ""))
         self.table.verticalHeader().setVisible(False)
         table_header = self.table.horizontalHeader()
         table_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         table_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         table_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        table_header.setSectionResizeMode(8, QHeaderView.ResizeMode.Fixed)
         for column in (3, 4, 5):
             table_header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         table_header.resizeSection(0, 42)
+        table_header.resizeSection(8, 38)
         for column, width in ((2, 76), (3, 125), (4, 125), (5, 135), (6, 80), (7, 80)):
             table_header.resizeSection(column, width)
         self.table.verticalHeader().setDefaultSectionSize(36)
@@ -2056,6 +2076,8 @@ class ResizerPage(QWidget):
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.itemChanged.connect(self._cell_changed)
+        self.folder_list.currentItemChanged.connect(self._folder_selected)
+        self.folder_list.itemChanged.connect(self._folder_check_changed)
         files_layout.addWidget(self.table)
         self.body_splitter.addWidget(files)
         self.body_splitter.setStretchFactor(0, 0)
@@ -2084,13 +2106,110 @@ class ResizerPage(QWidget):
             self.refresh_workflow_jobs()
 
     def _equalise_action_buttons(self) -> None:
-        for action in (self.process_action, self.continue_action):
-            action.setFixedSize(190, 40)
+        try:
+            self.process_action.setFixedSize(95, 40)
+            for action in (self.process_all_action, self.continue_action):
+                action.setFixedSize(190, 40)
+        except RuntimeError:
+            return
 
     def _set_initial_folder_width(self) -> None:
-        available = self.body_splitter.width() - self.body_splitter.handleWidth()
+        try:
+            available = self.body_splitter.width() - self.body_splitter.handleWidth()
+        except RuntimeError:
+            return
         if available > 247:
             self.body_splitter.setSizes([247, available - 247])
+
+    @staticmethod
+    def _natural_key(value: str) -> list:
+        return [int(part) if part.isdigit() else part.casefold() for part in re.split(r"(\d+)", value)]
+
+    @staticmethod
+    def _folder_scope(path: str) -> tuple[str, str]:
+        return ("folder", str(Path(path).resolve()))
+
+    def _registered_folders(self) -> list[str]:
+        return list(dict.fromkeys(str(Path(path).resolve()) for path in self.folder_paths))
+
+    def _folder_files(self, path: str) -> list[dict]:
+        root = Path(path).resolve()
+        return [data for data in self.files if Path(data["path"]).resolve().parent == root]
+
+    def _single_files(self) -> list[dict]:
+        folders = {Path(path).resolve() for path in self._registered_folders()}
+        return [data for data in self.files if Path(data["path"]).resolve().parent not in folders]
+
+    def _files_for_scope(self, scope=None) -> list[dict]:
+        kind, value = scope or self.active_scope
+        if kind == "folder":
+            return self._folder_files(value)
+        if kind == "single":
+            return self._single_files()
+        return list(self.files)
+
+    @staticmethod
+    def _output_for(data: dict) -> Path:
+        path = Path(data["path"])
+        return path.parent / OUTPUT_FOLDER / f"{path.stem}_print_300dpi{path.suffix}"
+
+    def _folder_processed(self, path: str) -> bool:
+        supported = [data for data in self._folder_files(path) if not data.get("unsupported")]
+        return bool(supported) and all(self._output_for(data).is_file() for data in supported)
+
+    def _scope_is_available(self, scope=None) -> bool:
+        kind, value = scope or self.active_scope
+        if kind == "all":
+            return False
+        if kind == "single":
+            return bool(self._single_files())
+        return (
+            bool(self._folder_files(value))
+            and value not in self.excluded_folder_paths
+            and (not self._folder_processed(value) or value in self.force_reprocess_paths)
+        )
+
+    def _eligible_all_files(self) -> list[dict]:
+        selected = list(self._single_files())
+        for path in self._registered_folders():
+            if path in self.excluded_folder_paths:
+                continue
+            if self._folder_processed(path) and path not in self.force_reprocess_paths:
+                continue
+            selected.extend(self._folder_files(path))
+        return selected
+
+    def _sync_global_controls(self, config: dict | None = None) -> None:
+        config = config or load_resizer_config()
+        supported = [data for data in self.visible_files if not data.get("unsupported")]
+        stores = {str(data.get("store", "")) for data in supported}
+        current_store = stores.pop() if len(stores) == 1 else ""
+        types = {str(data.get("type", "")) for data in supported}
+        current_type = types.pop() if len(types) == 1 else ""
+        self.global_store.blockSignals(True)
+        self.global_store.clear()
+        self.global_store.addItems([""] + resizer_stores(config))
+        self.global_store.setCurrentText(current_store)
+        self.global_store.blockSignals(False)
+        self.global_type.blockSignals(True)
+        self.global_type.clear()
+        if current_store:
+            self.global_type.addItems([""] + resizer_store_types(current_store, config))
+            self.global_type.setCurrentText(current_type)
+        else:
+            self.global_type.addItem("")
+        self.global_type.setEnabled(bool(current_store and supported))
+        self.global_type.blockSignals(False)
+        self.global_store.setEnabled(bool(supported))
+
+    def _update_action_states(self) -> None:
+        if self._processing:
+            self.process_action.setEnabled(False)
+            self.process_all_action.setEnabled(False)
+            return
+        self.process_action.setEnabled(self._scope_is_available())
+        self.process_all_action.setEnabled(bool(self._eligible_all_files()))
+        self.remove_folder_action.setEnabled(self.active_scope[0] == "folder")
 
     def _resize_choice_columns(self, config: dict | None = None) -> None:
         for column in (3, 4, 5):
@@ -2109,11 +2228,25 @@ class ResizerPage(QWidget):
 
     def add_paths(self, paths) -> int:
         candidates = []
+        added_folder = ""
         for raw in paths:
             path = Path(raw)
             if path.is_dir():
-                self.folder_paths.append(str(path.resolve()))
-                candidates.extend(sorted((item for item in path.iterdir() if item.is_file()), key=lambda item: item.name.casefold()))
+                try:
+                    folder_candidates = sorted(
+                        (
+                            item for item in path.iterdir()
+                            if item.is_file() and item.suffix.casefold() in IMAGE_EXTENSIONS | BLOCKED_EXTENSIONS
+                        ),
+                        key=lambda item: self._natural_key(item.name),
+                    )
+                except OSError:
+                    folder_candidates = []
+                if folder_candidates:
+                    added_folder = str(path.resolve())
+                    if added_folder not in self.folder_paths:
+                        self.folder_paths.append(added_folder)
+                    candidates.extend(folder_candidates)
             else:
                 candidates.append(path)
         known = {item["path"] for item in self.files}
@@ -2137,6 +2270,8 @@ class ResizerPage(QWidget):
             self.files.append(data)
             known.add(resolved)
             added += 1
+        if added_folder:
+            self.active_scope = self._folder_scope(added_folder)
         self._refresh_folders()
         self._render()
         self.status.setText(f"Загружено изображений: {len(self.files)}")
@@ -2147,6 +2282,9 @@ class ResizerPage(QWidget):
             return
         self.files.clear()
         self.folder_paths.clear()
+        self.excluded_folder_paths.clear()
+        self.force_reprocess_paths.clear()
+        self.active_scope = self.ALL_SCOPE
         self.workflow_jobs.clear()
         for job in self.workflow.jobs_for(WorkflowStage.RESIZER_REVIEW):
             if not job.print_folder or not Path(job.print_folder).is_dir():
@@ -2162,19 +2300,81 @@ class ResizerPage(QWidget):
         self.continue_action.setEnabled(False)
 
     def _refresh_folders(self) -> None:
+        selected_scope = self.active_scope
+        self.folder_list.blockSignals(True)
         self.folder_list.clear()
-        self.folder_list.addItem(f"Все файлы · {len(self.files)}")
-        for path in dict.fromkeys(self.folder_paths):
-            count = sum(Path(item["path"]).parent == Path(path) for item in self.files)
-            self.folder_list.addItem(f"{Path(path).name} · {count}")
-            self.folder_list.item(self.folder_list.count() - 1).setData(Qt.ItemDataRole.UserRole, path)
-        self.folder_list.setCurrentRow(0)
+        all_item = QListWidgetItem(f"Все файлы · {len(self.files)}")
+        all_item.setData(Qt.ItemDataRole.UserRole, self.ALL_SCOPE)
+        self.folder_list.addItem(all_item)
+        folders = sorted(self._registered_folders(), key=lambda value: self._natural_key(Path(value).name))
+        for path in folders:
+            files = self._folder_files(path)
+            if not files:
+                continue
+            processed = self._folder_processed(path)
+            forced = path in self.force_reprocess_paths
+            excluded = path in self.excluded_folder_paths
+            blocked = sum(bool(data.get("unsupported")) for data in files)
+            prefix = "✓ " if processed and not forced else ""
+            item = QListWidgetItem(f"{prefix}{Path(path).name} · {len(files)}")
+            item.setData(Qt.ItemDataRole.UserRole, self._folder_scope(path))
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked if excluded or (processed and not forced) else Qt.CheckState.Checked)
+            if processed and not forced:
+                item.setForeground(QColor("#d6a800"))
+                item.setToolTip("Обработана ранее — включите, чтобы обработать повторно")
+            elif excluded:
+                item.setToolTip("Временно исключена из команды «Обработать все»")
+            elif blocked:
+                item.setToolTip(f"PDF/TIFF будут пропущены: {blocked}")
+            else:
+                item.setToolTip("Готова к обработке")
+            self.folder_list.addItem(item)
+        single_files = self._single_files()
+        if single_files:
+            single_item = QListWidgetItem(f"Отдельные файлы · {len(single_files)}")
+            single_item.setData(Qt.ItemDataRole.UserRole, self.SINGLE_SCOPE)
+            self.folder_list.addItem(single_item)
+        matching = [
+            self.folder_list.item(index)
+            for index in range(self.folder_list.count())
+            if self.folder_list.item(index).data(Qt.ItemDataRole.UserRole) == selected_scope
+        ]
+        if not matching:
+            self.active_scope = self.ALL_SCOPE
+            matching = [all_item]
+        self.folder_list.setCurrentItem(matching[0])
+        self.folder_list.blockSignals(False)
+        self._update_action_states()
+
+    def _folder_selected(self, current: QListWidgetItem | None, _previous=None) -> None:
+        if current is None:
+            return
+        scope = current.data(Qt.ItemDataRole.UserRole)
+        self.active_scope = tuple(scope) if isinstance(scope, (list, tuple)) else self.ALL_SCOPE
+        self._render()
+
+    def _folder_check_changed(self, item: QListWidgetItem) -> None:
+        scope = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(scope, (list, tuple)) or scope[0] != "folder":
+            return
+        path = str(scope[1])
+        if item.checkState() == Qt.CheckState.Checked:
+            self.excluded_folder_paths.discard(path)
+            if self._folder_processed(path):
+                self.force_reprocess_paths.add(path)
+        else:
+            self.force_reprocess_paths.discard(path)
+            if not self._folder_processed(path):
+                self.excluded_folder_paths.add(path)
+        self._refresh_folders()
 
     def _render(self) -> None:
         config = load_resizer_config()
+        self.visible_files = self._files_for_scope()
         self.table.blockSignals(True)
-        self.table.setRowCount(len(self.files))
-        for row, data in enumerate(self.files):
+        self.table.setRowCount(len(self.visible_files))
+        for row, data in enumerate(self.visible_files):
             preview = button("", "thumbnailButton")
             preview.setToolTip("Открыть миниатюру")
             preview.setIcon(QIcon(data["path"]))
@@ -2219,8 +2419,15 @@ class ResizerPage(QWidget):
             height_input = self._cell_input(data["height"])
             height_input.editingFinished.connect(lambda current_row=row, field=height_input: self._field_edited(current_row, "height", field.text()))
             self.table.setCellWidget(row, 7, height_input)
+            remove = button("×", "dangerCompactButton")
+            remove.setToolTip("Убрать файл из списка")
+            remove.setFixedSize(28, 28)
+            remove.clicked.connect(lambda _checked=False, current=data: self.remove_file(current))
+            self.table.setCellWidget(row, 8, remove)
         self._resize_choice_columns(config)
         self.table.blockSignals(False)
+        self._sync_global_controls(config)
+        self._update_action_states()
 
     @staticmethod
     def _cell_input(value) -> QLineEdit:
@@ -2232,25 +2439,28 @@ class ResizerPage(QWidget):
         return field
 
     def _field_edited(self, row: int, key: str, value: str) -> None:
-        if row >= len(self.files):
+        if row >= len(self.visible_files):
             return
+        source = self.visible_files[row]
         value = value.strip()
-        if str(self.files[row].get(key, "")) == value:
+        if str(source.get(key, "")) == value:
             return
-        self.files[row][key] = value
+        source[key] = value
         config = load_resizer_config()
         if key == "size":
-            apply_preset(self.files[row], clear_if_missing=True, config=config)
+            apply_preset(source, clear_if_missing=True, config=config)
             self._sync_resizer_row(row, config)
         elif key in ("width", "height"):
-            self.files[row]["manual"] = True
-            self.files[row].setdefault("manual_axes", set()).add(key)
-            self.files[row]["type"] = "Особенные"
+            source["manual"] = True
+            source.setdefault("manual_axes", set()).add(key)
+            source["type"] = "Особенные"
             self._calculate_special_for_row(row)
-            self._sync_resizer_base(self.files[row]["base"], config)
+            self._sync_resizer_base(source["base"], config)
 
     def _calculate_special_for_row(self, row: int) -> None:
-        source = self.files[row]
+        if row >= len(self.visible_files):
+            return
+        source = self.visible_files[row]
         manual_axes = source.get("manual_axes", set())
         entered_width = source["width"] if "width" in manual_axes else None
         entered_height = source["height"] if "height" in manual_axes else None
@@ -2287,7 +2497,7 @@ class ResizerPage(QWidget):
         plan = calculate_special_sizes(
             source["store"], source["placement"], source["size"], entered_width, entered_height, reference
         )
-        for data in self.files:
+        for data in self.visible_files:
             if data["base"] != source["base"]:
                 continue
             data["manual"] = True
@@ -2304,11 +2514,11 @@ class ResizerPage(QWidget):
             self.status.setText(f"Особенные · источник: {reference} · рассчитано размеров: {len(plan.sizes)}")
 
     def _combo_changed(self, row: int, key: str, value: str) -> None:
-        if row >= len(self.files) or self.files[row].get(key) == value:
+        if row >= len(self.visible_files) or self.visible_files[row].get(key) == value:
             return
-        source = self.files[row]
+        source = self.visible_files[row]
         config = load_resizer_config()
-        for data in self.files:
+        for data in self.visible_files:
             if data["base"] == source["base"]:
                 data[key] = value
                 data["manual"] = False
@@ -2330,9 +2540,9 @@ class ResizerPage(QWidget):
         combo.blockSignals(False)
 
     def _sync_resizer_row(self, row: int, config: dict) -> None:
-        if row >= len(self.files):
+        if row >= len(self.visible_files):
             return
-        data = self.files[row]
+        data = self.visible_files[row]
         self._sync_combo(self.table.cellWidget(row, 3), resizer_stores(config), data["store"])
         self._sync_combo(self.table.cellWidget(row, 4), resizer_store_types(data["store"], config), data["type"])
         self._sync_combo(self.table.cellWidget(row, 5), resizer_store_placements(data["store"], config), data["placement"])
@@ -2346,7 +2556,7 @@ class ResizerPage(QWidget):
     def _sync_resizer_base(self, base: str, config: dict) -> None:
         self.table.setUpdatesEnabled(False)
         try:
-            for row, data in enumerate(self.files):
+            for row, data in enumerate(self.visible_files):
                 if data["base"] == base:
                     self._sync_resizer_row(row, config)
             self._resize_choice_columns(config)
@@ -2355,18 +2565,57 @@ class ResizerPage(QWidget):
             self.table.viewport().update()
 
     def _cell_changed(self, item: QTableWidgetItem) -> None:
-        if item.row() >= len(self.files):
+        if item.row() >= len(self.visible_files):
             return
         keys = {1: "name"}
         key = keys.get(item.column())
         if not key:
             return
-        self.files[item.row()][key] = item.text().strip()
+        self.visible_files[item.row()][key] = item.text().strip()
+
+    def apply_global_store(self, value: str) -> None:
+        if not value:
+            return
+        config = load_resizer_config()
+        for data in self.visible_files:
+            if data.get("unsupported"):
+                continue
+            data["store"] = value
+            data["manual"] = False
+            data["manual_axes"] = set()
+            data["reference_type"] = ""
+            data["generated_sizes"] = {}
+            apply_preset(data, clear_if_missing=True, config=config)
+        self._render()
+
+    def apply_global_type(self, value: str) -> None:
+        if not value:
+            return
+        config = load_resizer_config()
+        for data in self.visible_files:
+            if data.get("unsupported"):
+                continue
+            data["type"] = value
+            data["manual"] = False
+            data["manual_axes"] = set()
+            data["reference_type"] = ""
+            data["generated_sizes"] = {}
+            apply_preset(data, clear_if_missing=True, config=config)
+        self._render()
 
     def process(self) -> None:
+        if not self._scope_is_available():
+            return
+        self._process_files(self._files_for_scope())
+
+    def process_all(self) -> None:
+        self._process_files(self._eligible_all_files())
+
+    def _process_files(self, files: list[dict]) -> None:
         tasks = []
+        task_files = []
         pending_history = []
-        for row, data in enumerate(self.files):
+        for data in files:
             if data.get("unsupported"):
                 continue
             try:
@@ -2382,9 +2631,10 @@ class ResizerPage(QWidget):
             destination = output_dir / f"{Path(data['path']).stem}_print_300dpi{Path(data['path']).suffix}"
             tasks.append({
                 "path": data["path"], "width": width, "height": height,
-                "output": str(destination), "source_row": row,
+                "output": str(destination),
                 "store": data.get("store", ""), "base": data.get("base", ""),
             })
+            task_files.append(data)
             if data.get("manual") and data.get("generated_sizes"):
                 rows = [
                     (data.get("store", ""), data["base"], size, dimensions[0], dimensions[1], data["store"], data["placement"], "Особенные", data.get("reference_type", ""))
@@ -2398,31 +2648,40 @@ class ResizerPage(QWidget):
             data["status"] = "Обработка…"
         if not tasks:
             self._render()
-            if self.workflow_jobs and self.files and all(item.get("unsupported") for item in self.files):
-                self.continue_action.setEnabled(True)
+            if files and all(item.get("unsupported") for item in files):
+                self._update_continue_state()
                 self.status.setText("Поддерживаемых изображений нет · PDF/TIFF будут переданы без ресайза")
             else:
                 QMessageBox.warning(self, "RexResizer", "Нет файлов с указанной шириной или высотой.")
             return
-        self._task_rows = [task.pop("source_row") for task in tasks]
+        self._task_files = task_files
         self._pending_history = pending_history
-        self.process_action.setEnabled(False)
+        self._processing = True
+        self._update_action_states()
         self._render()
         self.resize_service.process(tasks)
 
     def _item_finished(self, task_index: int, success: bool, error: str) -> None:
-        row = self._task_rows[task_index]
-        self.files[row]["status"] = (f"Готово · {error}" if error else "Готово") if success else f"Ошибка: {error}"
+        data = self._task_files[task_index]
+        data["status"] = (f"Готово · {error}" if error else "Готово") if success else f"Ошибка: {error}"
         if success and task_index < len(self._pending_history):
             save_history(self._pending_history[task_index])
-        self._render()
 
     def _batch_finished(self) -> None:
-        self.process_action.setEnabled(True)
+        self._processing = False
+        for path in tuple(self.force_reprocess_paths):
+            if self._folder_processed(path):
+                self.force_reprocess_paths.discard(path)
         completed = sum(str(item["status"]).startswith("Готово") for item in self.files)
         self.status.setText(f"Обработка завершена · готово {completed} из {len(self.files)}")
+        self._refresh_folders()
+        self._render()
+        self._update_continue_state()
+
+    def _update_continue_state(self) -> None:
         supported = [item for item in self.files if not item.get("unsupported")]
-        self.continue_action.setEnabled(bool(self.workflow_jobs) and all(str(item.get("status", "")).startswith("Готово") for item in supported))
+        ready = all(str(item.get("status", "")).startswith("Готово") for item in supported)
+        self.continue_action.setEnabled(bool(self.workflow_jobs) and bool(self.files) and ready)
 
     def complete_workflow_results(self) -> None:
         if not self.workflow or not self.continue_action.isEnabled():
@@ -2439,19 +2698,39 @@ class ResizerPage(QWidget):
     def clear(self) -> None:
         self.files.clear()
         self.folder_paths.clear()
+        self.excluded_folder_paths.clear()
+        self.force_reprocess_paths.clear()
+        self.active_scope = self.ALL_SCOPE
         self._refresh_folders()
         self._render()
         self.status.setText("Список очищен")
 
     def remove_selected_folder(self) -> None:
         item = self.folder_list.currentItem()
-        path = item.data(Qt.ItemDataRole.UserRole) if item else None
-        if not path:
+        scope = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if not isinstance(scope, (list, tuple)) or scope[0] != "folder":
             return
+        path = str(scope[1])
         self.files = [value for value in self.files if Path(value["path"]).parent != Path(path)]
         self.folder_paths = [value for value in self.folder_paths if value != path]
+        self.excluded_folder_paths.discard(str(path))
+        self.force_reprocess_paths.discard(str(path))
+        self.active_scope = self.ALL_SCOPE
         self._refresh_folders()
         self._render()
+
+    def remove_file(self, data: dict) -> None:
+        self.files = [value for value in self.files if value is not data]
+        parent = str(Path(data["path"]).resolve().parent)
+        if parent in self.folder_paths and not self._folder_files(parent):
+            self.folder_paths = [value for value in self.folder_paths if value != parent]
+            self.excluded_folder_paths.discard(parent)
+            self.force_reprocess_paths.discard(parent)
+            if self.active_scope == self._folder_scope(parent):
+                self.active_scope = self.ALL_SCOPE
+        self._refresh_folders()
+        self._render()
+        self._update_continue_state()
 
     def show_database(self) -> None:
         if self.database is None:
@@ -2463,10 +2742,10 @@ class ResizerPage(QWidget):
 
 
 class FinalProcessingPage(RouteReviewPage):
-    def __init__(self, workflow: WorkflowCoordinator | None = None, parent=None, yandex_service: YandexDiskService | None = None):
+    def __init__(self, workflow: WorkflowCoordinator | None = None, parent=None):
         self.workflow = workflow
         items = self._workflow_items(refresh_manual=True) if workflow else DEMO_FINAL_RESULTS
-        super().__init__("Финальная обработка", "Конечные результаты", items, parent, yandex_service)
+        super().__init__("Финальная обработка", "Конечные результаты", items, parent)
         self.manual_watcher = QFileSystemWatcher(self)
         self.manual_watcher.directoryChanged.connect(lambda _path: self.refresh_workflow_jobs())
         self._update_manual_watchers()
@@ -4160,162 +4439,6 @@ class PipelineTemplateEditor(QFrame):
         return "".join(self.segment_list.item(index).text() for index in range(self.segment_list.count()))
 
 
-class YandexRequestSignals(QObject):
-    finished = Signal(object)
-    failed = Signal(str)
-
-
-class YandexRequestWorker(QRunnable):
-    def __init__(self, operation):
-        super().__init__()
-        self.operation = operation
-        self.signals = YandexRequestSignals()
-
-    def run(self) -> None:
-        try:
-            result = self.operation()
-        except Exception as error:
-            self.signals.failed.emit(str(error))
-        else:
-            self.signals.finished.emit(result)
-
-
-class YandexFolderPickerDialog(QDialog):
-    PATH_ROLE = Qt.ItemDataRole.UserRole
-    LOADED_ROLE = Qt.ItemDataRole.UserRole + 1
-    LOADING_ROLE = Qt.ItemDataRole.UserRole + 2
-
-    def __init__(self, client, current_path: str = "", parent=None):
-        super().__init__(parent)
-        self.client = client
-        self.current_path = self._normalise_path(current_path)
-        self._workers = []
-        self._failed_item = None
-        self.setWindowTitle("Папка Яндекс Диска")
-        self.resize(500, 560)
-        layout = QVBoxLayout(self)
-        layout.addWidget(label("Выберите папку Яндекс Диска", "dialogTitle"))
-        self.status = label("Загрузка папок…", "muted")
-        layout.addWidget(self.status)
-        self.tree = QTreeWidget()
-        self.tree.setObjectName("yandexFolderTree")
-        self.tree.setHeaderHidden(True)
-        self.tree.setIndentation(24)
-        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.tree.itemExpanded.connect(self._expanded)
-        self.tree.currentItemChanged.connect(lambda _current, _previous: self._update_choose_state())
-        layout.addWidget(self.tree, 1)
-        actions = QHBoxLayout()
-        self.retry_button = button("Повторить", "secondaryButton")
-        self.retry_button.clicked.connect(self._retry)
-        self.retry_button.hide()
-        actions.addWidget(self.retry_button)
-        actions.addStretch()
-        cancel = button("Отмена", "ghostButton")
-        cancel.clicked.connect(self.reject)
-        actions.addWidget(cancel)
-        self.choose_button = button("Выбрать", "primaryButton")
-        self.choose_button.clicked.connect(self.accept)
-        self.choose_button.setEnabled(False)
-        actions.addWidget(self.choose_button)
-        layout.addLayout(actions)
-
-        root_item = self._item("Яндекс Диск", "/", True)
-        self.tree.addTopLevelItem(root_item)
-        self.tree.setCurrentItem(root_item)
-        root_item.setExpanded(True)
-        self._load(root_item)
-
-    @staticmethod
-    def _normalise_path(path: str) -> str:
-        value = str(path or "/").strip()
-        if value.startswith("disk:"):
-            value = value[5:]
-        return "/" + value.lstrip("/")
-
-    @classmethod
-    def _item(cls, title: str, path: str, has_children: bool) -> QTreeWidgetItem:
-        item = QTreeWidgetItem([title])
-        item.setData(0, cls.PATH_ROLE, path)
-        item.setData(0, cls.LOADED_ROLE, not has_children)
-        item.setData(0, cls.LOADING_ROLE, False)
-        item.setIcon(0, QApplication.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon))
-        if has_children:
-            item.addChild(QTreeWidgetItem(["Загрузка…"]))
-        return item
-
-    def _expanded(self, item: QTreeWidgetItem) -> None:
-        if not bool(item.data(0, self.LOADED_ROLE)) and not bool(item.data(0, self.LOADING_ROLE)):
-            self._load(item)
-
-    def _load(self, item: QTreeWidgetItem) -> None:
-        path = str(item.data(0, self.PATH_ROLE) or "/")
-        item.setData(0, self.LOADING_ROLE, True)
-        self.status.setText(f"Загрузка: {path}")
-        self.retry_button.hide()
-        worker = YandexRequestWorker(lambda: self.client.list_all_folders(path))
-        worker.signals.finished.connect(lambda folders, target=item, task=worker: self._loaded(target, folders, task))
-        worker.signals.failed.connect(lambda message, target=item, task=worker: self._load_failed(target, message, task))
-        self._workers.append(worker)
-        QThreadPool.globalInstance().start(worker)
-
-    def _loaded(self, item: QTreeWidgetItem, folders, worker) -> None:
-        self._forget_worker(worker)
-        item.takeChildren()
-        for folder in folders:
-            item.addChild(self._item(folder.name, folder.path, folder.has_children))
-        item.setData(0, self.LOADING_ROLE, False)
-        item.setData(0, self.LOADED_ROLE, True)
-        self.status.setText(f"Папок: {len(folders)}")
-        self._failed_item = None
-        self.retry_button.hide()
-        self._advance_current_path(item)
-
-    def _load_failed(self, item: QTreeWidgetItem, message: str, worker) -> None:
-        self._forget_worker(worker)
-        item.takeChildren()
-        item.setData(0, self.LOADING_ROLE, False)
-        item.setData(0, self.LOADED_ROLE, False)
-        item.addChild(QTreeWidgetItem(["Не удалось загрузить папки"]))
-        self.status.setText(message or "Не удалось загрузить папки")
-        self._failed_item = item
-        self.retry_button.show()
-
-    def _forget_worker(self, worker) -> None:
-        self._workers = [value for value in self._workers if value is not worker]
-
-    def _retry(self) -> None:
-        if self._failed_item is not None:
-            self._load(self._failed_item)
-
-    def _advance_current_path(self, parent: QTreeWidgetItem) -> None:
-        target = self.current_path
-        parent_path = str(parent.data(0, self.PATH_ROLE) or "/")
-        if target == parent_path:
-            self.tree.setCurrentItem(parent)
-            return
-        prefix = "/" if parent_path == "/" else f"{parent_path.rstrip('/')}/"
-        if not target.startswith(prefix):
-            return
-        for index in range(parent.childCount()):
-            child = parent.child(index)
-            child_path = str(child.data(0, self.PATH_ROLE) or "")
-            if target == child_path or target.startswith(f"{child_path.rstrip('/')}/"):
-                self.tree.setCurrentItem(child)
-                if target != child_path:
-                    child.setExpanded(True)
-                    self._expanded(child)
-                return
-
-    def _update_choose_state(self) -> None:
-        item = self.tree.currentItem()
-        self.choose_button.setEnabled(bool(item and item.data(0, self.PATH_ROLE)))
-
-    def selected_path(self) -> str:
-        item = self.tree.currentItem()
-        return str(item.data(0, self.PATH_ROLE)) if item and item.data(0, self.PATH_ROLE) else ""
-
-
 class PipelineNodePalette(QListWidget):
     MIME_TYPE = "application/x-rex-pipeline-node"
 
@@ -4435,8 +4558,6 @@ class PipelineNode(QGraphicsRectItem):
         self.refresh()
 
     def _outputs(self) -> tuple[str, ...]:
-        if self.node_type == "folder" and self.config.get("storage") == "Яндекс Диск":
-            return ()
         if self.node_type == "except":
             return tuple(group["id"] for group in self.config.get("groups", ())) + ("Остальное",)
         if self.node_type == "classifier":
@@ -4829,9 +4950,6 @@ class PipelineCanvas(QGraphicsView):
         source, target = self.nodes[source_key], self.nodes[target_key]
         if source is target or target.node_type == "entry" or port not in source.outputs:
             return False
-        if source.node_type == "folder" and source.config.get("storage") == "Яндекс Диск":
-            self.validation_changed.emit("Папка Яндекс Диска завершает ветку", True)
-            return False
         if any(edge.source is source and edge.source_port == port and edge.target is target for edge in self.edges):
             return False
         edge = PipelineEdge(source, port, target)
@@ -5117,9 +5235,6 @@ class PipelineCanvas(QGraphicsView):
                 detail = f"{node.title}: {' · '.join(item for item in values if item) or 'общая'}"
             steps.append(detail)
             outgoing = [edge for edge in self.edges if edge.source is node]
-            if node.node_type == "folder" and node.config.get("storage") == "Яндекс Диск":
-                endpoints.append(detail)
-                return
             if node.node_type == "marketplace":
                 wanted = "WB" if parsed.marketplace.upper() == "WB" else "Ozon" if parsed.marketplace.lower() == "ozon" else "Не определено"
                 allowed_ports = {wanted}
@@ -5239,9 +5354,6 @@ class PipelineCanvas(QGraphicsView):
                 if moving:
                     moving[0].invalid = True
                     errors.append("Перемещение нельзя использовать в параллельной ветке")
-            if source.node_type == "folder" and source.config.get("storage") == "Яндекс Диск" and outgoing:
-                source.invalid = True
-                errors.append("Яндекс Диск должен завершать ветку")
         for node in self.nodes.values():
             if node.node_type in {"marketplace", "except", "classifier", "condition"}:
                 connected = {edge.source_port for edge in self.edges if edge.source is node}
@@ -5251,6 +5363,9 @@ class PipelineCanvas(QGraphicsView):
             if node.node_type == "folder" and not node.config.get("path"):
                 node.invalid = True
                 errors.append("У папки не задан основной путь")
+            if node.node_type == "folder" and node.config.get("storage", "Локально") != "Локально":
+                node.invalid = True
+                errors.append("Для папки требуется выбрать локальное хранилище")
             node.update()
         message = errors[0] if errors else "Схема проверена"
         self.validation_changed.emit(message, bool(errors))
@@ -5269,7 +5384,7 @@ PIPELINE_PROFILES = (
             ("review", "manual", 520, 440, {"input_path": "Ручная проверка"}),
             ("articles", "articles", 775, 175, {}),
             ("resizer", "resizer", 1000, 175, {"preset": "Параметр назначения"}),
-            ("result", "folder", 1220, 175, {"storage": "Яндекс Диск", "action": "Копировать", "path": "{result_route}", "template": "{store} {date}"}),
+            ("result", "folder", 1220, 175, {"storage": REMOVED_STORAGE, "action": "Копировать", "path": "", "legacy_path": "{result_route}", "template": "{store} {date}"}),
         ),
         "edges": (("entry", "PDF", "market"), ("market", "WB", "wb"), ("market", "Ozon", "ozon"), ("market", "Не определено", "review"), ("wb", "Далее", "articles"), ("ozon", "Далее", "articles"), ("articles", "Далее", "resizer"), ("resizer", "Далее", "result")),
     },
@@ -5285,7 +5400,7 @@ PIPELINE_PROFILES = (
             ("manual", "manual", 790, 90, {"input_path": "{manual_input}/{delivery}"}),
             ("resizer", "resizer", 790, 340, {"preset": "Параметр назначения"}),
             ("manual_result", "folder", 1050, 90, {"storage": "Локально", "action": "Копировать", "path": "{manual_ready}", "template": "{store} {date}"}),
-            ("resize_result", "folder", 1050, 340, {"storage": "Яндекс Диск", "action": "Копировать", "path": "{result_route}", "template": "{date}"}),
+            ("resize_result", "folder", 1050, 340, {"storage": REMOVED_STORAGE, "action": "Копировать", "path": "", "legacy_path": "{result_route}", "template": "{date}"}),
         ),
         "edges": (("entry", "PDF", "source"), ("source", "Далее", "articles"), ("articles", "Далее", "except"), ("except", "group-1", "manual"), ("except", "Остальное", "resizer"), ("manual", "Далее", "manual_result"), ("resizer", "Далее", "resize_result")),
     },
@@ -5297,7 +5412,7 @@ PIPELINE_PROFILES = (
             ("entry", "entry", 90, 245, {}),
             ("source", "folder", 330, 245, {"storage": "Локально", "action": "Копировать", "path": "{working}", "template": "{store} {date}"}),
             ("articles", "articles", 570, 245, {}),
-            ("result", "folder", 810, 245, {"storage": "Яндекс Диск", "action": "Копировать", "path": "{result_route}", "template": "{store} {date}"}),
+            ("result", "folder", 810, 245, {"storage": REMOVED_STORAGE, "action": "Копировать", "path": "", "legacy_path": "{result_route}", "template": "{store} {date}"}),
         ),
         "edges": (("entry", "PDF", "source"), ("source", "Далее", "articles"), ("articles", "Далее", "result")),
     },
@@ -5316,7 +5431,7 @@ PIPELINE_PROFILES = (
             ("market_review", "manual", 752, 288, {"input_path": "Ручная проверка"}),
             ("wb_folder", "folder", 992, 0, {"storage": "Локально", "action": "Копировать", "path": "{working}/WB", "template": "{store} {date}"}),
             ("ozon_folder", "folder", 992, 128, {"storage": "Локально", "action": "Копировать", "path": "{working}/Ozon", "template": "{store} {date}"}),
-            ("ozon_archive", "folder", 992, 256, {"storage": "Яндекс Диск", "action": "Копировать", "path": "/Листы подбора", "template": "{month}/{marketplace} {period} {date}"}),
+            ("ozon_archive", "folder", 992, 256, {"storage": REMOVED_STORAGE, "action": "Копировать", "path": "", "legacy_path": "/Листы подбора", "template": "{month}/{marketplace} {period} {date}"}),
             ("stickers_folder", "folder", 752, 432, {"storage": "Локально", "action": "Копировать", "path": "{working}/Кардсон", "template": "{date}/{file_name}"}),
         ),
         "edges": (
@@ -5335,7 +5450,6 @@ PIPELINE_PROFILES = (
     },
 )
 
-
 class PipelineLayoutPage(QWidget):
     NODE_LABELS = {
         "classifier": "Классификатор",
@@ -5350,10 +5464,9 @@ class PipelineLayoutPage(QWidget):
         "manual": "Ручная работа",
     }
 
-    def __init__(self, profile_store: PipelineProfileStore | None = None, parent=None, yandex_service: YandexDiskService | None = None):
+    def __init__(self, profile_store: PipelineProfileStore | None = None, parent=None):
         super().__init__(parent)
         self.profile_store = profile_store
-        self.yandex_service = yandex_service
         self.profiles = copy.deepcopy(profile_store.profiles() if profile_store else list(PIPELINE_PROFILES))
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 18)
@@ -5486,7 +5599,11 @@ class PipelineLayoutPage(QWidget):
                 for node_key, node_type, x, y, config, _locked in snapshot["nodes"]
             )
             profile["edges"] = tuple(snapshot["edges"])
-        self.profile_store.save_profiles(self.profiles)
+        try:
+            self.profile_store.save_profiles(self.profiles)
+        except ValueError as error:
+            QMessageBox.warning(self, "Макет", str(error))
+            return
         QMessageBox.information(self, "Макет", "Профили конвейера сохранены.")
 
     def _unique_profile_key(self, prefix: str) -> str:
@@ -5685,12 +5802,10 @@ class PipelineLayoutPage(QWidget):
         self.properties_layout.addStretch()
 
     def _folder_properties(self, node: PipelineNode) -> None:
-        self.properties_layout.addWidget(label("ХРАНИЛИЩЕ", "eyebrow"))
-        storage = QComboBox()
-        storage.addItems(("Локально", "Яндекс Диск"))
-        storage.setCurrentText(node.config.get("storage", "Локально"))
-        storage.currentTextChanged.connect(lambda value: self._set_node_value(node, "storage", value))
-        self.properties_layout.addWidget(storage)
+        if node.config.get("storage") == REMOVED_STORAGE:
+            legacy_path = str(node.config.get("legacy_path", "")).strip() or "не указан"
+            self.properties_layout.addWidget(label("ТРЕБУЕТ НАСТРОЙКИ", "eyebrow"))
+            self.properties_layout.addWidget(label(f"Старое облачное назначение отключено: {legacy_path}. Выберите локальную папку.", "warningText"))
         self.properties_layout.addWidget(label("ДЕЙСТВИЕ", "eyebrow"))
         action = QComboBox()
         action.addItems(("Копировать", "Переместить"))
@@ -5909,20 +6024,13 @@ class PipelineLayoutPage(QWidget):
         self._set_node_value(node, "group_by", values)
 
     def _browse_node_path(self, node: PipelineNode, key: str, field: QLineEdit) -> None:
-        is_yandex = node.node_type == "folder" and node.config.get("storage") == "Яндекс Диск"
-        if is_yandex:
-            if self.yandex_service is None or not self.yandex_service.has_token:
-                QMessageBox.warning(self, "Яндекс Диск", "Сначала добавьте и проверьте токен в настройках")
-                return
-            dialog = YandexFolderPickerDialog(self.yandex_service.client(), field.text(), self)
-            if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.selected_path():
-                return
-            selected = dialog.selected_path()
-        else:
-            selected = QFileDialog.getExistingDirectory(self, "Выберите папку", field.text())
-            if not selected:
-                return
+        selected = QFileDialog.getExistingDirectory(self, "Выберите папку", field.text())
+        if not selected:
+            return
         field.setText(selected)
+        if node.node_type == "folder":
+            node.config["storage"] = "Локально"
+            node.config.pop("legacy_path", None)
         self._set_node_value(node, key, selected)
 
     def _except_properties(self, node: PipelineNode) -> None:
@@ -6769,20 +6877,16 @@ class RexResizerSettingsWidget(QWidget):
 
 class SettingsPage(QWidget):
     settings_changed = Signal(object)
-    yandex_connection_changed = Signal(bool, str)
 
-    def __init__(self, workspace_settings: WorkspaceSettings | None = None, parent=None, yandex_service: YandexDiskService | None = None):
+    def __init__(self, workspace_settings: WorkspaceSettings | None = None, parent=None):
         super().__init__(parent)
         self.workspace_settings = workspace_settings or load_workspace_settings()
-        self.yandex_service = yandex_service or YandexDiskService()
-        self._yandex_workers = []
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 18)
         root.setSpacing(10)
         root.addWidget(label("Настройки", "pageTitle"))
         tabs = QTabWidget()
         tabs.addTab(self._classification_tab(), "Подтипы и ключевые слова")
-        tabs.addTab(self._routes_tab(), "Папки Яндекс Диска")
         tabs.addTab(self._general_tab(), "Общее")
         tabs.addTab(RexArticlesSettingsWidget(), "RexArticles")
         tabs.addTab(RexResizerSettingsWidget(), "RexResizer")
@@ -6801,105 +6905,6 @@ class SettingsPage(QWidget):
         layout.addWidget(panel, 0, Qt.AlignmentFlag.AlignTop)
         layout.addStretch()
         return page
-
-    def _routes_tab(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(16, 16, 16, 16)
-        connection_panel = QFrame()
-        connection_panel.setObjectName("softPanel")
-        connection_layout = QVBoxLayout(connection_panel)
-        connection_layout.addWidget(label("Подключение Яндекс Диска", "sectionTitle"))
-        connection_layout.addWidget(label("Вставьте OAuth-токен с правом чтения Диска. Токен хранится локально в зашифрованном .age-файле.", "muted"))
-        token_row = QHBoxLayout()
-        self.yandex_token = QLineEdit()
-        self.yandex_token.setObjectName("yandexToken")
-        self.yandex_token.setEchoMode(QLineEdit.EchoMode.Password)
-        self.yandex_token.setPlaceholderText("Токен сохранён" if self.yandex_service.has_token else "OAuth-токен")
-        token_row.addWidget(self.yandex_token, 1)
-        self.save_yandex_token = button("Проверить и сохранить", "primaryButton")
-        self.save_yandex_token.setObjectName("saveYandexToken")
-        self.save_yandex_token.clicked.connect(self._verify_and_save_yandex_token)
-        token_row.addWidget(self.save_yandex_token)
-        self.delete_yandex_token = button("Удалить токен", "dangerButton")
-        self.delete_yandex_token.setObjectName("deleteYandexToken")
-        self.delete_yandex_token.clicked.connect(self._delete_yandex_token)
-        self.delete_yandex_token.setEnabled(self.yandex_service.has_token)
-        token_row.addWidget(self.delete_yandex_token)
-        connection_layout.addLayout(token_row)
-        initial_status = self.yandex_service.credential_error or ("Токен сохранён · проверка при обращении" if self.yandex_service.has_token else "Не подключён")
-        self.yandex_status = label(initial_status, "muted")
-        self.yandex_status.setObjectName("yandexConnectionStatus")
-        connection_layout.addWidget(self.yandex_status)
-        layout.addWidget(connection_panel)
-
-        local_panel = QFrame()
-        local_panel.setObjectName("softPanel")
-        token_layout = QHBoxLayout(local_panel)
-        token_layout.addWidget(label("Локальная замена для отправки", "sectionTitle"))
-        self.local_yandex_path = QLineEdit(self.workspace_settings.local_yandex_root)
-        self.local_yandex_path.setObjectName("localYandexRoot")
-        self.local_yandex_path.setReadOnly(True)
-        token_layout.addWidget(self.local_yandex_path, 1)
-        choose_root = button("Выбрать папку", "secondaryButton")
-        choose_root.clicked.connect(self._choose_yandex_root)
-        token_layout.addWidget(choose_root)
-        token_layout.addWidget(label("Локальный режим", "connectedChip"))
-        layout.addWidget(local_panel)
-        layout.addWidget(label("Проводник уже использует API. Копирование и перемещение workflow на этом этапе по-прежнему выполняются внутри локальной папки-замены.", "muted"))
-        layout.addStretch()
-        return page
-
-    def _verify_and_save_yandex_token(self) -> None:
-        token = self.yandex_token.text().strip()
-        if not token:
-            self.yandex_status.setText("Введите OAuth-токен")
-            return
-        self.save_yandex_token.setEnabled(False)
-        self.yandex_status.setText("Проверка подключения…")
-        worker = YandexRequestWorker(lambda: self.yandex_service.verify(token))
-        worker.signals.finished.connect(lambda result, value=token, task=worker: self._yandex_verified(value, result, task))
-        worker.signals.failed.connect(lambda message, task=worker: self._yandex_verification_failed(message, task))
-        self._yandex_workers.append(worker)
-        QThreadPool.globalInstance().start(worker)
-
-    def _yandex_verified(self, token: str, _result, worker) -> None:
-        self._forget_yandex_worker(worker)
-        try:
-            self.yandex_service.save_verified(token)
-        except (ValueError, YandexCredentialError) as error:
-            self._set_yandex_status(False, str(error))
-            return
-        self.yandex_token.clear()
-        self.yandex_token.setPlaceholderText("Токен сохранён")
-        self.delete_yandex_token.setEnabled(True)
-        self._set_yandex_status(True, "Подключён")
-
-    def _yandex_verification_failed(self, message: str, worker) -> None:
-        self._forget_yandex_worker(worker)
-        self._set_yandex_status(False, message or "Ошибка подключения")
-
-    def _forget_yandex_worker(self, worker) -> None:
-        self._yandex_workers = [value for value in self._yandex_workers if value is not worker]
-        self.save_yandex_token.setEnabled(True)
-
-    def _set_yandex_status(self, connected: bool, message: str) -> None:
-        self.yandex_status.setText(message)
-        self.yandex_status.setProperty("connected", connected)
-        self.yandex_status.style().unpolish(self.yandex_status)
-        self.yandex_status.style().polish(self.yandex_status)
-        self.yandex_connection_changed.emit(connected, message)
-
-    def _delete_yandex_token(self) -> None:
-        try:
-            self.yandex_service.delete()
-        except OSError:
-            self._set_yandex_status(False, "Не удалось удалить сохранённый токен")
-            return
-        self.yandex_token.clear()
-        self.yandex_token.setPlaceholderText("OAuth-токен")
-        self.delete_yandex_token.setEnabled(False)
-        self._set_yandex_status(False, "Не подключён")
 
     def _general_tab(self) -> QWidget:
         page = QWidget()
@@ -6959,19 +6964,10 @@ class SettingsPage(QWidget):
         selected = QFileDialog.getExistingDirectory(self, "Выберите рабочую папку", self.workspace_settings.working_parent)
         if not selected:
             return
-        self.workspace_settings = WorkspaceSettings(selected, self.workspace_settings.local_yandex_root)
+        self.workspace_settings = WorkspaceSettings(selected)
         save_workspace_settings(self.workspace_settings)
         self.working_parent_path.setText(selected)
         self.working_folder_path.setText(str(self.workspace_settings.working_root))
-        self.settings_changed.emit(self.workspace_settings)
-
-    def _choose_yandex_root(self) -> None:
-        selected = QFileDialog.getExistingDirectory(self, "Выберите локальную замену Яндекс Диска", self.workspace_settings.local_yandex_root)
-        if not selected:
-            return
-        self.workspace_settings = WorkspaceSettings(self.workspace_settings.working_parent, selected)
-        save_workspace_settings(self.workspace_settings)
-        self.local_yandex_path.setText(selected)
         self.settings_changed.emit(self.workspace_settings)
 
 class NavigationButton(QPushButton):
@@ -7077,27 +7073,8 @@ class Sidebar(QFrame):
             layout.addWidget(nav)
         self.buttons[0].setChecked(True)
         layout.addStretch()
-        cloud = QFrame()
-        cloud.setObjectName("cloudStatus")
-        cloud_layout = QVBoxLayout(cloud)
-        cloud_layout.setContentsMargins(11, 10, 11, 10)
-        cloud_top = QHBoxLayout()
-        self.cloud_dot = StatusDot()
-        cloud_top.addWidget(self.cloud_dot)
-        self.cloud_title = label("Яндекс Диск не подключён", "cloudTitle")
-        cloud_top.addWidget(self.cloud_title, 1)
-        cloud_layout.addLayout(cloud_top)
-        self.cloud_detail = label("Добавьте токен в настройках", "muted")
-        cloud_layout.addWidget(self.cloud_detail)
-        layout.addWidget(cloud)
-        self.cloud_status = cloud
         self._animation = None
         self.set_expanded(False, animate=False)
-
-    def set_yandex_status(self, connected: bool, message: str) -> None:
-        self.cloud_dot.setVisible(connected)
-        self.cloud_title.setText("Яндекс Диск подключён" if connected else "Яндекс Диск не подключён")
-        self.cloud_detail.setText(message)
 
     def set_expanded(self, expanded: bool, *, animate: bool = True) -> None:
         self._expanded = False
@@ -7110,13 +7087,12 @@ class Sidebar(QFrame):
         # Captions keep their height while collapsed so navigation icons never jump.
         self.work_caption.setText("РАБОТА" if visible else "")
         self.system_caption.setText("СИСТЕМА" if visible else "")
-        self.cloud_status.setVisible(visible)
         for nav in self.buttons:
             nav.set_expanded(visible)
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, workflow_repository: WorkflowRepository | None = None, workspace_settings: WorkspaceSettings | None = None, profile_store: PipelineProfileStore | None = None, mug_preset_store: MugLayoutPresetStore | None = None, yandex_service: YandexDiskService | None = None, mug_preferences_store: MugLayoutPreferencesStore | None = None):
+    def __init__(self, workflow_repository: WorkflowRepository | None = None, workspace_settings: WorkspaceSettings | None = None, profile_store: PipelineProfileStore | None = None, mug_preset_store: MugLayoutPresetStore | None = None, mug_preferences_store: MugLayoutPreferencesStore | None = None):
         super().__init__()
         self.setWindowTitle("Rex Workspace")
         self.resize(1488, 948)
@@ -7130,20 +7106,20 @@ class MainWindow(QMainWindow):
         layout.setSpacing(0)
         self.sidebar = Sidebar()
         self.ingestion = PdfIngestionService(parent=self)
+        self.cleanup_warnings = cleanup_removed_yandex_state() if workspace_settings is None else ()
         self.workspace_settings = workspace_settings or load_workspace_settings()
         self.profile_store = profile_store or PipelineProfileStore(defaults=PIPELINE_PROFILES)
         self.workflow_repository = workflow_repository or WorkflowRepository(WORKFLOW_DATABASE_FILE)
         self.workflow = WorkflowCoordinator(self.workflow_repository, self.profile_store, self.workspace_settings)
-        self.yandex_service = yandex_service or YandexDiskService()
         self.pages = QStackedWidget()
-        self.pages.addWidget(SuppliesPage(self.ingestion, self.workflow, self.profile_store, yandex_service=self.yandex_service))
+        self.pages.addWidget(SuppliesPage(self.ingestion, self.workflow, self.profile_store))
         self.pages.addWidget(ArticlesPage(self.ingestion, self.workflow))
         self.pages.addWidget(ResizerPage(self.workflow))
-        self.pages.addWidget(FinalProcessingPage(self.workflow, yandex_service=self.yandex_service))
+        self.pages.addWidget(FinalProcessingPage(self.workflow))
         self.pages.addWidget(MugLayoutPage(mug_preset_store, preferences_store=mug_preferences_store))
         self.pages.addWidget(HistoryPage(self.workflow))
-        self.pages.addWidget(PipelineLayoutPage(self.profile_store, yandex_service=self.yandex_service))
-        self.pages.addWidget(SettingsPage(self.workspace_settings, yandex_service=self.yandex_service))
+        self.pages.addWidget(PipelineLayoutPage(self.profile_store))
+        self.pages.addWidget(SettingsPage(self.workspace_settings))
         self.articles_page = self.pages.widget(1)
         self.resizer_page = self.pages.widget(2)
         self.mug_layout_page = self.pages.widget(4)
@@ -7154,11 +7130,6 @@ class MainWindow(QMainWindow):
         self.sidebar.page_selected.connect(self.pages.setCurrentIndex)
         self.pages.currentChanged.connect(self._refresh_page)
         self.settings_page.settings_changed.connect(self._workspace_settings_changed)
-        self.settings_page.yandex_connection_changed.connect(self.sidebar.set_yandex_status)
-        if self.yandex_service.has_token:
-            self.sidebar.set_yandex_status(False, "Токен сохранён · проверка при обращении")
-        elif self.yandex_service.credential_error:
-            self.sidebar.set_yandex_status(False, self.yandex_service.credential_error)
         layout.addWidget(self.sidebar)
         layout.addWidget(self.pages, 1)
 
@@ -7230,12 +7201,12 @@ class MainWindow(QMainWindow):
     def open_rexarticles_settings(self) -> None:
         self.pages.setCurrentIndex(7)
         self.sidebar.buttons[7].setChecked(True)
-        self.settings_page.tabs.setCurrentIndex(3)
+        self.settings_page.tabs.setCurrentIndex(2)
 
     def open_rexresizer_settings(self) -> None:
         self.pages.setCurrentIndex(7)
         self.sidebar.buttons[7].setChecked(True)
-        self.settings_page.tabs.setCurrentIndex(4)
+        self.settings_page.tabs.setCurrentIndex(3)
 
 
 def create_application(argv=None) -> QApplication:

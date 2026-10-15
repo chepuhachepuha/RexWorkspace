@@ -221,6 +221,45 @@ def _placement_overhang(placement: Placement, preset: CanvasPreset) -> int:
     return max(0, -left) + max(0, -top) + max(0, right - preset.width_px) + max(0, bottom - preset.height_px)
 
 
+def _sheet_capacity(preset: CanvasPreset) -> int | None:
+    dimensions = sorted((round(preset.width_cm, 2), round(preset.height_cm, 2)))
+    return 4 if dimensions == [29.7, 42.0] else None
+
+
+def _common_centered_position(
+    target: int,
+    ranges: tuple[tuple[int, int], ...],
+) -> int | None:
+    minimum = max(value[0] for value in ranges)
+    maximum = min(value[1] for value in ranges)
+    if minimum > maximum:
+        return None
+    return max(minimum, min(target, maximum))
+
+
+def _special_pair_axis_position(
+    placements: tuple[Placement, ...],
+    preset: CanvasPreset,
+    margins: CanvasMargins,
+) -> int | None:
+    if not _is_opposite_edges_pair(placements, preset):
+        return None
+    safe_left, safe_top, safe_right, safe_bottom = margins.content_rect(preset)
+    bboxes = tuple(oriented_bbox(value.item.content_bbox, value.rotation) for value in placements)
+    assert all(value is not None for value in bboxes)
+    if preset.height_px > preset.width_px:
+        frame_height = placements[0].frame_size[1]
+        return _common_centered_position(
+            round((preset.height_px - frame_height) / 2),
+            tuple((safe_top - value[1], safe_bottom - value[3]) for value in bboxes),
+        )
+    frame_width = placements[0].frame_size[0]
+    return _common_centered_position(
+        round((preset.width_px - frame_width) / 2),
+        tuple((safe_left - value[0], safe_right - value[2]) for value in bboxes),
+    )
+
+
 def _candidate_placements(
     item: PrintItem,
     existing: tuple[Placement, ...],
@@ -250,7 +289,10 @@ def _candidate_placements(
                 placement = Placement(item, x, y, rotation)
                 if not _orientation_mix_allowed(existing, placement, preset):
                     continue
-                if not _sheet_spacing_allowed(existing + (placement,), preset, gap_px):
+                combined = existing + (placement,)
+                if not _sheet_spacing_allowed(combined, preset, gap_px):
+                    continue
+                if _is_opposite_edges_pair(combined, preset) and _special_pair_axis_position(combined, preset, margins) is None:
                     continue
                 visible = placement.visible_bbox
                 if visible[0] < safe_left or visible[1] < safe_top or visible[2] > safe_right or visible[3] > safe_bottom:
@@ -289,12 +331,12 @@ def _state_score(sheets: tuple[tuple[Placement, ...], ...], preset: CanvasPreset
     return len(sheets), -sum(value * value for value in counts), rotations, overhang, position, _state_key(sheets)
 
 
-def _center_sheet_on_vertical_axis(
+def _align_sheet_on_canvas_axes(
     sheet: LayoutSheet,
     preset: CanvasPreset,
     margins: CanvasMargins,
 ) -> LayoutSheet:
-    """Align a sheet horizontally without moving visible pixels outside margins."""
+    """Align frames on canvas axes without moving visible pixels outside margins."""
     if not sheet.placements:
         return sheet
     if len(sheet.placements) == 1 and sheet.placements[0].rotation == 90:
@@ -315,6 +357,10 @@ def _center_sheet_on_vertical_axis(
         left = replace(left, x=max(left_min, min(0, left_max)))
         right = replace(right, x=max(right_min, min(preset.width_px - frame_width, right_max)))
         if not _overlap(left, right, 0):
+            centered_y = _special_pair_axis_position((left, right), preset, margins)
+            if centered_y is not None:
+                left = replace(left, y=centered_y)
+                right = replace(right, y=centered_y)
             return LayoutSheet((left, right))
     landscape = preset.width_px > preset.height_px
     if len(sheet.placements) == 2 and landscape and all(value.rotation == 0 for value in sheet.placements):
@@ -329,7 +375,11 @@ def _center_sheet_on_vertical_axis(
         top = replace(top, y=max(top_min, min(0, top_max)))
         bottom = replace(bottom, y=max(bottom_min, min(preset.height_px - frame_height, bottom_max)))
         if not _overlap(top, bottom, 0):
-            sheet = LayoutSheet((top, bottom))
+            centered_x = _special_pair_axis_position((top, bottom), preset, margins)
+            if centered_x is not None:
+                top = replace(top, x=centered_x)
+                bottom = replace(bottom, x=centered_x)
+            return LayoutSheet((top, bottom))
     frame_left = min(placement.frame_rect[0] for placement in sheet.placements)
     frame_right = max(placement.frame_rect[2] for placement in sheet.placements)
     desired_shift = round((preset.width_px - frame_left - frame_right) / 2)
@@ -383,11 +433,14 @@ def pack_prints(
         (item for item in placeable if item.path.casefold() not in forced_solo_keys),
         key=restrictiveness,
     )
+    sheet_capacity = _sheet_capacity(preset)
     states: list[tuple[tuple[Placement, ...], ...]] = [()]
     for item in ordered:
         expanded: list[tuple[tuple[Placement, ...], ...]] = []
         for state in states:
             for sheet_index, sheet in enumerate(state):
+                if sheet_capacity is not None and len(sheet) >= sheet_capacity:
+                    continue
                 for placement in _candidate_placements(item, sheet, preset, margins, gap_px):
                     sheets = list(state)
                     sheets[sheet_index] = sheet + (placement,)
@@ -414,7 +467,7 @@ def pack_prints(
         for item in sorted(solo, key=lambda value: value.path.casefold())
     )
     sheets = tuple(
-        _center_sheet_on_vertical_axis(sheet, preset, margins)
+        _align_sheet_on_canvas_axes(sheet, preset, margins)
         for sheet in regular_sheets + solo_sheets
     )
     return LayoutResult(preset, sheets, tuple(invalid), margins, gap_mm)
