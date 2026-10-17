@@ -51,6 +51,7 @@ class ExecutionPlan:
     final_actions: list[PlannedAction] = field(default_factory=list)
     requires_articles: bool = False
     requires_resizer: bool = False
+    requires_mug_layout: bool = False
     manual_inputs: tuple[str, ...] = ()
     manual_sources: dict[str, str] = field(default_factory=dict)
     visited_nodes: tuple[str, ...] = ()
@@ -64,6 +65,7 @@ class ExecutionPlan:
             "final_actions": [asdict(item) for item in self.final_actions],
             "requires_articles": self.requires_articles,
             "requires_resizer": self.requires_resizer,
+            "requires_mug_layout": self.requires_mug_layout,
             "manual_inputs": list(self.manual_inputs),
             "manual_sources": dict(self.manual_sources),
             "visited_nodes": list(self.visited_nodes),
@@ -79,6 +81,7 @@ class ExecutionPlan:
             final_actions=[PlannedAction(**item) for item in value.get("final_actions", ())],
             requires_articles=bool(value.get("requires_articles")),
             requires_resizer=bool(value.get("requires_resizer")),
+            requires_mug_layout=bool(value.get("requires_mug_layout")),
             manual_inputs=tuple(value.get("manual_inputs", ())),
             manual_sources=dict(value.get("manual_sources", {})),
             visited_nodes=tuple(value.get("visited_nodes", ())),
@@ -102,6 +105,20 @@ def render_template(value: str, context: dict) -> tuple[str, list[str]]:
         return str(resolved)
 
     return re.sub(r"\{([a-zA-Z0-9_]+)\}", replace, str(value or "")), unresolved
+
+
+def folder_base_path(config: dict) -> str:
+    """Return the active folder base while preserving legacy path-only configs."""
+    mode = str(config.get("path_mode", ""))
+    path = str(config.get("path", ""))
+    if mode == "working":
+        working_path = str(config.get("working_path", ""))
+        if working_path.startswith("{working}"):
+            return working_path
+        return path if path.startswith("{working}") else "{working}"
+    if mode == "custom":
+        return path or str(config.get("custom_path", ""))
+    return path
 
 
 def evaluate_rule_group(group: dict, context: dict) -> bool:
@@ -201,7 +218,7 @@ class PipelineExecutor:
             if expected - connected:
                 result.errors.append(f"Не все выходы узла {node_key} подключены")
             if node_type == "folder":
-                if not str(config.get("path", "")).strip():
+                if not folder_base_path(config).strip():
                     result.errors.append(f"У папки {node_key} не задан основной путь")
                 if config.get("storage", "Локально") != "Локально":
                     result.errors.append(f"У папки {node_key} требуется выбрать локальное хранилище")
@@ -218,7 +235,7 @@ class PipelineExecutor:
         visited_edges: list[tuple[str, str, str]] = []
 
         def rendered_path(config: dict) -> str:
-            base, missing_base = render_template(str(config.get("path", "")), current_context)
+            base, missing_base = render_template(folder_base_path(config), current_context)
             template_value = config.get("template_segments", config.get("template", ""))
             if isinstance(template_value, (list, tuple)):
                 template_value = "".join(
@@ -258,6 +275,10 @@ class PipelineExecutor:
             elif node_type == "resizer":
                 result.requires_resizer = True
                 artifact_kind = "resized"
+            elif node_type == "mug_layout":
+                result.requires_mug_layout = True
+                artifact_kind = "mug_layout"
+                artifact_source = node_key
             elif node_type == "manual":
                 manual_path, missing = render_template(str(config.get("input_path", "")), current_context)
                 path_value = Path(manual_path).expanduser()
@@ -306,6 +327,8 @@ class PipelineExecutor:
             elif node_type in {"classifier", "condition"}:
                 key = "categories" if node_type == "classifier" else "groups"
                 matched = [item for item in config.get(key, ()) if evaluate_rule_group(item, current_context)]
+                if config.get("match_mode") == "first":
+                    matched = matched[:1]
                 allowed = {item.get("id") for item in matched} or {"Не определено" if node_type == "classifier" else "Остальное"}
                 if node_type == "classifier":
                     current_context = {**current_context, "category": ", ".join(str(item.get("name", "")) for item in matched)}
@@ -326,6 +349,10 @@ class PipelineExecutor:
         routed_manual_nodes = {action.source_node for action in result.final_actions if action.artifact_kind == "manual_layout"}
         for node_key in result.manual_sources.keys() - routed_manual_nodes:
             result.errors.append(f"Узел ручной работы {node_key} не имеет конечного назначения")
+        if result.requires_mug_layout and not any(
+            action.artifact_kind == "mug_layout" for action in result.final_actions
+        ):
+            result.errors.append("Узел автораскладки кружек не имеет конечного назначения")
         result.visited_nodes = tuple(dict.fromkeys(visited_nodes))
         result.visited_edges = tuple(dict.fromkeys(visited_edges))
         result.warnings = list(dict.fromkeys(result.warnings))

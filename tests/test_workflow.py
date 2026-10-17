@@ -118,6 +118,67 @@ class PipelineProfileStoreTests(unittest.TestCase):
             self.assertEqual([item["key"] for item in restored.profiles()], ["manual"])
             self.assertIn("New Store · OZON", restored.profiles()[0]["assignments"])
 
+    def test_new_builtin_profiles_are_added_without_replacing_user_profiles(self):
+        from rex_workspace.pipeline_profiles import PipelineProfileStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profiles.json"
+            path.write_text(json.dumps({
+                "profiles": [{"key": "mine", "title": "Мой профиль", "nodes": [], "edges": []}],
+                "assignments": {},
+            }, ensure_ascii=False), encoding="utf-8")
+            builtins = (
+                {"key": "rules-resize", "title": "Resize", "builtin_revision": 1, "nodes": [], "edges": []},
+            )
+
+            store = PipelineProfileStore(path, builtins)
+
+            self.assertEqual([item["key"] for item in store.profiles()], ["mine", "rules-resize"])
+            self.assertEqual(store.profiles()[0]["title"], "Мой профиль")
+
+    def test_new_builtin_revision_updates_only_builtin_profile(self):
+        from rex_workspace.pipeline_profiles import PipelineProfileStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profiles.json"
+            path.write_text(json.dumps({
+                "profiles": [
+                    {"key": "rules-resize", "title": "Старый", "builtin_revision": 1, "assignments": ["Store · WB"], "nodes": [], "edges": []},
+                    {"key": "mine", "title": "Мой", "nodes": [["entry", "entry", 0, 0, {}]], "edges": []},
+                ],
+                "assignments": {},
+            }, ensure_ascii=False), encoding="utf-8")
+            builtins = ({
+                "key": "rules-resize", "title": "Новый", "builtin_revision": 2,
+                "assignments": (), "nodes": (("entry", "entry", 0, 0, {}),), "edges": (),
+            },)
+
+            profiles = PipelineProfileStore(path, builtins).profiles()
+
+            self.assertEqual(profiles[0]["title"], "Новый")
+            self.assertEqual(profiles[0]["assignments"], ["Store · WB"])
+            self.assertEqual(profiles[1]["title"], "Мой")
+
+    def test_generated_builtin_assignment_labels_are_removed(self):
+        from rex_workspace.pipeline_profiles import PipelineProfileStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profiles.json"
+            path.write_text(json.dumps({
+                "profiles": [{
+                    "key": "rules-resize",
+                    "title": "Resize",
+                    "assignments": ["Магазины с Resize · WB/Ozon", "Моё назначение"],
+                    "nodes": [],
+                    "edges": [],
+                }],
+                "assignments": {},
+            }, ensure_ascii=False), encoding="utf-8")
+
+            profile = PipelineProfileStore(path).profiles()[0]
+
+            self.assertEqual(profile["assignments"], ["Моё назначение"])
+
     def test_legacy_cloud_folder_is_migrated_once(self):
         from rex_workspace.pipeline_profiles import PipelineProfileStore, REMOVED_STORAGE
 
@@ -138,6 +199,69 @@ class PipelineProfileStoreTests(unittest.TestCase):
 
 
 class PipelineExecutorTests(unittest.TestCase):
+    def test_folder_path_modes_resolve_working_and_custom_bases(self):
+        from rex_workspace.pipeline_engine import PipelineExecutor
+
+        def plan(config):
+            profile = {
+                "nodes": (
+                    ("entry", "entry", 0, 0, {}),
+                    ("folder", "folder", 0, 0, config),
+                ),
+                "edges": (("entry", "PDF", "folder"),),
+            }
+            return PipelineExecutor().plan(profile, {"working": "/common/Найденные_принты_все"})
+
+        working = plan({
+            "storage": "Локально", "action": "Копировать", "path_mode": "working",
+            "path": "/ignored", "working_path": "{working}", "template_segments": [],
+        })
+        custom = plan({
+            "storage": "Локально", "action": "Копировать", "path_mode": "custom",
+            "path": "/alternative", "template_segments": [],
+        })
+        legacy_working = plan({
+            "storage": "Локально", "action": "Копировать", "path": "{working}/WB",
+            "template_segments": [],
+        })
+
+        self.assertEqual(working.pdf_actions[0].path, "/common/Найденные_принты_все")
+        self.assertEqual(custom.pdf_actions[0].path, "/alternative")
+        self.assertEqual(legacy_working.pdf_actions[0].path, "/common/Найденные_принты_все/WB")
+
+    def test_classifier_can_stop_after_first_matching_category(self):
+        from rex_workspace.pipeline_engine import PipelineExecutor
+
+        profile = {
+            "nodes": (
+                ("entry", "entry", 0, 0, {}),
+                ("classifier", "classifier", 0, 0, {
+                    "match_mode": "first",
+                    "categories": (
+                        {"id": "stickers", "name": "Стикеры", "mode": "any", "rules": (
+                            {"field": "file_name", "operator": "contains", "value": "стики"},
+                        )},
+                        {"id": "orders", "name": "Поставка", "mode": "all", "rules": (
+                            {"field": "page_format", "operator": "equals", "value": "A4"},
+                        )},
+                    ),
+                }),
+                ("stickers", "folder", 0, 0, {"storage": "Локально", "action": "Копировать", "path": "/Кардсон"}),
+                ("orders", "folder", 0, 0, {"storage": "Локально", "action": "Копировать", "path": "/WB"}),
+                ("review", "folder", 0, 0, {"storage": "Локально", "action": "Копировать", "path": "/Проверка"}),
+            ),
+            "edges": (
+                ("entry", "PDF", "classifier"),
+                ("classifier", "stickers", "stickers"),
+                ("classifier", "orders", "orders"),
+                ("classifier", "Не определено", "review"),
+            ),
+        }
+
+        plan = PipelineExecutor().plan(profile, {"file_name": "Кружки стики.pdf", "page_format": "A4"})
+
+        self.assertEqual([action.path for action in plan.pdf_actions], ["/Кардсон"])
+
     def test_plan_separates_pdf_and_final_actions_around_tools(self):
         from rex_workspace.pipeline_engine import PipelineExecutor
 
@@ -356,6 +480,16 @@ class RexArticlesCollectionTests(unittest.TestCase):
             copied = collect_found_prints(result, destination)
 
             self.assertEqual(copied, [str(destination / "A.png")])
+            self.assertEqual(collect_found_prints(result, destination), copied)
+            other_source = root / "other" / "A.png"
+            other_source.parent.mkdir()
+            other_source.write_bytes(b"different")
+            conflict = DeliverySearchResult(
+                "supply.pdf", "Store", "WB",
+                (ArticleSearchResult("A", "M", "", "Найден", str(other_source), (str(other_source),)),),
+            )
+            with self.assertRaisesRegex(FileExistsError, "другой файл"):
+                collect_found_prints(conflict, destination)
             missing = DeliverySearchResult(
                 "supply.pdf", "Store", "WB",
                 (ArticleSearchResult("B", "M", "", "Не найден"),),
@@ -365,6 +499,40 @@ class RexArticlesCollectionTests(unittest.TestCase):
 
 
 class WorkflowCoordinatorTests(unittest.TestCase):
+    def test_pdf_only_profile_completes_without_rexarticles(self):
+        from rex_workspace.parsing import ParsedDelivery
+        from rex_workspace.pipeline_profiles import PipelineProfileStore
+        from rex_workspace.workflow import WorkflowRepository, WorkflowStage
+        from rex_workspace.workflow_service import WorkflowCoordinator
+        from rex_workspace.workspace_settings import WorkspaceSettings
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "Шульпинчик.pdf"
+            source.write_bytes(b"pdf")
+            destination = root / "Стороннее" / "Шульпинчик"
+            profile = {
+                "key": "external", "title": "Стороннее",
+                "nodes": (
+                    ("entry", "entry", 0, 0, {"allow_without_articles": True}),
+                    ("folder", "folder", 0, 0, {"storage": "Локально", "action": "Копировать", "path": str(destination)}),
+                ),
+                "edges": (("entry", "PDF", "folder"),),
+            }
+            repository = WorkflowRepository(root / "workflow.db")
+            coordinator = WorkflowCoordinator(
+                repository,
+                PipelineProfileStore(root / "profiles.json", (profile,)),
+                WorkspaceSettings(str(root)),
+            )
+            job = coordinator.create_job(ParsedDelivery(str(source), "WB", "Шульпинчик", (), "Готово"), profile)
+
+            self.assertEqual(job.status, "Готово")
+            completed = coordinator.confirm_pdf(job.job_id)
+
+            self.assertEqual(completed.stage, WorkflowStage.COMPLETED)
+            self.assertTrue((destination / source.name).is_file())
+
     def test_job_advances_through_manual_checkpoints_and_persists_outputs(self):
         from rex_workspace.pipeline_profiles import PipelineProfileStore
         from rex_workspace.parsing import ParsedArticle, ParsedDelivery
@@ -375,7 +543,7 @@ class WorkflowCoordinatorTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            pdf = root / "source.pdf"
+            pdf = root / "Kristabell утро 25.09.pdf"
             pdf.write_bytes(b"pdf")
             print_file = root / "library" / "A.png"
             print_file.parent.mkdir()
@@ -422,10 +590,17 @@ class WorkflowCoordinatorTests(unittest.TestCase):
 
             restored = repository.get_job(job.job_id)
             self.assertEqual(restored.stage, WorkflowStage.COMPLETED)
-            self.assertEqual(Path(restored.print_folder).parent.name, restored.job_id)
+            self.assertEqual(Path(restored.print_folder), settings.working_root / "Kristabell утро 25.09")
+            self.assertFalse((settings.working_root / "jobs").exists())
             self.assertEqual(set(restored.confirmations), {"pdf", "articles", "final"})
             self.assertTrue((root / "prints" / "Store").is_dir())
             self.assertTrue((root / "layouts" / "Store" / "layout.pdf").is_file())
+
+    def test_delivery_folder_name_replaces_only_invalid_path_characters(self):
+        from rex_workspace.workflow_service import _safe_name
+
+        self.assertEqual(_safe_name('Kristabell: утро/25.09?'), "Kristabell_ утро_25.09_")
+        self.assertEqual(_safe_name('  .  '), "Поставка")
 
     def test_resizer_stage_only_exists_when_profile_contains_resizer(self):
         from rex_workspace.pipeline_profiles import PipelineProfileStore
@@ -457,6 +632,59 @@ class WorkflowCoordinatorTests(unittest.TestCase):
             coordinator.complete_articles(job.job_id, DeliverySearchResult(str(pdf), "Store", "WB", (ArticleSearchResult("A", "M", "", "Найден", str(image), (str(image),)),)))
 
             self.assertEqual(repository.get_job(job.job_id).stage, WorkflowStage.RESIZER_REVIEW)
+
+    def test_mug_layout_is_a_persisted_checkpoint_and_its_png_continues_to_final_route(self):
+        from rex_workspace.pipeline_profiles import PipelineProfileStore
+        from rex_workspace.parsing import ParsedArticle, ParsedDelivery
+        from rex_workspace.rexarticles_engine import ArticleSearchResult, DeliverySearchResult
+        from rex_workspace.workflow import WorkflowRepository, WorkflowStage
+        from rex_workspace.workflow_service import WorkflowCoordinator
+        from rex_workspace.workspace_settings import WorkspaceSettings
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf = root / "Кружки лист.pdf"
+            pdf.write_bytes(b"pdf")
+            image = root / "A.png"
+            image.write_bytes(b"image")
+            profile = {
+                "key": "mugs", "title": "Кружки", "nodes": (
+                    ("entry", "entry", 0, 0, {}),
+                    ("pdf", "folder", 0, 0, {"storage": "Локально", "action": "Копировать", "path": str(root / "pdf")}),
+                    ("articles", "articles", 0, 0, {}),
+                    ("mugs", "mug_layout", 0, 0, {}),
+                    ("result", "folder", 0, 0, {"storage": "Локально", "action": "Копировать", "path": str(root / "ready")}),
+                ), "edges": (
+                    ("entry", "PDF", "pdf"), ("pdf", "Далее", "articles"),
+                    ("articles", "Далее", "mugs"), ("mugs", "Далее", "result"),
+                ),
+            }
+            repository = WorkflowRepository(root / "workflow.db")
+            coordinator = WorkflowCoordinator(
+                repository, PipelineProfileStore(root / "profiles.json", (profile,)),
+                WorkspaceSettings(str(root / "work")),
+            )
+            parsed = ParsedDelivery(str(pdf), "WB", "Store", (ParsedArticle("A", "M", ""),), "Готово")
+            job = coordinator.create_job(parsed, profile)
+            coordinator.confirm_pdf(job.job_id)
+            search = DeliverySearchResult(
+                str(pdf), "Store", "WB",
+                (ArticleSearchResult("A", "M", "", "Найден", str(image), (str(image),)),),
+            )
+            coordinator.complete_articles(job.job_id, search)
+
+            self.assertEqual(repository.get_job(job.job_id).stage, WorkflowStage.MUG_LAYOUT_REVIEW)
+            export = coordinator.mug_layout_output(job.job_id)
+            export.mkdir(parents=True)
+            (export / "layout.png").write_bytes(b"png")
+            coordinator.complete_mug_layout(job.job_id, export)
+            self.assertEqual(repository.get_job(job.job_id).stage, WorkflowStage.FINAL_REVIEW)
+            coordinator.confirm_final(job.job_id)
+
+            restored = repository.get_job(job.job_id)
+            self.assertEqual(restored.stage, WorkflowStage.COMPLETED)
+            self.assertEqual(restored.mug_layout_folder, str(export))
+            self.assertTrue((root / "ready" / "layout.png").is_file())
 
     def test_register_unknown_store_persists_rexarticles_and_profile_assignment(self):
         from rex_workspace.pipeline_profiles import PipelineProfileStore
@@ -910,6 +1138,41 @@ class WorkflowUiTests(unittest.TestCase):
                 supplies = window.pages.widget(0)
                 self.assertEqual(len(supplies.items), 1)
                 self.assertEqual(supplies.items[0].workflow_id, job.job_id)
+            finally:
+                window.close()
+
+    def test_main_window_loads_final_review_queue_from_repository(self):
+        from rex_workspace.app import MainWindow, PIPELINE_PROFILES, create_application
+        from rex_workspace.pipeline_engine import ExecutionPlan, PlannedAction
+        from rex_workspace.pipeline_profiles import PipelineProfileStore
+        from rex_workspace.workflow import WorkflowJob, WorkflowRepository, WorkflowStage
+        from rex_workspace.workspace_settings import WorkspaceSettings
+
+        create_application([])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prints = root / "Никита озон сорт лист 16.10"
+            prints.mkdir()
+            repository = WorkflowRepository(root / "workflow.db")
+            profile = dict(PIPELINE_PROFILES[0])
+            job = WorkflowJob.create(str(root / "supply.pdf"), "Ozon", "Никита", (), profile["key"], profile)
+            job.stage = WorkflowStage.FINAL_REVIEW
+            job.print_folder = str(prints)
+            job.execution_plan = ExecutionPlan(final_actions=[
+                PlannedAction("final", "prints", "Локально", "Копировать", str(root / "ready"), "ready"),
+            ]).to_dict()
+            repository.save_job(job)
+
+            window = MainWindow(
+                workflow_repository=repository,
+                workspace_settings=WorkspaceSettings(str(root)),
+                profile_store=PipelineProfileStore(root / "profiles.json", PIPELINE_PROFILES),
+            )
+            try:
+                final_page = window.pages.widget(3)
+                self.assertEqual(len(final_page.items), 1)
+                self.assertEqual(final_page.items[0].workflow_id, job.job_id)
+                self.assertEqual(final_page.items[0].source_path, str(prints))
             finally:
                 window.close()
 

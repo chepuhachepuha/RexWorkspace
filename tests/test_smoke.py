@@ -28,10 +28,12 @@ from rex_workspace.app import (
     RoutePreviewDialog,
     collect_pdf_paths,
     create_application,
+    describe_articles_next_step,
     evaluate_pipeline_rule,
     pipeline_period,
     render_pipeline_segments,
 )
+from rex_workspace.pipeline_engine import ExecutionPlan, PlannedAction
 from rex_workspace.mug_layout_engine import CanvasPreset, LayoutSheet, Placement, PrintItem, analyze_prints, pack_prints
 from rex_workspace.mug_layout_settings import MugLayoutPreferences, MugLayoutPreferencesStore, MugLayoutPresetStore
 from rex_workspace import data as workspace_data
@@ -443,7 +445,27 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertIn("⚙  Настройки", buttons)
         self.assertFalse(any("Рабочий стол" in text for text in buttons))
         self.assertFalse(any("Перетащите PDF" in widget.text() for widget in articles.findChildren(QLabel)))
-        self.assertEqual(articles.tree.columnCount(), 5)
+        self.assertEqual(articles.tree.columnCount(), 6)
+        self.assertEqual(
+            [articles.tree.headerItem().text(index) for index in range(articles.tree.columnCount())],
+            ["Поставка / Артикул", "Магазин / Размер", "Папка", "Далее", "Прогресс", "Действия"],
+        )
+
+    def test_rexarticles_next_step_uses_saved_execution_plan(self):
+        manual = ExecutionPlan(manual_inputs=("/layouts/Store 16.10",))
+        final = ExecutionPlan(final_actions=[
+            PlannedAction("final", "prints", "Локально", "Копировать", "/ready/Store 16.10", "ready")
+        ])
+        multiple = ExecutionPlan(final_actions=[
+            PlannedAction("final", "prints", "Локально", "Копировать", "/ready/one", "one"),
+            PlannedAction("final", "prints", "Локально", "Копировать", "/archive/two", "two"),
+        ])
+        self.assertEqual(describe_articles_next_step(ExecutionPlan(requires_mug_layout=True))[0], "Автораскладка кружек")
+        self.assertEqual(describe_articles_next_step(ExecutionPlan(requires_resizer=True))[0], "RexResizer")
+        self.assertEqual(describe_articles_next_step(manual), ("Ручная · Store 16.10", "/layouts/Store 16.10"))
+        self.assertEqual(describe_articles_next_step(final), ("Папка · Store 16.10", "/ready/Store 16.10"))
+        self.assertEqual(describe_articles_next_step(multiple)[0], "2 папок")
+        self.assertEqual(describe_articles_next_step(ExecutionPlan(errors=["Некорректный профиль"]))[0], "Требует настройки")
 
     def test_rexresizer_uses_articles_toolbar_without_output_path(self):
         resizer = self.window.pages.widget(2)
@@ -477,6 +499,52 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertLess(after[1], before[1])
         self.assertEqual(after[:1] + after[2:], before[:1] + before[2:])
 
+    def test_rexresizer_workflow_folders_show_supply_names_without_changing_paths(self):
+        from rex_workspace.workflow import WorkflowJob, WorkflowStage
+
+        resizer = self.window.pages.widget(2)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            current_folder = root / "Никита озон сорт лист 16.10"
+            legacy_folder = root / "jobs" / "legacy-id" / "Принты"
+            manual_folder = root / "Ручная папка"
+            for folder, file_name in (
+                (current_folder, "current.png"),
+                (legacy_folder, "legacy.png"),
+                (manual_folder, "manual.png"),
+            ):
+                folder.mkdir(parents=True)
+                Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(folder / file_name)
+
+            current = WorkflowJob.create(
+                str(root / "Никита озон сорт лист 16.10.pdf"), "Ozon", "Никита", (), "default", {},
+            )
+            current.stage = WorkflowStage.RESIZER_REVIEW
+            current.print_folder = str(current_folder)
+            legacy = WorkflowJob.create(str(root / "Поставка 2.pdf"), "WB", "Store", (), "default", {})
+            legacy.stage = WorkflowStage.RESIZER_REVIEW
+            legacy.print_folder = str(legacy_folder)
+            self.window.workflow_repository.save_job(current)
+            self.window.workflow_repository.save_job(legacy)
+
+            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
+                resizer.refresh_workflow_jobs()
+
+            current_scope = ("folder", str(current_folder.resolve()))
+            legacy_scope = ("folder", str(legacy_folder.resolve()))
+            current_item = self._resizer_scope_item(resizer, current_scope)
+            legacy_item = self._resizer_scope_item(resizer, legacy_scope)
+            self.assertEqual(current_item.text(), "Никита озон сорт лист 16.10 · 1")
+            self.assertEqual(legacy_item.text(), "Поставка 2 · 1")
+            self.assertEqual(legacy_item.data(Qt.ItemDataRole.UserRole), legacy_scope)
+            resizer.folder_list.setCurrentItem(legacy_item)
+            self.assertEqual(Path(resizer.visible_files[0]["path"]).parent, legacy_folder.resolve())
+
+            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
+                resizer.add_paths((str(manual_folder),))
+            manual_item = self._resizer_scope_item(resizer, ("folder", str(manual_folder.resolve())))
+            self.assertEqual(manual_item.text(), "Ручная папка · 1")
+
     def test_rexresizer_folder_selection_filters_rows_and_preserves_values(self):
         resizer = self.window.pages.widget(2)
         with TemporaryDirectory() as directory:
@@ -494,6 +562,14 @@ class WorkspaceSmokeTests(unittest.TestCase):
                 resizer.add_paths([str(first_folder), str(second_folder), str(loose)])
 
             self.assertEqual(resizer.folder_list.count(), 4)
+            folder_scopes = [
+                resizer.folder_list.item(index).data(Qt.ItemDataRole.UserRole)
+                for index in range(1, 3)
+            ]
+            self.assertEqual(folder_scopes, [
+                ("folder", str(first_folder.resolve())),
+                ("folder", str(second_folder.resolve())),
+            ])
             first_item = self._resizer_scope_item(resizer, ("folder", str(first_folder.resolve())))
             all_item = self._resizer_scope_item(resizer, resizer.ALL_SCOPE)
             single_item = self._resizer_scope_item(resizer, resizer.SINGLE_SCOPE)
@@ -1213,13 +1289,13 @@ class WorkspaceSmokeTests(unittest.TestCase):
 
     def test_pipeline_layout_page_has_node_canvas(self):
         layout_page = self.window.pages.widget(6)
-        canvas = layout_page.findChild(QGraphicsView, "pipelineCanvas")
+        canvas = layout_page.current_canvas()
         self.assertIsNotNone(canvas)
         self.assertGreaterEqual(len(canvas.scene().items()), 6)
 
     def test_pipeline_profiles_have_fixed_entry_and_marketplace_outputs(self):
         layout_page = self.window.pages.widget(6)
-        self.assertEqual(layout_page.profile_list.count(), 4)
+        self.assertEqual(layout_page.profile_list.count(), len(PIPELINE_PROFILES))
         canvas = layout_page.current_canvas()
         self.assertTrue(canvas.nodes["entry"].locked)
         marketplace = next(node for node in canvas.nodes.values() if node.node_type == "marketplace")
@@ -1234,6 +1310,46 @@ class WorkspaceSmokeTests(unittest.TestCase):
         added = canvas.add_node("articles")
         self.assertTrue(canvas.connect_nodes("result", "Далее", added.key))
         self.assertEqual(canvas.nodes["result"].outputs, ("Далее",))
+
+    def test_pipeline_folder_defaults_to_live_workspace_path_and_allows_custom_override(self):
+        layout_page = self.window.pages.widget(6)
+        canvas = layout_page.current_canvas()
+        node = canvas.add_node("folder")
+        self.assertEqual(node.config["path_mode"], "working")
+        self.assertEqual(node.config["path"], "{working}")
+
+        layout_page.show_node_properties(node)
+        mode = layout_page.folder_path_mode_combo
+        path_field = layout_page.folder_base_field
+        self.assertEqual(mode.currentData(), "working")
+        self.assertTrue(path_field.isReadOnly())
+        self.assertEqual(path_field.text(), str(self.window.workspace_settings.working_root))
+
+        updated = WorkspaceSettings(str(Path(self.state_directory.name) / "changed"))
+        self.window._workspace_settings_changed(updated)
+        path_field = layout_page.folder_base_field
+        self.assertEqual(path_field.text(), str(updated.working_root))
+
+        with TemporaryDirectory() as directory:
+            with patch("rex_workspace.app.QFileDialog.getExistingDirectory", return_value=directory):
+                mode = layout_page.folder_path_mode_combo
+                mode.setCurrentIndex(mode.findData("custom"))
+            self.assertEqual(node.config["path_mode"], "custom")
+            self.assertEqual(node.config["path"], directory)
+            path_field = layout_page.folder_base_field
+            self.assertFalse(path_field.isReadOnly())
+
+    def test_pipeline_folder_cancelled_custom_picker_keeps_working_mode(self):
+        layout_page = self.window.pages.widget(6)
+        node = layout_page.current_canvas().add_node("folder")
+        layout_page.show_node_properties(node)
+        mode = layout_page.folder_path_mode_combo
+
+        with patch("rex_workspace.app.QFileDialog.getExistingDirectory", return_value=""):
+            mode.setCurrentIndex(mode.findData("custom"))
+
+        self.assertEqual(node.config["path_mode"], "working")
+        self.assertEqual(node.config["path"], "{working}")
 
     def test_pipeline_legacy_folder_uses_system_local_picker(self):
         layout_page = self.window.pages.widget(6)
@@ -1330,11 +1446,11 @@ class WorkspaceSmokeTests(unittest.TestCase):
             layout_page.node_palette.item(index).data(Qt.ItemDataRole.UserRole)
             for index in range(layout_page.node_palette.count())
         }
-        self.assertTrue({"classifier", "condition", "tag", "batch"}.issubset(labels))
+        self.assertTrue({"classifier", "condition", "tag", "batch", "mug_layout"}.issubset(labels))
         palette = layout_page.node_palette
         palette.resize(1000, 36)
         self.app.processEvents()
-        self.assertEqual(palette.count(), 10)
+        self.assertEqual(palette.count(), 11)
         self.assertFalse(palette.isWrapping())
         self.assertGreaterEqual(palette.gridSize().width() * palette.count(), palette.viewport().width() - 10)
         self.assertTrue(all(palette.item(index).toolTip() for index in range(palette.count())))
@@ -1432,6 +1548,29 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.assertIn("delivery-1.pdf", visible)
             self.assertIn("notes.txt", visible)
 
+    def test_pipeline_test_mode_uses_injected_workspace_path(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "supply.txt"
+            source.write_text("test", encoding="utf-8")
+            settings = WorkspaceSettings(str(Path(directory) / "workspace"))
+            profile = {
+                "key": "working-test",
+                "nodes": (
+                    ("entry", "entry", 0, 0, {}),
+                    ("folder", "folder", 220, 0, {
+                        "storage": "Локально", "action": "Копировать",
+                        "path_mode": "working", "path": "{working}", "template_segments": [],
+                    }),
+                ),
+                "edges": (("entry", "PDF", "folder"),),
+            }
+            canvas = PipelineCanvas(profile, workspace_settings=settings)
+            try:
+                result = canvas.run_test_pdf(str(source), emit_result=False)
+                self.assertTrue(any(str(settings.working_root) in endpoint for endpoint in result["endpoints"]))
+            finally:
+                canvas.deleteLater()
+
     def test_pipeline_allows_multiple_copy_destinations(self):
         canvas = self.window.pages.widget(6).current_canvas()
         first = canvas.add_node("folder", config={"storage": "Локально", "action": "Копировать", "path": "/one"})
@@ -1482,6 +1621,71 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.assertEqual(results[2]["context"]["category"], "Стикеры")
         finally:
             canvas.deleteLater()
+
+    def test_workflow_rule_profiles_cover_resize_direct_manual_and_external_routes(self):
+        from rex_workspace.pipeline_engine import PipelineExecutor
+
+        profiles = {profile["key"]: profile for profile in PIPELINE_PROFILES}
+        self.assertTrue({
+            "rules-resize", "rules-direct-png", "rules-manual", "rules-external-shulpinchik",
+        }.issubset(profiles))
+        base = {
+            "working": "/work",
+            "date": "15.10",
+            "period": "День",
+            "store": "Никита",
+            "marketplace": "Ozon",
+            "file_name": "Никита Озон день лист.pdf",
+            "delivery": "Никита Озон день лист",
+            "manual_input": "/work/Ручная работа/Никита",
+            "manual_ready": "/work/Ручные раскладки/Никита",
+            "page_format": "A4",
+            "text": "",
+            "tags": [],
+        }
+        executor = PipelineExecutor()
+
+        resize = executor.plan(profiles["rules-resize"], dict(base))
+        self.assertTrue(resize.requires_articles)
+        self.assertTrue(resize.requires_resizer)
+        self.assertEqual([item.path for item in resize.pdf_actions], ["/work/15.10/День/Озон"])
+        self.assertEqual([item.path for item in resize.final_actions], ["/work/15.10/День/Озон"])
+
+        direct = executor.plan(profiles["rules-direct-png"], dict(base))
+        self.assertTrue(direct.requires_articles)
+        self.assertFalse(direct.requires_resizer)
+
+        manual = executor.plan(profiles["rules-manual"], dict(base))
+        self.assertTrue(manual.requires_articles)
+        self.assertTrue(manual.manual_inputs)
+        self.assertEqual(manual.errors, [])
+
+        external = executor.plan(profiles["rules-external-shulpinchik"], dict(base))
+        self.assertFalse(external.requires_articles)
+        self.assertEqual([item.path for item in external.pdf_actions], ["/work/Сторонее/Шульпинчик"])
+
+    def test_workflow_rule_profiles_keep_mug_stickers_and_mug_orders_in_cardson(self):
+        from rex_workspace.pipeline_engine import PipelineExecutor
+
+        profile = next(item for item in PIPELINE_PROFILES if item["key"] == "rules-resize")
+        common = {
+            "working": "/work", "date": "15.10", "period": "Утро", "store": "Никита",
+            "marketplace": "WB", "delivery": "delivery", "page_format": "A4", "text": "", "tags": [],
+        }
+        executor = PipelineExecutor()
+
+        stickers = executor.plan(profile, {**common, "file_name": "Кружки стики 15.10.pdf"})
+        self.assertEqual([item.path for item in stickers.pdf_actions], ["/work/15.10/Утро/Кардсон"])
+        self.assertFalse(stickers.requires_articles)
+
+        mugs = executor.plan(profile, {**common, "file_name": "Кружки лист 15.10.pdf"})
+        self.assertEqual([item.path for item in mugs.pdf_actions], ["/work/15.10/Утро/Кардсон"])
+        self.assertTrue(mugs.requires_articles)
+        self.assertTrue(mugs.requires_mug_layout)
+        self.assertFalse(mugs.requires_resizer)
+        self.assertIn("mug_layout", mugs.visited_nodes)
+        self.assertEqual([item.artifact_kind for item in mugs.final_actions], ["mug_layout"])
+        self.assertEqual([item.path for item in mugs.final_actions], ["/work/15.10/Утро/Кардсон"])
 
     def test_pipeline_profile_can_be_duplicated_in_memory(self):
         layout_page = self.window.pages.widget(6)

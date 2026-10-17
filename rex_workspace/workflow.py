@@ -18,6 +18,7 @@ DATABASE_FILE = APP_DIR / "workflow.db"
 class WorkflowStage(str, Enum):
     PDF_REVIEW = "pdf_review"
     ARTICLES_REVIEW = "articles_review"
+    MUG_LAYOUT_REVIEW = "mug_layout_review"
     RESIZER_REVIEW = "resizer_review"
     MANUAL_WAIT = "manual_wait"
     FINAL_REVIEW = "final_review"
@@ -52,6 +53,7 @@ class WorkflowJob:
     search_results: list[dict] = field(default_factory=list)
     print_folder: str = ""
     resize_folder: str = ""
+    mug_layout_folder: str = ""
     manual_folder: str = ""
     execution_plan: dict = field(default_factory=dict)
     confirmations: dict[str, str] = field(default_factory=dict)

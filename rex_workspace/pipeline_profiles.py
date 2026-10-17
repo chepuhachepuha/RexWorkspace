@@ -13,6 +13,12 @@ APP_DIR = Path.home() / "Library" / "Application Support" / "Rex Workspace"
 PROFILES_FILE = APP_DIR / "pipeline_profiles.json"
 REMOVED_STORAGE = "Требует настройки"
 LEGACY_YANDEX_STORAGE = "Яндекс Диск"
+REMOVED_BUILTIN_ASSIGNMENTS = {
+    "rules-resize": {"Магазины с Resize · WB/Ozon"},
+    "rules-direct-png": {"PNG без Resize · WB/Ozon"},
+    "rules-manual": {"PDF/TIFF и ручные магазины · WB/Ozon"},
+    "rules-external-shulpinchik": {"Шульпинчик · без RexArticles"},
+}
 
 
 def migrate_removed_yandex_destinations(profiles) -> tuple[list[dict], bool]:
@@ -50,6 +56,38 @@ class PipelineProfileStore:
         else:
             value = self._read()
             value["profiles"], changed = migrate_removed_yandex_destinations(value["profiles"])
+            for profile in value["profiles"]:
+                removed = REMOVED_BUILTIN_ASSIGNMENTS.get(str(profile.get("key", "")), set())
+                assignments = list(profile.get("assignments", ()))
+                cleaned = [item for item in assignments if item not in removed]
+                if cleaned != assignments:
+                    profile["assignments"] = cleaned
+                    changed = True
+            existing_keys = {str(profile.get("key", "")) for profile in value["profiles"]}
+            new_builtins = [
+                copy.deepcopy(profile)
+                for profile in self._defaults
+                if profile.get("builtin_revision") and str(profile.get("key", "")) not in existing_keys
+            ]
+            if new_builtins:
+                value["profiles"].extend(new_builtins)
+                changed = True
+            defaults_by_key = {
+                str(profile.get("key", "")): profile
+                for profile in self._defaults if profile.get("builtin_revision")
+            }
+            for index, profile in enumerate(value["profiles"]):
+                default = defaults_by_key.get(str(profile.get("key", "")))
+                if default is None:
+                    continue
+                saved_revision = int(profile.get("builtin_revision", 0) or 0)
+                default_revision = int(default.get("builtin_revision", 0) or 0)
+                if saved_revision >= default_revision:
+                    continue
+                updated = copy.deepcopy(default)
+                updated["assignments"] = copy.deepcopy(profile.get("assignments", ()))
+                value["profiles"][index] = updated
+                changed = True
             if changed:
                 self._write(value)
 

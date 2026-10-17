@@ -57,6 +57,11 @@ def configured_store_profile(store: str, marketplace: str, profile_store, stores
     return profile if str(values.get("path", "")).strip() else None
 
 
+def _allows_without_articles(profile: dict) -> bool:
+    entry = next((node for node in profile.get("nodes", ()) if len(node) >= 5 and node[0] == "entry"), None)
+    return bool(entry and isinstance(entry[4], dict) and entry[4].get("allow_without_articles"))
+
+
 class WorkflowCoordinator:
     def __init__(self, repository: WorkflowRepository, profile_store, settings: WorkspaceSettings):
         self.repository = repository
@@ -72,7 +77,7 @@ class WorkflowCoordinator:
         )
         context = self._context(job)
         plan = self.pipeline.plan(job.profile_snapshot, context)
-        if not plan.requires_articles:
+        if not plan.requires_articles and not _allows_without_articles(job.profile_snapshot):
             plan.errors.append("Маршрут поставки должен проходить через RexArticles")
         job.parse_status = str(parsed.status)
         job.parse_error = str(parsed.error)
@@ -142,7 +147,7 @@ class WorkflowCoordinator:
         job.profile_key = str(profile.get("key", ""))
         job.profile_snapshot = copy.deepcopy(profile)
         plan = self.pipeline.plan(job.profile_snapshot, self._context(job))
-        if not plan.requires_articles:
+        if not plan.requires_articles and not _allows_without_articles(job.profile_snapshot):
             plan.errors.append("Маршрут поставки должен проходить через RexArticles")
         job.execution_plan = plan.to_dict()
         job.destinations = [asdict(item) for item in plan.pdf_actions]
@@ -173,8 +178,15 @@ class WorkflowCoordinator:
         moved = next((item for item in reversed(results) if item.action == "Переместить"), None)
         if moved:
             job.source_path = moved.destination_path
-        job.stage = WorkflowStage.ARTICLES_REVIEW if plan.requires_articles else self._stage_after_articles(plan)
-        job.status = "Ожидает проверки"
+        if plan.requires_articles:
+            job.stage = WorkflowStage.ARTICLES_REVIEW
+            job.status = "Ожидает проверки"
+        elif plan.requires_mug_layout or plan.requires_resizer or plan.manual_inputs or plan.final_actions:
+            job.stage = self._stage_after_articles(plan)
+            job.status = "Ожидает проверки"
+        else:
+            job.stage = WorkflowStage.COMPLETED
+            job.status = "Завершено"
         job.error = ""
         job.confirmations["pdf"] = datetime.now(timezone.utc).isoformat()
         self.repository.save_job(job)
@@ -184,7 +196,7 @@ class WorkflowCoordinator:
         job = self._job(job_id)
         if job.stage != WorkflowStage.ARTICLES_REVIEW:
             raise ValueError("Поставка не находится на этапе RexArticles")
-        folder = self._job_root(job) / "Принты"
+        folder = self._delivery_root(job)
         try:
             copied = collect_found_prints(result, folder)
         except Exception as error:
@@ -203,11 +215,41 @@ class WorkflowCoordinator:
 
     @staticmethod
     def _stage_after_articles(plan: ExecutionPlan) -> WorkflowStage:
+        if plan.requires_mug_layout:
+            return WorkflowStage.MUG_LAYOUT_REVIEW
         if plan.requires_resizer:
             return WorkflowStage.RESIZER_REVIEW
         if plan.manual_inputs:
             return WorkflowStage.MANUAL_WAIT
         return WorkflowStage.FINAL_REVIEW
+
+    def mug_layout_output(self, job_id: str) -> Path:
+        """Return the isolated export directory for a mug-layout workflow job."""
+        return self._delivery_root(self._job(job_id)) / "Автораскладка"
+
+    def complete_mug_layout(self, job_id: str, output_folder: Path | str) -> WorkflowJob:
+        job = self._job(job_id)
+        if job.stage != WorkflowStage.MUG_LAYOUT_REVIEW:
+            raise ValueError("Поставка не находится на этапе автораскладки кружек")
+        output = Path(output_folder)
+        png_files = sorted(path for path in output.rglob("*.png") if path.is_file()) if output.is_dir() else []
+        if not png_files:
+            raise ValueError("В папке автораскладки не найдены готовые PNG")
+        job.mug_layout_folder = str(output)
+        job.artifacts = [item for item in job.artifacts if item.kind != "mug_layout"]
+        job.artifacts.append(WorkflowArtifact("mug_layout", str(output), "mug_layout"))
+        plan = ExecutionPlan.from_dict(job.execution_plan)
+        if plan.requires_resizer:
+            job.stage = WorkflowStage.RESIZER_REVIEW
+        elif plan.manual_inputs:
+            job.stage = WorkflowStage.MANUAL_WAIT
+        else:
+            job.stage = WorkflowStage.FINAL_REVIEW
+        job.status = "Ожидает проверки"
+        job.error = ""
+        job.confirmations["mug_layout"] = datetime.now(timezone.utc).isoformat()
+        self.repository.save_job(job)
+        return job
 
     def complete_resize(self, job_id: str, output_folder: Path | str) -> WorkflowJob:
         job = self._job(job_id)
@@ -277,6 +319,7 @@ class WorkflowCoordinator:
         sources = {
             "prints": [Path(job.print_folder)] if job.print_folder else [],
             "resized": [Path(job.resize_folder)] if job.resize_folder else [],
+            "mug_layout": [Path(job.mug_layout_folder)] if job.mug_layout_folder else [],
         }
         operations = []
         for action in plan.final_actions:
@@ -304,8 +347,13 @@ class WorkflowCoordinator:
         self.repository.save_job(job)
         return job
 
-    def _job_root(self, job: WorkflowJob) -> Path:
-        value = self.settings.working_root / "jobs" / job.job_id
+    def _delivery_root(self, job: WorkflowJob) -> Path:
+        if job.print_folder:
+            saved = Path(job.print_folder).expanduser()
+            if saved.name == "Принты" and saved.parent.parent.name == "jobs":
+                return saved.parent
+            return saved
+        value = self.settings.working_root / _safe_name(Path(job.file_name).stem)
         value.mkdir(parents=True, exist_ok=True)
         return value
 

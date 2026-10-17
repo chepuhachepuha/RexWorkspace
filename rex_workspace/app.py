@@ -60,12 +60,13 @@ from .data import (
     DEMO_RULES,
     DEMO_SUPPLIES,
     DeliveryPdf,
+    FinalRouteReview,
     RouteDestination,
     Supply,
     subtype_names,
 )
 from .parsing import ParsedArticle, ParsedDelivery, PdfIngestionService, parse_delivery
-from .pipeline_engine import ExecutionPlan, PipelineExecutor, PlannedAction, resolve_period
+from .pipeline_engine import ExecutionPlan, PipelineExecutor, PlannedAction, folder_base_path, render_template, resolve_period
 from .pipeline_profiles import PipelineProfileStore, REMOVED_STORAGE
 from .mug_layout_engine import (
     SUPPORTED_EXTENSIONS as MUG_IMAGE_EXTENSIONS,
@@ -1242,6 +1243,34 @@ class ToolPage(QWidget):
         root.addWidget(panel, 1)
 
 
+def describe_articles_next_step(plan: ExecutionPlan) -> tuple[str, str]:
+    """Return a compact label and tooltip for the first stage after RexArticles."""
+    if plan.errors:
+        return "Требует настройки", "\n".join(plan.errors)
+    if plan.requires_mug_layout:
+        return "Автораскладка кружек", "Автораскладка кружек"
+    if plan.requires_resizer:
+        return "RexResizer", "RexResizer"
+
+    def paths(values) -> list[str]:
+        return list(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
+
+    manual_paths = paths(plan.manual_inputs)
+    if manual_paths:
+        if len(manual_paths) == 1:
+            name = Path(manual_paths[0]).name or manual_paths[0]
+            return f"Ручная · {name}", manual_paths[0]
+        return f"Ручная · {len(manual_paths)} папок", "\n".join(manual_paths)
+
+    final_paths = paths(action.path for action in plan.final_actions)
+    if final_paths:
+        if len(final_paths) == 1:
+            name = Path(final_paths[0]).name or final_paths[0]
+            return f"Папка · {name}", final_paths[0]
+        return f"{len(final_paths)} папок", "\n".join(final_paths)
+    return "Требует настройки", "После RexArticles не настроен следующий этап"
+
+
 class ArticlesPage(QWidget):
     settings_requested = Signal()
     pdf_import_requested = Signal(object)
@@ -1296,7 +1325,7 @@ class ArticlesPage(QWidget):
 
         self.tree = QTreeWidget()
         self.tree.setObjectName("rexArticlesTree")
-        self.tree.setHeaderLabels(("Поставка / Артикул", "Магазин / Размер", "Папка", "Прогресс", "Действия"))
+        self.tree.setHeaderLabels(("Поставка / Артикул", "Магазин / Размер", "Папка", "Далее", "Прогресс", "Действия"))
         self.tree.setRootIsDecorated(True)
         self.tree.setAnimated(True)
         self.tree.setUniformRowHeights(True)
@@ -1304,7 +1333,7 @@ class ArticlesPage(QWidget):
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         header = self.tree.header()
         header.setStretchLastSection(False)
-        proportions = (310, 185, 265, 120, 112)
+        proportions = (275, 165, 235, 180, 100, 105)
         for column, width in enumerate(proportions):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
             header.resizeSection(column, width)
@@ -1336,7 +1365,7 @@ class ArticlesPage(QWidget):
             if resolved in self.loaded_paths:
                 continue
             self.loaded_paths.add(resolved)
-            item = QTreeWidgetItem((Path(resolved).name, "Разбор PDF", "—", "Разбор PDF", ""))
+            item = QTreeWidgetItem((Path(resolved).name, "Разбор PDF", "—", "—", "Разбор PDF", ""))
             item.setData(0, Qt.ItemDataRole.UserRole, "delivery")
             self.tree.addTopLevelItem(item)
             self.delivery_items[resolved] = item
@@ -1381,19 +1410,21 @@ class ArticlesPage(QWidget):
                 "Готово", job.error,
             )
             self.loaded_paths.add(path)
-            item = QTreeWidgetItem((job.file_name, f"{job.store} ({job.marketplace})", "Локальная папка", f"0/{len(job.articles)}", ""))
+            next_step, next_tooltip = describe_articles_next_step(ExecutionPlan.from_dict(job.execution_plan))
+            item = QTreeWidgetItem((job.file_name, f"{job.store} ({job.marketplace})", "Локальная папка", next_step, f"0/{len(job.articles)}", ""))
+            item.setToolTip(3, next_tooltip)
             item.setData(0, Qt.ItemDataRole.UserRole, "delivery")
             item.setData(0, Qt.ItemDataRole.UserRole + 1, job.job_id)
             self.tree.addTopLevelItem(item)
             self.delivery_items[path] = item
             self.parsed_deliveries[path] = parsed
             for article, size, location in job.articles:
-                child = QTreeWidgetItem((article, size, "", "Ожидание", ""))
+                child = QTreeWidgetItem((article, size, "", "", "Ожидание", ""))
                 child.setToolTip(0, location or "Расположение не указано")
                 item.addChild(child)
                 override = button("Уточнить", "articlesInlineButton")
                 override.clicked.connect(lambda _checked=False, source=path, value=article: self._manual_override(source, value))
-                self.tree.setItemWidget(child, 4, override)
+                self.tree.setItemWidget(child, 5, override)
             item.setExpanded(True)
         self.continue_button.setEnabled(False)
         self.status.setText(f"Ожидают проверки: {len(self.parsed_deliveries)}")
@@ -1409,14 +1440,14 @@ class ArticlesPage(QWidget):
         supply_type = "OZON" if result.marketplace == "Ozon" else result.marketplace
         delivery.setText(1, f"{result.store} ({supply_type})")
         delivery.setText(2, "Локальная папка")
-        delivery.setText(3, f"0/{len(result.articles)}" if result.articles else result.status)
+        delivery.setText(4, f"0/{len(result.articles)}" if result.articles else result.status)
         for parsed in result.articles:
-            child = QTreeWidgetItem((parsed.article, parsed.size, "", "Ожидание", ""))
+            child = QTreeWidgetItem((parsed.article, parsed.size, "", "", "Ожидание", ""))
             child.setToolTip(0, parsed.location or "Расположение не указано")
             delivery.addChild(child)
             override = button("Уточнить", "articlesInlineButton")
             override.clicked.connect(lambda _checked=False, source=path, value=parsed.article: self._manual_override(source, value))
-            self.tree.setItemWidget(child, 4, override)
+            self.tree.setItemWidget(child, 5, override)
         delivery.setExpanded(True)
         if result.status == "Требует проверки":
             delivery.setToolTip(0, result.error)
@@ -1426,9 +1457,9 @@ class ArticlesPage(QWidget):
         delivery = self.delivery_items.get(path)
         if not delivery:
             return
-        delivery.setText(3, "Поиск…")
+        delivery.setText(4, "Поиск…")
         for index in range(delivery.childCount()):
-            delivery.child(index).setText(3, "Поиск…")
+            delivery.child(index).setText(4, "Поиск…")
 
     def _search_finished(self, result: DeliverySearchResult) -> None:
         self.search_results[result.source_path] = result
@@ -1440,18 +1471,18 @@ class ArticlesPage(QWidget):
             if index >= delivery.childCount():
                 break
             child = delivery.child(index)
-            child.setText(3, article_result.status)
+            child.setText(4, article_result.status)
             if article_result.matched_path:
                 found += 1
                 child.setText(2, Path(article_result.matched_path).name)
                 child.setToolTip(2, article_result.matched_path)
             else:
                 child.setText(2, "")
-        delivery.setText(3, f"{found}/{len(result.articles)}")
+        delivery.setText(4, f"{found}/{len(result.articles)}")
         delivery.setToolTip(0, result.error)
         restart = button("Повторить", "articlesInlineButton")
         restart.clicked.connect(lambda _checked=False, path=result.source_path: self._restart_delivery(path))
-        self.tree.setItemWidget(delivery, 4, restart)
+        self.tree.setItemWidget(delivery, 5, restart)
 
     def _search_batch_finished(self) -> None:
         self.run_button.setEnabled(True)
@@ -1513,7 +1544,7 @@ class ArticlesPage(QWidget):
                 child = self.delivery_items[path].child(index)
                 child.setText(2, Path(final_path).name)
                 child.setToolTip(2, final_path)
-                child.setText(3, status)
+                child.setText(4, status)
         self._restart_delivery(path)
 
 class AspectImageLabel(QLabel):
@@ -1960,6 +1991,7 @@ class ResizerPage(QWidget):
         super().__init__(parent)
         self.workflow = workflow
         self.workflow_jobs: dict[str, str] = {}
+        self.folder_display_names: dict[str, str] = {}
         self.files: list[dict] = []
         self.folder_paths: list[str] = []
         self.visible_files: list[dict] = []
@@ -2132,6 +2164,10 @@ class ResizerPage(QWidget):
     def _registered_folders(self) -> list[str]:
         return list(dict.fromkeys(str(Path(path).resolve()) for path in self.folder_paths))
 
+    def _folder_display_name(self, path: str) -> str:
+        resolved = str(Path(path).resolve())
+        return self.folder_display_names.get(resolved, Path(path).name)
+
     def _folder_files(self, path: str) -> list[dict]:
         root = Path(path).resolve()
         return [data for data in self.files if Path(data["path"]).resolve().parent == root]
@@ -2286,10 +2322,15 @@ class ResizerPage(QWidget):
         self.force_reprocess_paths.clear()
         self.active_scope = self.ALL_SCOPE
         self.workflow_jobs.clear()
+        self.folder_display_names.clear()
         for job in self.workflow.jobs_for(WorkflowStage.RESIZER_REVIEW):
             if not job.print_folder or not Path(job.print_folder).is_dir():
                 continue
             self.workflow_jobs[job.job_id] = job.print_folder
+            folder = Path(job.print_folder)
+            resolved_folder = str(folder.resolve())
+            legacy_folder = folder.name == "Принты" and folder.parent.parent.name == "jobs"
+            self.folder_display_names[resolved_folder] = Path(job.file_name).stem if legacy_folder else folder.name
             self.add_paths((job.print_folder,))
             root = Path(job.print_folder).resolve()
             for data in self.files:
@@ -2306,7 +2347,7 @@ class ResizerPage(QWidget):
         all_item = QListWidgetItem(f"Все файлы · {len(self.files)}")
         all_item.setData(Qt.ItemDataRole.UserRole, self.ALL_SCOPE)
         self.folder_list.addItem(all_item)
-        folders = sorted(self._registered_folders(), key=lambda value: self._natural_key(Path(value).name))
+        folders = sorted(self._registered_folders(), key=lambda value: self._natural_key(self._folder_display_name(value)))
         for path in folders:
             files = self._folder_files(path)
             if not files:
@@ -2316,7 +2357,7 @@ class ResizerPage(QWidget):
             excluded = path in self.excluded_folder_paths
             blocked = sum(bool(data.get("unsupported")) for data in files)
             prefix = "✓ " if processed and not forced else ""
-            item = QListWidgetItem(f"{prefix}{Path(path).name} · {len(files)}")
+            item = QListWidgetItem(f"{prefix}{self._folder_display_name(path)} · {len(files)}")
             item.setData(Qt.ItemDataRole.UserRole, self._folder_scope(path))
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Unchecked if excluded or (processed and not forced) else Qt.CheckState.Checked)
@@ -2698,6 +2739,7 @@ class ResizerPage(QWidget):
     def clear(self) -> None:
         self.files.clear()
         self.folder_paths.clear()
+        self.folder_display_names.clear()
         self.excluded_folder_paths.clear()
         self.force_reprocess_paths.clear()
         self.active_scope = self.ALL_SCOPE
@@ -2713,6 +2755,7 @@ class ResizerPage(QWidget):
         path = str(scope[1])
         self.files = [value for value in self.files if Path(value["path"]).parent != Path(path)]
         self.folder_paths = [value for value in self.folder_paths if value != path]
+        self.folder_display_names.pop(str(Path(path).resolve()), None)
         self.excluded_folder_paths.discard(str(path))
         self.force_reprocess_paths.discard(str(path))
         self.active_scope = self.ALL_SCOPE
@@ -2724,6 +2767,7 @@ class ResizerPage(QWidget):
         parent = str(Path(data["path"]).resolve().parent)
         if parent in self.folder_paths and not self._folder_files(parent):
             self.folder_paths = [value for value in self.folder_paths if value != parent]
+            self.folder_display_names.pop(parent, None)
             self.excluded_folder_paths.discard(parent)
             self.force_reprocess_paths.discard(parent)
             if self.active_scope == self._folder_scope(parent):
@@ -2765,9 +2809,15 @@ class FinalProcessingPage(RouteReviewPage):
             sources = {
                 "prints": job.print_folder,
                 "resized": job.resize_folder,
+                "mug_layout": job.mug_layout_folder,
             }
-            labels = {"prints": "Папка принтов", "resized": "Папка принтов после RexResizer", "manual_layout": "Ручные раскладки"}
-            for kind in ("prints", "resized"):
+            labels = {
+                "prints": "Папка принтов",
+                "resized": "Папка принтов после RexResizer",
+                "mug_layout": "Готовые автораскладки кружек",
+                "manual_layout": "Ручные раскладки",
+            }
+            for kind in ("prints", "resized", "mug_layout"):
                 actions = [item for item in plan.final_actions if item.artifact_kind == kind]
                 source = sources.get(kind, "")
                 if not actions or not source:
@@ -2912,6 +2962,10 @@ class MugLayoutGroup:
     undo_stack: list[object] = field(default_factory=list)
     redo_stack: list[object] = field(default_factory=list)
     preview_cache: dict[tuple[str, int], object] = field(default_factory=dict)
+    workflow_id: str = ""
+    source_node: str = ""
+    export_path: str = ""
+    unsupported_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -3457,8 +3511,9 @@ class MugCanvasSettingsDialog(QDialog):
 class MugLayoutPage(QWidget):
     LOOSE_GROUP_KEY = "__loose_files__"
 
-    def __init__(self, preset_store: MugLayoutPresetStore | None = None, parent=None, preferences_store: MugLayoutPreferencesStore | None = None):
+    def __init__(self, preset_store: MugLayoutPresetStore | None = None, parent=None, preferences_store: MugLayoutPreferencesStore | None = None, workflow: WorkflowCoordinator | None = None):
         super().__init__(parent)
+        self.workflow = workflow
         self.preset_store = preset_store or MugLayoutPresetStore()
         self.preferences_store = preferences_store or MugLayoutPreferencesStore()
         self.preferences = self.preferences_store.load()
@@ -3536,6 +3591,10 @@ class MugLayoutPage(QWidget):
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self.export)
         controls_layout.addWidget(self.export_button)
+        self.confirm_workflow_button = button("Подтвердить и продолжить", "primaryButton")
+        self.confirm_workflow_button.clicked.connect(self.confirm_workflow_export)
+        self.confirm_workflow_button.hide()
+        controls_layout.addWidget(self.confirm_workflow_button)
         body.addWidget(controls)
 
         self.preview_panel = QFrame()
@@ -3616,6 +3675,42 @@ class MugLayoutPage(QWidget):
         if self.current_preset() and self.current_preset().key != self.preferences.preset_key:
             self._save_preferences()
         self._update_preview()
+
+    def refresh_workflow_jobs(self) -> None:
+        if not self.workflow:
+            return
+        jobs = self.workflow.jobs_for(WorkflowStage.MUG_LAYOUT_REVIEW)
+        wanted = {f"workflow:{job.job_id}" for job in jobs}
+        self.groups[:] = [group for group in self.groups if not group.workflow_id or group.key in wanted]
+        existing = {group.key for group in self.groups}
+        for job in jobs:
+            key = f"workflow:{job.job_id}"
+            if key in existing:
+                continue
+            root = Path(job.print_folder)
+            candidates = sorted(path for path in root.rglob("*") if path.is_file()) if root.is_dir() else []
+            supported = [path for path in candidates if path.suffix.casefold() in MUG_IMAGE_EXTENSIONS]
+            unsupported = tuple(str(path) for path in candidates if path.suffix.casefold() not in MUG_IMAGE_EXTENSIONS)
+            group = MugLayoutGroup(
+                key=key,
+                title=f"{job.store} · {Path(job.file_name).stem}",
+                root_path=str(root),
+                base_name=Path(job.file_name).stem,
+                workflow_id=job.job_id,
+                source_node="mug_layout",
+                export_path=str(self.workflow.mug_layout_output(job.job_id)),
+                unsupported_paths=unsupported,
+            )
+            self.groups.append(group)
+            self._add_files_to_group(group, supported)
+            if group.paths:
+                self.schedule_layout(group.key)
+        selected = self.current_group().key if self.current_group() else (f"workflow:{jobs[0].job_id}" if jobs else "")
+        self._refresh_group_list(selected)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.refresh_workflow_jobs()
 
     def current_preset(self) -> CanvasPreset | None:
         return self.canvas_settings.current_preset()
@@ -3757,6 +3852,10 @@ class MugLayoutPage(QWidget):
             state = "расчёт…" if group.calculating else f"принтов: {len(group.paths)} · листов: {sheets}"
             if errors:
                 state += f" · ошибок: {errors}"
+            if group.workflow_id:
+                state = f"задание конвейера · {state}"
+            if group.unsupported_paths:
+                state += f" · неподдерживаемых: {len(group.unsupported_paths)}"
             item = QListWidgetItem(f"{group.title}\n{state}")
             item.setData(Qt.ItemDataRole.UserRole, group.key)
             item.setToolTip(group.root_path or "Файлы, выбранные отдельно")
@@ -3772,7 +3871,7 @@ class MugLayoutPage(QWidget):
 
     def _group_selected(self, current, _previous) -> None:
         group = self._group(current.data(Qt.ItemDataRole.UserRole)) if current else None
-        self.remove_group_button.setEnabled(group is not None)
+        self.remove_group_button.setEnabled(group is not None and not group.workflow_id)
         self.print_list.clear()
         self.base_name.blockSignals(True)
         self.base_name.setText(group.base_name if group else "Автораскладка")
@@ -3791,6 +3890,21 @@ class MugLayoutPage(QWidget):
                 self.print_list.addItem(item)
         self._update_preview()
         self._update_summary_and_export()
+        self._update_workflow_controls()
+
+    def _update_workflow_controls(self) -> None:
+        group = self.current_group()
+        workflow_group = bool(group and group.workflow_id)
+        self.confirm_workflow_button.setVisible(workflow_group)
+        exported = bool(
+            workflow_group and group.export_path and Path(group.export_path).is_dir()
+            and any(Path(group.export_path).rglob("*.png"))
+        )
+        self.confirm_workflow_button.setEnabled(exported)
+        self.output_path.setText(group.export_path if workflow_group else self.preferences.output_path)
+        self.output_path.setToolTip(group.root_path if workflow_group else "")
+        if workflow_group and group.unsupported_paths:
+            self.status.setText(f"Неподдерживаемых файлов: {len(group.unsupported_paths)} · преобразуйте их перед раскладкой")
 
     def remove_selected_files(self) -> None:
         group = self.current_group()
@@ -4065,7 +4179,21 @@ class MugLayoutPage(QWidget):
         calculating = any(group.calculating for group in self.groups)
         self.summary.setText(f"Папок: {len(self.groups)} · листов: {total_sheets} · принтов: {total_prints}" if self.groups else "Добавьте PNG или JPG")
         ready_groups = [group for group in self.groups if group.paths]
-        ready = bool(ready_groups) and not calculating and all(group.result and group.result.sheets and not group.result.errors for group in ready_groups) and self._valid_base_names()
+        ready = bool(ready_groups) and not calculating and all(
+            group.result and group.result.sheets and not group.result.errors and not group.unsupported_paths
+            for group in ready_groups
+        ) and self._valid_base_names()
+        current = self.current_group()
+        if current and current.workflow_id:
+            try:
+                validate_output_basename(current.base_name)
+                current_name_valid = True
+            except ValueError:
+                current_name_valid = False
+            ready = bool(
+                current.paths and current.result and current.result.sheets and current_name_valid
+                and not current.result.errors and not current.unsupported_paths and not current.calculating
+            )
         self.export_button.setEnabled(ready)
         if total_errors:
             self.summary.setText(f"Ошибок: {total_errors} · папок: {len(self.groups)}")
@@ -4080,16 +4208,27 @@ class MugLayoutPage(QWidget):
         self.canvas_settings.delete_preset()
 
     def choose_output(self) -> None:
+        group = self.current_group()
+        if group and group.workflow_id:
+            return
         selected = QFileDialog.getExistingDirectory(self, "Выберите папку результата", self.output_path.text())
         if selected:
             self.output_path.setText(selected)
             self._save_preferences()
 
     def export(self) -> None:
-        ready_groups = [group for group in self.groups if group.paths and group.result and group.result.sheets and not group.result.errors]
-        if not ready_groups or len(ready_groups) != len([group for group in self.groups if group.paths]):
+        current = self.current_group()
+        candidates = [current] if current and current.workflow_id else self.groups
+        ready_groups = [
+            group for group in candidates
+            if group and group.paths and group.result and group.result.sheets
+            and not group.result.errors and not group.unsupported_paths
+        ]
+        if not ready_groups or len(ready_groups) != len([group for group in candidates if group and group.paths]):
             return
-        if not self.output_path.text():
+        if current and current.workflow_id:
+            self.output_path.setText(current.export_path)
+        elif not self.output_path.text():
             self.choose_output()
         if not self.output_path.text():
             return
@@ -4126,7 +4265,19 @@ class MugLayoutPage(QWidget):
         self._workers = [worker for worker in self._workers if not isinstance(worker, MugExportWorker)]
         self._update_summary_and_export()
         self.status.setText(f"Экспорт завершён · файлов: {len(outputs)}")
+        self._update_workflow_controls()
         QMessageBox.information(self, "Автораскладка", f"Сохранено файлов: {len(outputs)}")
+
+    def confirm_workflow_export(self) -> None:
+        group = self.current_group()
+        if not self.workflow or not group or not group.workflow_id:
+            return
+        try:
+            self.workflow.complete_mug_layout(group.workflow_id, group.export_path)
+        except ValueError as error:
+            QMessageBox.warning(self, "Автораскладка", str(error))
+            return
+        self.refresh_workflow_jobs()
 
     def _export_failed(self, error: str) -> None:
         self._workers = [worker for worker in self._workers if not isinstance(worker, MugExportWorker)]
@@ -4199,6 +4350,7 @@ PIPELINE_NODE_SPECS = {
     "marketplace": ("WB / Ozon", "Распределение Parser", "#5b8def", ("WB", "Ozon", "Не определено")),
     "articles": ("RexArticles", "Поиск принтов", "#5b8def", ("Далее",)),
     "resizer": ("RexResizer", "Пресет назначения", "#8b6dd1", ("Далее",)),
+    "mug_layout": ("Автораскладка кружек", "Раскладка и экспорт PNG", "#49a6a0", ("Далее",)),
     "manual": ("Ручная работа", "Внешняя обработка", "#c4778d", ("Далее",)),
 }
 
@@ -4709,9 +4861,10 @@ class PipelineCanvas(QGraphicsView):
     test_status_changed = Signal(str)
     test_result_ready = Signal(object)
 
-    def __init__(self, profile: dict, parent=None):
+    def __init__(self, profile: dict, parent=None, workspace_settings: WorkspaceSettings | None = None):
         super().__init__(parent)
         self.profile = profile
+        self.workspace_settings = workspace_settings or load_workspace_settings()
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
         self.setObjectName("pipelineCanvas")
@@ -4778,6 +4931,9 @@ class PipelineCanvas(QGraphicsView):
                 size = 0.65 if fitted < 0.65 else 0.9
                 self.scale(size, size)
                 self.centerOn(bounds.center())
+
+    def set_workspace_settings(self, settings: WorkspaceSettings) -> None:
+        self.workspace_settings = settings
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -4884,7 +5040,9 @@ class PipelineCanvas(QGraphicsView):
             return {
                 "storage": "Локально",
                 "action": "Копировать",
+                "path_mode": "working",
                 "path": "{working}",
+                "working_path": "{working}",
                 "template_segments": [
                     {"type": "variable", "value": "store"},
                     {"type": "text", "value": " "},
@@ -4933,6 +5091,8 @@ class PipelineCanvas(QGraphicsView):
     def add_node(self, node_type: str, position=None, *, key: str | None = None, config=None, locked=False, record=True):
         self._counter += 1
         key = key or f"{node_type}-{self._counter}"
+        if config is None:
+            config = self.default_config(node_type)
         node = PipelineNode(self, key, node_type, config, locked)
         if position is None:
             position = (350 + (self._counter % 4) * 210, 90 + (self._counter % 3) * 145)
@@ -5176,7 +5336,7 @@ class PipelineCanvas(QGraphicsView):
             "tag": "",
             "tags": [],
         }
-        workspace = load_workspace_settings()
+        workspace = self.workspace_settings
         safe_store = re.sub(r'[\\/:*?"<>|]+', "_", parsed.store).strip(" .") or "Поставка"
         variables.update({
             "working": str(workspace.working_root),
@@ -5202,7 +5362,7 @@ class PipelineCanvas(QGraphicsView):
                 "DD-MM": now.strftime("%d-%m"),
                 "YYYY-MM-DD": now.strftime("%Y-%m-%d"),
             }.get(node.config.get("date_format", "DD.MM"), now.strftime("%d.%m"))
-            base = str(node.config.get("path", ""))
+            base = folder_base_path(node.config)
             for key, value in folder_context.items():
                 if isinstance(value, str):
                     base = base.replace(f"{{{key}}}", value)
@@ -5246,6 +5406,8 @@ class PipelineCanvas(QGraphicsView):
                 allowed_ports = matched or {"Остальное"}
             elif node.node_type == "classifier":
                 matched = [item for item in node.config.get("categories", ()) if evaluate_pipeline_rule(item, context)]
+                if node.config.get("match_mode") == "first":
+                    matched = matched[:1]
                 allowed_ports = {item["id"] for item in matched} or {"Не определено"}
                 context["category"] = ", ".join(item["name"] for item in matched)
                 observed_context["category"] = context["category"] or "Не определено"
@@ -5371,6 +5533,134 @@ class PipelineCanvas(QGraphicsView):
         self.validation_changed.emit(message, bool(errors))
 
 
+def _route_segments(name: str) -> list[dict[str, str]]:
+    return [
+        {"type": "variable", "value": "date"},
+        {"type": "text", "value": "/"},
+        {"type": "variable", "value": "period"},
+        {"type": "text", "value": f"/{name}"},
+    ]
+
+
+def _workflow_rule_profile(key: str, title: str, processing: str) -> dict:
+    classifier = {
+        "match_mode": "first",
+        "categories": [
+            {
+                "id": "stickers_name",
+                "name": "Стикеры · ключевые слова",
+                "mode": "any",
+                "rules": [
+                    {"field": "file_name", "operator": "contains", "value": "стики"},
+                    {"field": "file_name", "operator": "contains", "value": "ст+шк"},
+                    {"field": "text", "operator": "contains", "value": "стики"},
+                    {"field": "text", "operator": "contains", "value": "ст+шк"},
+                ],
+            },
+            {
+                "id": "stickers_size",
+                "name": "Стикеры · меньше A4",
+                "mode": "all",
+                "rules": [
+                    {"field": "page_width_mm", "operator": "less_than", "value": "195"},
+                    {"field": "page_height_mm", "operator": "less_than", "value": "280"},
+                ],
+            },
+            {
+                "id": "orders",
+                "name": "Лист поставки",
+                "mode": "all",
+                "rules": [{"field": "page_format", "operator": "equals", "value": "A4"}],
+            },
+        ],
+    }
+    folder = lambda segments: {
+        "storage": "Локально",
+        "action": "Копировать",
+        "path": "{working}",
+        "template_segments": segments,
+    }
+    nodes = [
+        ("entry", "entry", 32, 320, {
+            "periods": copy.deepcopy(list(DEFAULT_PIPELINE_PERIODS)),
+            "allow_without_articles": True,
+        }),
+        ("classifier", "classifier", 240, 288, classifier),
+        ("sticker_cardson", "folder", 480, 32, folder(_route_segments("Кардсон"))),
+        ("unknown", "folder", 480, 560, folder(_route_segments("Требует проверки"))),
+        ("mugs", "except", 480, 256, {"groups": [{"id": "mugs", "name": "Кружки", "keywords": ["кружка", "кружки"]}]}),
+        ("mug_cardson", "folder", 720, 160, folder(_route_segments("Кардсон"))),
+        ("market", "marketplace", 720, 384, {}),
+        ("pdf_wb", "folder", 960, 304, folder(_route_segments("ВБ"))),
+        ("pdf_ozon", "folder", 960, 432, folder(_route_segments("Озон"))),
+        ("pdf_review", "folder", 960, 560, folder(_route_segments("Требует проверки"))),
+        ("articles", "articles", 1200, 320, {}),
+    ]
+    edges = [
+        ("entry", "PDF", "classifier"),
+        ("classifier", "stickers_name", "sticker_cardson"),
+        ("classifier", "stickers_size", "sticker_cardson"),
+        ("classifier", "orders", "mugs"),
+        ("classifier", "Не определено", "unknown"),
+        ("mugs", "mugs", "mug_cardson"),
+        ("mugs", "Остальное", "market"),
+        ("mug_cardson", "Далее", "articles"),
+        ("market", "WB", "pdf_wb"),
+        ("market", "Ozon", "pdf_ozon"),
+        ("market", "Не определено", "pdf_review"),
+        ("pdf_wb", "Далее", "articles"),
+        ("pdf_ozon", "Далее", "articles"),
+        ("pdf_review", "Далее", "articles"),
+    ]
+    nodes.extend([
+        ("result_mugs", "except", 1424, 288, {"groups": [{"id": "mugs", "name": "Кружки", "keywords": ["кружка", "кружки"]}]}),
+        ("mug_layout", "mug_layout", 1648, 144, {}),
+        ("final_cardson", "folder", 1888, 144, folder(_route_segments("Кардсон"))),
+    ])
+    edges.extend([
+        ("articles", "Далее", "result_mugs"),
+        ("result_mugs", "mugs", "mug_layout"),
+        ("mug_layout", "Далее", "final_cardson"),
+    ])
+    previous = "result_mugs"
+    if processing == "resize":
+        nodes.append(("resizer", "resizer", 1648, 400, {"preset": "Параметр назначения"}))
+        edges.append((previous, "Остальное", "resizer"))
+        previous = "resizer"
+        assignments = ()
+    elif processing == "manual":
+        nodes.append(("manual", "manual", 1648, 400, {
+            "input_path": "{manual_input}/{delivery}",
+            "ready_path": "{manual_ready}/{delivery}",
+        }))
+        edges.append((previous, "Остальное", "manual"))
+        previous = "manual"
+        assignments = ()
+    else:
+        previous = "result_mugs"
+        assignments = ()
+    nodes.extend([
+        ("result_market", "marketplace", 1888, 384, {}),
+        ("final_wb", "folder", 2128, 304, folder(_route_segments("ВБ"))),
+        ("final_ozon", "folder", 2128, 432, folder(_route_segments("Озон"))),
+        ("final_review", "folder", 2128, 560, folder(_route_segments("Требует проверки"))),
+    ])
+    edges.extend([
+        (previous, "Остальное" if previous == "result_mugs" else "Далее", "result_market"),
+        ("result_market", "WB", "final_wb"),
+        ("result_market", "Ozon", "final_ozon"),
+        ("result_market", "Не определено", "final_review"),
+    ])
+    return {
+        "key": key,
+        "title": title,
+        "builtin_revision": 2,
+        "assignments": assignments,
+        "nodes": tuple(nodes),
+        "edges": tuple(edges),
+    }
+
+
 PIPELINE_PROFILES = (
     {
         "key": "resize",
@@ -5448,6 +5738,30 @@ PIPELINE_PROFILES = (
             ("sticker_tag", "Далее", "stickers_folder"),
         ),
     },
+    _workflow_rule_profile("rules-resize", "Поставки · RexArticles → RexResizer", "resize"),
+    _workflow_rule_profile("rules-direct-png", "Поставки · PNG без Resize", "direct"),
+    _workflow_rule_profile("rules-manual", "Поставки · Ручная раскладка", "manual"),
+    {
+        "key": "rules-external-shulpinchik",
+        "title": "Сторонняя обработка · Шульпинчик",
+        "builtin_revision": 1,
+        "assignments": (),
+        "nodes": (
+            ("entry", "entry", 64, 192, {
+                "periods": copy.deepcopy(list(DEFAULT_PIPELINE_PERIODS)),
+                "allow_without_articles": True,
+            }),
+            ("external", "folder", 320, 192, {
+                "storage": "Локально",
+                "action": "Копировать",
+                "path": "{working}",
+                "template_segments": [
+                    {"type": "text", "value": "Сторонее/Шульпинчик"},
+                ],
+            }),
+        ),
+        "edges": (("entry", "PDF", "external"),),
+    },
 )
 
 class PipelineLayoutPage(QWidget):
@@ -5461,12 +5775,17 @@ class PipelineLayoutPage(QWidget):
         "marketplace": "WB / Ozon",
         "articles": "RexArticles",
         "resizer": "RexResizer",
+        "mug_layout": "Автораскладка кружек",
         "manual": "Ручная работа",
     }
 
-    def __init__(self, profile_store: PipelineProfileStore | None = None, parent=None):
+    def __init__(self, profile_store: PipelineProfileStore | None = None, workspace_settings: WorkspaceSettings | None = None, parent=None):
         super().__init__(parent)
         self.profile_store = profile_store
+        self.workspace_settings = workspace_settings or load_workspace_settings()
+        self.current_property_node: PipelineNode | None = None
+        self.folder_base_field: QLineEdit | None = None
+        self.folder_path_mode_combo: QComboBox | None = None
         self.profiles = copy.deepcopy(profile_store.profiles() if profile_store else list(PIPELINE_PROFILES))
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 18)
@@ -5547,7 +5866,7 @@ class PipelineLayoutPage(QWidget):
         self.canvas_stack = QStackedWidget()
         self.canvases: dict[str, PipelineCanvas] = {}
         for profile in self.profiles:
-            canvas = PipelineCanvas(profile)
+            canvas = PipelineCanvas(profile, workspace_settings=self.workspace_settings)
             canvas.node_selected.connect(self.show_node_properties)
             canvas.validation_changed.connect(self.show_validation)
             canvas.test_status_changed.connect(self.show_test_status)
@@ -5588,6 +5907,20 @@ class PipelineLayoutPage(QWidget):
     def current_canvas(self) -> PipelineCanvas:
         return self.canvas_stack.currentWidget()
 
+    def update_workspace_settings(self, settings: WorkspaceSettings) -> None:
+        self.workspace_settings = settings
+        for canvas in self.canvases.values():
+            canvas.set_workspace_settings(settings)
+        if (
+            self.current_property_node is not None
+            and self.current_property_node.node_type == "folder"
+            and self.folder_base_field is not None
+            and self._folder_path_mode(self.current_property_node.config) == "working"
+        ):
+            template = folder_base_path(self.current_property_node.config)
+            resolved, _missing = render_template(template, {"working": str(settings.working_root)})
+            self.folder_base_field.setText(resolved)
+
     def save_profiles(self) -> None:
         if not self.profile_store:
             QMessageBox.warning(self, "Макет", "Хранилище профилей недоступно.")
@@ -5617,7 +5950,7 @@ class PipelineLayoutPage(QWidget):
 
     def _register_profile(self, profile: dict) -> None:
         self.profiles.append(profile)
-        canvas = PipelineCanvas(profile)
+        canvas = PipelineCanvas(profile, workspace_settings=self.workspace_settings)
         canvas.node_selected.connect(self.show_node_properties)
         canvas.validation_changed.connect(self.show_validation)
         canvas.test_status_changed.connect(self.show_test_status)
@@ -5747,6 +6080,9 @@ class PipelineLayoutPage(QWidget):
         self.validation.style().polish(self.validation)
 
     def show_node_properties(self, node) -> None:
+        self.current_property_node = node
+        self.folder_base_field = None
+        self.folder_path_mode_combo = None
         clear_layout(self.properties_layout)
         if node is None:
             self.properties_layout.addWidget(label("Выберите узел на холсте", "muted"))
@@ -5759,8 +6095,28 @@ class PipelineLayoutPage(QWidget):
             self.properties_layout.addSpacing(8)
             self.properties_layout.addWidget(label("ДОСТУПНЫЕ ПЕРЕМЕННЫЕ", "eyebrow"))
             self.properties_layout.addWidget(label(" · ".join(PIPELINE_VARIABLES.values()), "detailValue"))
+            allow_direct = QCheckBox("Разрешить ветки без RexArticles")
+            allow_direct.setChecked(bool(node.config.get("allow_without_articles")))
+            allow_direct.stateChanged.connect(
+                lambda _state, widget=allow_direct: self._set_node_value(
+                    node, "allow_without_articles", widget.isChecked()
+                )
+            )
+            self.properties_layout.addWidget(allow_direct)
+            self.properties_layout.addWidget(label(
+                "Для стикеров и поставок, которые только распределяются по папкам.", "muted"
+            ))
             self._period_properties(node)
         elif node.node_type == "classifier":
+            self.properties_layout.addWidget(label("ПОРЯДОК СОВПАДЕНИЙ", "eyebrow"))
+            match_mode = QComboBox()
+            match_mode.addItem("Первое совпавшее правило", "first")
+            match_mode.addItem("Все совпавшие правила", "all")
+            match_mode.setCurrentIndex(max(0, match_mode.findData(node.config.get("match_mode", "all"))))
+            match_mode.currentIndexChanged.connect(
+                lambda _index, widget=match_mode: self._set_node_value(node, "match_mode", widget.currentData())
+            )
+            self.properties_layout.addWidget(match_mode)
             self._rule_collection_properties(node, "categories", "КАТЕГОРИИ", "Добавить категорию")
         elif node.node_type == "condition":
             self._rule_collection_properties(node, "groups", "ВЕТКИ УСЛОВИЙ", "Добавить ветку")
@@ -5793,6 +6149,9 @@ class PipelineLayoutPage(QWidget):
             preset.setCurrentText(node.config.get("preset", "Параметр назначения"))
             preset.currentTextChanged.connect(lambda value: self._set_node_value(node, "preset", value))
             self.properties_layout.addWidget(preset)
+        elif node.node_type == "mug_layout":
+            self.properties_layout.addWidget(label("Принимает найденные принты кружек.", "muted"))
+            self.properties_layout.addWidget(label("Экспортированные PNG передаются следующим узлам.", "tag"))
         elif node.node_type == "manual":
             self._path_property(node, "ПАПКА ДЛЯ РУЧНОЙ РАБОТЫ", "input_path", "{manual_input}", browse=True)
             self._path_property(node, "ПАПКА ГОТОВЫХ РАСКЛАДОК", "ready_path", "{manual_ready}", browse=True)
@@ -5812,7 +6171,37 @@ class PipelineLayoutPage(QWidget):
         action.setCurrentText(node.config.get("action", "Копировать"))
         action.currentTextChanged.connect(lambda value: self._set_node_value(node, "action", value))
         self.properties_layout.addWidget(action)
-        self._path_property(node, "ОСНОВНОЙ ПУТЬ", "path", "{working}", browse=True)
+        self.properties_layout.addWidget(label("ОСНОВНОЙ ПУТЬ", "eyebrow"))
+        path_mode = QComboBox()
+        path_mode.setObjectName("folderPathMode")
+        self.folder_path_mode_combo = path_mode
+        path_mode.addItem("Рабочая папка", "working")
+        path_mode.addItem("Свой путь", "custom")
+        current_mode = self._folder_path_mode(node.config)
+        path_mode.setCurrentIndex(max(0, path_mode.findData(current_mode)))
+        path_mode.currentIndexChanged.connect(
+            lambda _index, widget=path_mode: self._change_folder_path_mode(node, widget.currentData(), widget)
+        )
+        self.properties_layout.addWidget(path_mode)
+        path_row = QHBoxLayout()
+        path_row.setSpacing(6)
+        if current_mode == "working":
+            template = folder_base_path(node.config)
+            resolved, _missing = render_template(template, {"working": str(self.workspace_settings.working_root)})
+            path_field = QLineEdit(resolved)
+            path_field.setReadOnly(True)
+            path_field.setToolTip(template)
+        else:
+            path_field = QLineEdit(folder_base_path(node.config))
+            path_field.editingFinished.connect(lambda field=path_field: self._set_custom_folder_path(node, field.text()))
+        path_field.setObjectName("folderBasePath")
+        self.folder_base_field = path_field
+        path_row.addWidget(path_field, 1)
+        if current_mode == "custom":
+            browse_button = button("…", "compactButton")
+            browse_button.clicked.connect(lambda: self._browse_node_path(node, "path", path_field))
+            path_row.addWidget(browse_button)
+        self.properties_layout.addLayout(path_row)
         self._template_property(node)
         self.properties_layout.addWidget(label("ФОРМАТ ДАТЫ", "eyebrow"))
         date_format = QComboBox()
@@ -5823,6 +6212,54 @@ class PipelineLayoutPage(QWidget):
         self.properties_layout.addWidget(label("СУФФИКСЫ · МОСКВА UTC+3", "eyebrow"))
         self.properties_layout.addWidget(label("Период берётся из настроек узла «Вход файлов».", "detailValue"))
         self.properties_layout.addWidget(label("Существующая папка используется повторно", "muted"))
+
+    @staticmethod
+    def _folder_path_mode(config: dict) -> str:
+        explicit = str(config.get("path_mode", ""))
+        if explicit in {"working", "custom"}:
+            return explicit
+        return "working" if str(config.get("path", "")).startswith("{working}") else "custom"
+
+    def _change_folder_path_mode(self, node: PipelineNode, mode: str, widget: QComboBox | None = None) -> None:
+        current = self._folder_path_mode(node.config)
+        if mode == current:
+            return
+        if mode == "custom":
+            initial = str(node.config.get("custom_path", "")) or str(self.workspace_settings.working_parent)
+            selected = QFileDialog.getExistingDirectory(self, "Выберите папку", initial)
+            if not selected:
+                if widget is not None:
+                    widget.blockSignals(True)
+                    widget.setCurrentIndex(max(0, widget.findData(current)))
+                    widget.blockSignals(False)
+                return
+            node.config["working_path"] = folder_base_path(node.config)
+            node.config["path_mode"] = "custom"
+            node.config["custom_path"] = selected
+            node.config["path"] = selected
+            node.config["storage"] = "Локально"
+            node.config.pop("legacy_path", None)
+        else:
+            node.config["custom_path"] = folder_base_path(node.config)
+            working_path = str(node.config.get("working_path", ""))
+            node.config["path_mode"] = "working"
+            node.config["working_path"] = working_path if working_path.startswith("{working}") else "{working}"
+            node.config["path"] = node.config["working_path"]
+        node.refresh()
+        node.canvas.validate_graph()
+        node.canvas.record_history()
+        self.show_node_properties(node)
+
+    def _set_custom_folder_path(self, node: PipelineNode, value: str) -> None:
+        path = str(value).strip()
+        node.config["path_mode"] = "custom"
+        node.config["custom_path"] = path
+        node.config["path"] = path
+        node.config["storage"] = "Локально"
+        node.config.pop("legacy_path", None)
+        node.refresh()
+        node.canvas.validate_graph()
+        node.canvas.record_history()
 
     def _period_properties(self, node: PipelineNode) -> None:
         self.properties_layout.addWidget(label("ПЕРИОДЫ · МОСКВА UTC+3", "eyebrow"))
@@ -6030,6 +6467,8 @@ class PipelineLayoutPage(QWidget):
         field.setText(selected)
         if node.node_type == "folder":
             node.config["storage"] = "Локально"
+            node.config["path_mode"] = "custom"
+            node.config["custom_path"] = selected
             node.config.pop("legacy_path", None)
         self._set_node_value(node, key, selected)
 
@@ -7116,13 +7555,14 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(ArticlesPage(self.ingestion, self.workflow))
         self.pages.addWidget(ResizerPage(self.workflow))
         self.pages.addWidget(FinalProcessingPage(self.workflow))
-        self.pages.addWidget(MugLayoutPage(mug_preset_store, preferences_store=mug_preferences_store))
+        self.pages.addWidget(MugLayoutPage(mug_preset_store, preferences_store=mug_preferences_store, workflow=self.workflow))
         self.pages.addWidget(HistoryPage(self.workflow))
-        self.pages.addWidget(PipelineLayoutPage(self.profile_store))
+        self.pages.addWidget(PipelineLayoutPage(self.profile_store, self.workspace_settings))
         self.pages.addWidget(SettingsPage(self.workspace_settings))
         self.articles_page = self.pages.widget(1)
         self.resizer_page = self.pages.widget(2)
         self.mug_layout_page = self.pages.widget(4)
+        self.pipeline_layout_page = self.pages.widget(6)
         self.settings_page = self.pages.widget(7)
         self.articles_page.settings_requested.connect(self.open_rexarticles_settings)
         self.articles_page.pdf_import_requested.connect(self.open_pdf_import)
@@ -7136,6 +7576,7 @@ class MainWindow(QMainWindow):
     def _workspace_settings_changed(self, settings: WorkspaceSettings) -> None:
         self.workspace_settings = settings
         self.workflow.settings = settings
+        self.pipeline_layout_page.update_workspace_settings(settings)
 
     def closeEvent(self, event) -> None:
         # Late parser results must not reopen setup dialogs after the window closes.

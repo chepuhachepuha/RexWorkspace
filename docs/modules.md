@@ -4,10 +4,10 @@
 | --- | --- | --- |
 | `rex_workspace/app.py` | Qt UI, страницы, диалоги, pipeline canvas и DI в `MainWindow`. | `theme.py`, UI-тесты |
 | `rex_workspace/workflow.py` | `WorkflowJob`, `WorkflowStage`, `WorkflowArtifact`, SQLite repository и журнал операций. | `workflow_service.py` |
-| `rex_workspace/workflow_service.py` | Координатор checkpoint-ов и рабочих папок. | `pipeline_engine.py`, `file_operations.py` |
+| `rex_workspace/workflow_service.py` | Координатор checkpoint-ов и рабочих папок, включая явно разрешённые PDF-only ветки. | `pipeline_engine.py`, `file_operations.py` |
 | `rex_workspace/pipeline_engine.py` | Чистые `PipelineExecutor`, `ExecutionPlan`, `PlannedAction`. | Pipeline canvas/tests |
 | `rex_workspace/file_operations.py` | Безопасный локальный copy/move executor и повторы. | `workflow.py` |
-| `rex_workspace/pipeline_profiles.py` | JSON-профили, назначения магазинов и миграция удалённых облачных узлов. | `PipelineLayoutPage`, `StoreSetupDialog` |
+| `rex_workspace/pipeline_profiles.py` | JSON-профили, назначения магазинов, добавление новых встроенных заготовок и миграция удалённых облачных узлов. | `PipelineLayoutPage`, `StoreSetupDialog` |
 | `rex_workspace/workspace_settings.py` | `workspace.json`: рабочая папка и очистка устаревшего облачного состояния. | Settings UI |
 | `rex_workspace/parsing.py` | WB/Ozon parser и общий PDF cache/service. | `SuppliesPage` |
 | `rex_workspace/rexarticles_engine.py` | Поиск, matcher-ы, override и сборка найденных файлов. | `rexarticles_settings.py`, `ArticlesPage` |
@@ -26,7 +26,8 @@
 - `LocalRouteExecutor.execute(job_id, operations)` не перезаписывает конфликтующий файл и безопасно повторяет уже завершённые операции.
 - `WorkflowCoordinator.create_job()/confirm_pdf()/complete_articles()/complete_resize()/refresh_manual_inputs()/confirm_final()` выполняет переходы этапов.
 - `PipelineProfileStore.assign(store, marketplace, profile_key)` хранит назначение; активные job не пересчитываются.
-- `WorkspaceSettings` содержит только `working_parent` и вычисляемый `working_root`.
+- `WorkspaceSettings` содержит только `working_parent` и вычисляемый `working_root`; один экземпляр передаётся workflow и редактору конвейера.
+- Узел «Папка» хранит `path_mode`: рабочий режим следует за `working_root`, пользовательский сохраняет абсолютный локальный путь.
 - `LocalRouteExecutor` принимает только `storage="Локально"` и абсолютные пути; весь набор операций проверяется до I/O.
 - `collect_found_prints(result, destination)` блокирует ненайденные позиции и копирует уникальные найденные файлы.
 - `pack_prints(items, preset, margins, gap_mm=..., forced_solo_paths=...)` возвращает детерминированный `LayoutResult`; видимая заливка остаётся внутри `CanvasMargins`, A3 ограничен четырьмя принтами на листе, специальные пары расходятся жёсткими рамками к противоположным краям и центрируются по перпендикулярной оси без глобального зазора, запрещённые смеси ориентаций и третий принт рядом с парой вертикальных рамок на книжном либо горизонтальных рамок на альбомном отбрасываются, а указанные solo-принты получают отдельные листы.
