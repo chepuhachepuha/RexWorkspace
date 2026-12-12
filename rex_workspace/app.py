@@ -1,4 +1,5 @@
 import copy
+import math
 import re
 import sys
 from datetime import datetime, timedelta, timezone
@@ -6,8 +7,8 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QObject, QRunnable, QSize, Qt, QThreadPool, Signal, QTimer
+from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPixmap, QShortcut, QTextDocument, QTextOption
 import fitz
 
 from PySide6.QtWidgets import (
@@ -38,6 +39,9 @@ from PySide6.QtWidgets import (
     QSplitter,
     QSizePolicy,
     QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -109,7 +113,8 @@ from .rexresizer_settings import (
     store_types as resizer_store_types,
     stores as resizer_stores,
 )
-from .theme import APP_STYLE
+from . import design_tokens as t
+from .theme import ActionBar, WrappedText, apply_theme, equip_icon, inset, scroll_content, set_ui
 from .workflow import DATABASE_FILE as WORKFLOW_DATABASE_FILE, ExecutionPlan, PlannedAction, WorkflowArtifact, WorkflowJob, WorkflowRepository, WorkflowStage
 from .workflow_service import WorkflowCoordinator, register_store, store_is_configured
 from .workspace_settings import WorkspaceSettings, cleanup_removed_yandex_state, load_workspace_settings, save_workspace_settings
@@ -127,6 +132,18 @@ def button(text: str, name: str = "secondaryButton") -> QPushButton:
     widget = QPushButton(text)
     widget.setObjectName(name)
     widget.setCursor(Qt.CursorShape.PointingHandCursor)
+    roles = {
+        "primaryButton": "primary", "secondaryButton": "secondary",
+        "ghostButton": "ghost", "dangerButton": "destructive",
+        "dangerCompactButton": "destructive", "compactButton": "icon",
+        "articlesToolButton": "secondary", "articlesInlineButton": "tertiary",
+        "thumbnailButton": "icon",
+    }
+    set_ui(widget, role=roles.get(name, "secondary"))
+    if name in ("compactButton", "thumbnailButton", "dangerCompactButton"):
+        size = t.ICON_TARGET if name == "compactButton" else t.DENSE_TARGET
+        widget.setFixedSize(size, size)
+        set_ui(widget, density="dense" if size == t.DENSE_TARGET else "icon")
     return widget
 
 
@@ -169,7 +186,7 @@ def collect_pdf_paths(paths) -> list[str]:
 
 
 class StatusDot(QWidget):
-    def __init__(self, color: str = "#52c78b", parent=None):
+    def __init__(self, color: str = t.SUCCESS, parent=None):
         super().__init__(parent)
         self.color = QColor(color)
         self.setFixedSize(14, 14)
@@ -188,20 +205,14 @@ class StepCard(QFrame):
     def __init__(self, number: str, title: str, detail: str, state: str = "idle", parent=None):
         super().__init__(parent)
         self.setObjectName("softPanel")
-        if state == "current":
-            self.setStyleSheet("QFrame#softPanel { border: 1px solid #6775d9; background: #20263a; }")
-        elif state == "done":
-            self.setStyleSheet("QFrame#softPanel { background: #17251f; border: 1px solid #284c3a; }")
+        tone = {"current": "info", "done": "success"}.get(state)
+        set_ui(self, tone=tone)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(11, 10, 11, 10)
-        layout.setSpacing(5)
-        badge = label(number, "tag")
-        badge.setFixedSize(25, 25)
+        inset(layout)
+        layout.setSpacing(t.LABEL_GAP)
+        badge = set_ui(label(number, "tag"), role="badge", tone=tone)
+        badge.setFixedSize(t.DENSE_TARGET, t.DENSE_TARGET)
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        if state == "current":
-            badge.setStyleSheet("background:#7c8cff; color:white; border-radius:7px;")
-        elif state == "done":
-            badge.setStyleSheet("background:#234434; color:#69d29a; border-radius:7px;")
         layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(label(title, "sectionTitle"))
         layout.addWidget(label(detail, "muted"))
@@ -212,7 +223,7 @@ class RouteRow(QFrame):
         super().__init__(parent)
         self.setObjectName("softPanel")
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 7, 8, 7)
+        layout.setContentsMargins(t.PANEL_INSET, t.ITEM_GAP, t.ITEM_GAP, t.ITEM_GAP)
         title_label = label(title)
         title_label.setMinimumWidth(120)
         layout.addWidget(title_label)
@@ -228,8 +239,8 @@ class SupplyDetail(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.content_layout = QVBoxLayout(self)
-        self.content_layout.setContentsMargins(18, 18, 18, 18)
-        self.content_layout.setSpacing(14)
+        self.content_layout.setContentsMargins(t.PAGE_INSET, t.PAGE_INSET, t.PAGE_INSET, t.PAGE_INSET)
+        self.content_layout.setSpacing(t.SECTION_GAP)
         self.supply_index = -1
 
     def set_supply(self, supply: Supply, supply_index: int = -1) -> None:
@@ -237,7 +248,7 @@ class SupplyDetail(QWidget):
         clear_layout(self.content_layout)
         top = QHBoxLayout()
         title_box = QVBoxLayout()
-        title_box.setSpacing(3)
+        title_box.setSpacing(t.LABEL_GAP)
         title_box.addWidget(label(supply.title, "detailTitle"))
         title_box.addWidget(label(f"{supply.file_name}  ·  {supply.marketplace}  ·  {supply.article_count} артикулов", "detailMeta"))
         top.addLayout(title_box, 1)
@@ -248,7 +259,7 @@ class SupplyDetail(QWidget):
         parser_panel = QFrame()
         parser_panel.setObjectName("softPanel")
         parser_layout = QVBoxLayout(parser_panel)
-        parser_layout.setContentsMargins(12, 8, 12, 8)
+        parser_layout.setContentsMargins(t.PANEL_INSET, t.ITEM_GAP, t.PANEL_INSET, t.ITEM_GAP)
         parser_layout.setSpacing(0)
         if supply.parsed_stores:
             for store_name, article_count in supply.parsed_stores:
@@ -263,7 +274,7 @@ class SupplyDetail(QWidget):
         self.content_layout.addWidget(parser_panel)
 
         steps = QHBoxLayout()
-        steps.setSpacing(8)
+        steps.setSpacing(t.ITEM_GAP)
         stage_index = {
             "Требует внимания": 0,
             "Распределение": 1,
@@ -280,9 +291,9 @@ class SupplyDetail(QWidget):
         if supply.warning:
             warning = QFrame()
             warning.setObjectName("softPanel")
-            warning.setStyleSheet("QFrame#softPanel { background:#29241a; border:1px solid #5b4726; }")
+            set_ui(warning, tone="warning")
             warning_layout = QHBoxLayout(warning)
-            warning_layout.addWidget(StatusDot("#d9a955"))
+            warning_layout.addWidget(StatusDot(t.WARNING))
             warning_layout.addWidget(label(supply.warning), 1)
             self.content_layout.addWidget(warning)
 
@@ -290,7 +301,7 @@ class SupplyDetail(QWidget):
         classification = QFrame()
         classification.setObjectName("softPanel")
         classification_layout = QVBoxLayout(classification)
-        classification_layout.setSpacing(9)
+        classification_layout.setSpacing(t.ITEM_GAP)
         classification_top = QHBoxLayout()
         classification_top.addWidget(label("Подтип", "muted"))
         subtype = QComboBox()
@@ -328,7 +339,7 @@ class SupplyDetail(QWidget):
             action.setObjectName("softPanel")
             action_layout = QHBoxLayout(action)
             action_text = QVBoxLayout()
-            action_text.setSpacing(3)
+            action_text.setSpacing(t.LABEL_GAP)
             action_text.addWidget(label(supply.action_title, "sectionTitle"))
             action_text.addWidget(label(supply.action_detail, "muted"))
             action_layout.addLayout(action_text, 1)
@@ -339,7 +350,7 @@ class SupplyDetail(QWidget):
 
         self.content_layout.addWidget(label("РАБОЧИЕ ГРУППЫ", "eyebrow"))
         groups = QHBoxLayout()
-        groups.setSpacing(7)
+        groups.setSpacing(t.ITEM_GAP)
         for group in supply.groups:
             groups.addWidget(label(group, "tag"))
         groups.addStretch()
@@ -415,11 +426,11 @@ class SupplyCard(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(f"{supply.store} · {', '.join(supply.tags) or 'без тегов'}")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(11, 9, 11, 9)
-        layout.setSpacing(5)
+        layout.setContentsMargins(t.PANEL_INSET, t.ITEM_GAP, t.PANEL_INSET, t.ITEM_GAP)
+        layout.setSpacing(t.LABEL_GAP)
         title_row = QHBoxLayout()
         title = label(supply.title)
-        title.setStyleSheet("font-weight: 600; background: transparent;")
+        set_ui(title, role="emphasis")
         title_row.addWidget(title, 1)
         title_row.addWidget(label(f"{supply.article_count} шт.", "tag"))
         layout.addLayout(title_row)
@@ -431,31 +442,40 @@ class RouteQueueRow(QPushButton):
         super().__init__(parent)
         self.setObjectName("deliveryQueueRow")
         self.setCheckable(True)
-        self.setMinimumHeight(76)
+        self.setMinimumHeight(t.ROW_HEIGHT)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(11, 8, 11, 8)
-        layout.setSpacing(4)
-        top = QHBoxLayout()
+        layout.setContentsMargins(t.PANEL_INSET, t.ITEM_GAP, t.PANEL_INSET, t.ITEM_GAP)
+        layout.setSpacing(t.LABEL_GAP)
         name = label(title)
         self.title_label = name
-        name.setStyleSheet("font-weight:600; background:transparent;")
+        set_ui(name, role="emphasis")
         name.setMinimumWidth(0)
         name.setToolTip(title)
         name.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        top.addWidget(name, 1)
-        status_name = "warningChip" if status in {"Требует проверки", "Ошибка"} else "tag"
-        status_label = label(status, status_name)
+        layout.addWidget(name)
+        tone = {"Требует проверки": "warning", "Ошибка": "danger"}.get(status)
+        status_label = set_ui(label(status, "tag"), tone=tone)
         status_label.setWordWrap(False)
-        top.addWidget(status_label)
-        layout.addLayout(top)
+        layout.addWidget(status_label, 0, Qt.AlignmentFlag.AlignLeft)
         metadata_label = label(metadata, "cardMeta")
         route_label = label(f"Маршрут: {route}", "cardMeta")
         layout.addWidget(metadata_label)
         layout.addWidget(route_label)
-        title_height = name.fontMetrics().boundingRect(0, 0, 190, 1000, Qt.TextFlag.TextWordWrap, title).height()
-        metadata_height = metadata_label.fontMetrics().boundingRect(0, 0, 300, 1000, Qt.TextFlag.TextWordWrap, metadata).height()
-        route_height = route_label.fontMetrics().boundingRect(0, 0, 300, 1000, Qt.TextFlag.TextWordWrap, route_label.text()).height()
-        self.setMinimumHeight(max(76, title_height + metadata_height + route_height + 30))
+        self._wrapped_labels = (name, metadata_label, route_label)
+        self.setAccessibleName(title)
+        self.setAccessibleDescription(f"{metadata}. {route}. {status}")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self):
+        layout = self.layout()
+        return QSize(0, layout.sizeHint().height()) if layout else super().sizeHint()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = max(1, event.size().width() - 2 * t.PANEL_INSET)
+        for caption in self._wrapped_labels:
+            caption.setFixedHeight(max(caption.fontMetrics().height(), caption.heightForWidth(width)))
+        self.updateGeometry()
 
 
 class RouteStageBlock(QFrame):
@@ -464,7 +484,7 @@ class RouteStageBlock(QFrame):
         self.title = title
         self.setObjectName("routeStageBlock")
         root = QHBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 10)
+        root.setContentsMargins(t.PANEL_INSET, t.ITEM_GAP, t.PANEL_INSET, t.ITEM_GAP)
         root.addWidget(label(title, "sectionTitle"))
         root.addStretch()
 
@@ -477,19 +497,18 @@ class RouteFolderBlock(QFrame):
         self.index = index
         self.setObjectName("routeFolderBlock")
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 10, 10)
-        root.setSpacing(5)
+        root.setContentsMargins(t.PANEL_INSET, t.ITEM_GAP, t.PANEL_INSET, t.ITEM_GAP)
+        root.setSpacing(t.LABEL_GAP)
         header = QHBoxLayout()
         header.addWidget(label(f"{destination.storage} · {destination.action}", "sectionTitle"), 1)
-        self.edit_button = button("✎", "compactButton")
-        self.edit_button.setToolTip("Изменить папку")
+        self.edit_button = equip_icon(button("", "compactButton"), "edit", "Изменить папку", icon_only=True)
         self.edit_button.clicked.connect(lambda: self.edit_requested.emit(self.index))
         header.addWidget(self.edit_button)
         root.addLayout(header)
-        self.path_label = label(destination.resolved_path or destination.path, "routePathLabel")
-        self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.path_label.setToolTip(destination.resolved_path or destination.path)
-        self.path_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        path = destination.resolved_path or destination.path
+        self.path_label = WrappedText(path, "Путь назначения")
+        self.path_label.setObjectName("routePathLabel")
+        self.path_label.setToolTip(path)
         root.addWidget(self.path_label)
 
 
@@ -503,8 +522,8 @@ class RouteDestinationBlocks(QScrollArea):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.container = QWidget()
         self.blocks_layout = QVBoxLayout(self.container)
-        self.blocks_layout.setContentsMargins(5, 5, 5, 5)
-        self.blocks_layout.setSpacing(8)
+        self.blocks_layout.setContentsMargins(t.LABEL_GAP, t.LABEL_GAP, t.LABEL_GAP, t.LABEL_GAP)
+        self.blocks_layout.setSpacing(t.ITEM_GAP)
         self.setWidget(self.container)
         self.folder_blocks: list[RouteFolderBlock] = []
         self.stage_blocks: list[RouteStageBlock] = []
@@ -539,25 +558,29 @@ class DestinationEditorDialog(QDialog):
         self.deleted = False
         self.setFixedWidth(440)
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 20, 20, 20)
-        root.setSpacing(10)
+        root.setContentsMargins(t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET)
+        root.setSpacing(t.ITEM_GAP)
         root.addWidget(label("Назначение", "dialogTitle"))
         self.action = QComboBox()
         self.action.addItems(("Копировать", "Переместить"))
         self.path = QLineEdit()
         self.path.setPlaceholderText("Выберите локальную папку")
         for title, widget in (("Действие", self.action),):
-            root.addWidget(label(title.upper(), "eyebrow"))
+            caption = label(title.upper(), "eyebrow")
+            caption.setBuddy(widget)
+            root.addWidget(caption)
             root.addWidget(widget)
         legacy_destination = bool(destination and destination.storage != "Локально")
         if legacy_destination:
             root.addWidget(label("Устаревшее назначение отключено. Выберите новую локальную папку.", "warningChip"))
             if destination.path:
                 root.addWidget(label(f"Прежний путь: {destination.path}", "muted"))
-        root.addWidget(label("ПУТЬ", "eyebrow"))
+        path_caption = label("ПУТЬ", "eyebrow")
+        path_caption.setBuddy(self.path)
+        root.addWidget(path_caption)
         path_row = QHBoxLayout()
         path_row.addWidget(self.path, 1)
-        browse = button("…", "compactButton")
+        browse = equip_icon(button("", "compactButton"), "more", "Выбрать папку", icon_only=True)
         browse.setToolTip("Выбрать локальную папку")
         browse.clicked.connect(self._browse_local_path)
         path_row.addWidget(browse)
@@ -605,15 +628,17 @@ class StoreSetupDialog(QDialog):
         self.setWindowTitle("Настройка нового магазина")
         self.setFixedWidth(520)
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 22, 22, 22)
-        root.setSpacing(10)
+        root.setContentsMargins(t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET)
+        root.setSpacing(t.ITEM_GAP)
         root.addWidget(label("Новый магазин", "dialogTitle"))
         root.addWidget(label("Перед продолжением укажите локальную папку принтов RexArticles.", "muted"))
         self.store_name = QLineEdit("" if store == "Не определён" else store)
+        self.store_name.setAccessibleName("Название магазина")
         self.store_name.setPlaceholderText("Название магазина")
         self.marketplace = label(marketplace, "detailValue")
         folder_row = QHBoxLayout()
         self.print_folder = QLineEdit()
+        self.print_folder.setAccessibleName("Локальная папка принтов")
         self.print_folder.setPlaceholderText("Локальная папка принтов")
         folder_row.addWidget(self.print_folder, 1)
         choose = button("Выбрать", "secondaryButton")
@@ -655,13 +680,50 @@ class StoreSetupDialog(QDialog):
         return self.store_name.text().strip(), self.print_folder.text().strip()
 
 
+class ReviewTextDelegate(QStyledItemDelegate):
+    """Wrap delivery review cells at word boundaries or inside a long path."""
+
+    @staticmethod
+    def _document(option, width):
+        document = QTextDocument()
+        document.setDocumentMargin(0)
+        document.setDefaultFont(option.font)
+        text_option = document.defaultTextOption()
+        text_option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        document.setDefaultTextOption(text_option)
+        document.setPlainText(option.text)
+        document.setTextWidth(max(1, width - 2 * t.ITEM_GAP))
+        return document
+
+    def sizeHint(self, option, index):
+        cell = QStyleOptionViewItem(option)
+        self.initStyleOption(cell, index)
+        width = self.parent().columnWidth(index.column())
+        document = self._document(cell, width)
+        return QSize(width, max(t.ROW_HEIGHT, math.ceil(document.size().height()) + 2 * t.LABEL_GAP))
+
+    def paint(self, painter, option, index):
+        cell = QStyleOptionViewItem(option)
+        self.initStyleOption(cell, index)
+        document = self._document(cell, cell.rect.width())
+        cell.text = ""
+        cell.widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, cell, painter, cell.widget)
+        painter.save()
+        painter.setClipRect(cell.rect)
+        painter.translate(cell.rect.x() + t.ITEM_GAP, cell.rect.y() + t.LABEL_GAP)
+        context = document.documentLayout().PaintContext()
+        context.palette = cell.palette
+        document.documentLayout().draw(painter, context)
+        painter.restore()
+
+
 class DeliveryReviewDialog(QDialog):
     def __init__(self, reviews, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Проверка отправки")
         self.resize(880, 430)
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 22, 22, 22)
+        root.setContentsMargins(t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET)
         root.addWidget(label("Проверка отправки", "dialogTitle"))
         root.addWidget(label("Итоговое сопоставление объектов и рассчитанных назначений", "muted"))
         table = QTableWidget(len(reviews), 2)
@@ -673,11 +735,17 @@ class DeliveryReviewDialog(QDialog):
                 f"{title} → {destination.storage} · {destination.action} · {destination.resolved_path or destination.path}"
                 for destination in destinations
             ) or f"{title} → маршрут не выбран"
-            table.setItem(row, 0, QTableWidgetItem(title))
-            table.setItem(row, 1, QTableWidgetItem(mapping))
+            for column, value in enumerate((title, mapping)):
+                cell = QTableWidgetItem(value)
+                cell.setToolTip(value)
+                table.setItem(row, column, cell)
         table.verticalHeader().setVisible(False)
-        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        table.horizontalHeader().resizeSection(0, t.ROUTE_COLUMNS_COMPACT[0])
         table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        table.setItemDelegate(ReviewTextDelegate(table))
+        table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().sectionResized.connect(lambda *_: table.resizeRowsToContents())
         root.addWidget(table)
         actions = QHBoxLayout()
         actions.addStretch()
@@ -697,17 +765,18 @@ class RouteReviewPage(QWidget):
         self.current_index = 0
         self.queue_rows: dict[int, RouteQueueRow] = {}
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 18)
-        root.setSpacing(10)
+        inset(root, t.SECTION_GAP)
+        root.setSpacing(t.SECTION_GAP)
         root.addWidget(label(title, "pageTitle"))
 
         content = QHBoxLayout()
-        content.setSpacing(12)
+        content.setSpacing(t.PANEL_INSET)
         queue_panel = QFrame()
         queue_panel.setObjectName("panel")
-        queue_panel.setFixedWidth(350)
+        self.queue_panel = queue_panel
+        queue_panel.setFixedWidth(t.ROUTE_COLUMNS_COMPACT[0])
         queue_layout = QVBoxLayout(queue_panel)
-        queue_layout.setContentsMargins(10, 12, 10, 10)
+        queue_layout.setContentsMargins(t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET)
         queue_header = QHBoxLayout()
         queue_header.addWidget(label(queue_title, "sectionTitle"))
         queue_header.addStretch()
@@ -717,7 +786,7 @@ class RouteReviewPage(QWidget):
         self.queue_container = QWidget()
         self.queue_items_layout = QVBoxLayout(self.queue_container)
         self.queue_items_layout.setContentsMargins(0, 0, 0, 0)
-        self.queue_items_layout.setSpacing(7)
+        self.queue_items_layout.setSpacing(t.ITEM_GAP)
         queue_scroll = QScrollArea()
         queue_scroll.setWidgetResizable(True)
         queue_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -727,14 +796,12 @@ class RouteReviewPage(QWidget):
 
         destination_panel = QFrame()
         destination_panel.setObjectName("panel")
-        destination_panel.setMinimumWidth(390)
+        destination_panel.setMinimumWidth(t.ROUTE_CENTER_MINIMUM)
         destination_layout = QVBoxLayout(destination_panel)
-        destination_layout.setContentsMargins(14, 12, 14, 12)
+        destination_layout.setContentsMargins(t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET)
         destination_header = QHBoxLayout()
-        destination_header.addWidget(label("Рассчитанные назначения", "sectionTitle"))
-        destination_header.addStretch()
-        self.add_button = button("＋", "ghostButton")
-        self.add_button.setToolTip("Добавить назначение")
+        destination_header.addWidget(label("Рассчитанные назначения", "sectionTitle"), 1)
+        self.add_button = equip_icon(button("", "compactButton"), "add", "Добавить назначение", icon_only=True)
         self.add_button.clicked.connect(self.add_destination)
         destination_header.addWidget(self.add_button)
         destination_layout.addLayout(destination_header)
@@ -745,15 +812,20 @@ class RouteReviewPage(QWidget):
 
         detail_panel = QFrame()
         detail_panel.setObjectName("panel")
-        detail_panel.setMinimumWidth(280)
-        detail_layout = QVBoxLayout(detail_panel)
-        detail_layout.setContentsMargins(18, 16, 18, 16)
-        detail_layout.setSpacing(12)
+        self.detail_panel = detail_panel
+        detail_panel.setFixedWidth(t.ROUTE_COLUMNS_COMPACT[1])
+        detail_panel_layout = QVBoxLayout(detail_panel)
+        inset(detail_panel_layout)
+        details = QWidget()
+        detail_layout = QVBoxLayout(details)
+        inset(detail_layout, t.NONE)
+        detail_layout.setSpacing(t.ITEM_GAP)
+        detail_panel_layout.addWidget(scroll_content(details, horizontal=False))
         detail_layout.addWidget(label("Сведения", "sectionTitle"))
-        self.detail_title = label("", "detailTitle")
+        self.detail_title = label("", "sectionTitle")
         detail_layout.addWidget(self.detail_title)
         self.detail_fields = QVBoxLayout()
-        self.detail_fields.setSpacing(8)
+        self.detail_fields.setSpacing(t.ITEM_GAP)
         detail_layout.addLayout(self.detail_fields)
         detail_layout.addStretch()
         self.manual_note = label("Ручные изменения действуют только для этой отправки.", "muted")
@@ -772,6 +844,14 @@ class RouteReviewPage(QWidget):
         footer.addWidget(self.confirm_button)
         root.addLayout(footer)
         self.rebuild_queue()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        compact = event.size().width() < t.COMPACT_BREAKPOINT
+        queue_width, detail_width = t.ROUTE_COLUMNS_COMPACT if compact else t.ROUTE_COLUMNS
+        self.queue_panel.setFixedWidth(queue_width)
+        self.detail_panel.setFixedWidth(detail_width)
+        inset(self.layout(), t.SECTION_GAP if compact else t.PAGE_INSET)
 
     def item_title(self, item) -> str:
         return getattr(item, "file_name", getattr(item, "title", "—"))
@@ -806,6 +886,9 @@ class RouteReviewPage(QWidget):
             row.clicked.connect(partial(self.select_delivery, index))
             self.queue_rows[index] = row
             self.queue_items_layout.addWidget(row)
+        if not self.items:
+            empty_message = "Добавьте PDF поставки" if isinstance(self, SuppliesPage) else "Нет результатов для отправки"
+            self.queue_items_layout.addWidget(label(empty_message, "muted"))
         self.queue_items_layout.addStretch()
         self.queue_count.setText(str(len(self.items)))
         if self.items:
@@ -832,9 +915,9 @@ class RouteReviewPage(QWidget):
             self.detail_fields.addWidget(label(value, "detailValue"))
         error = getattr(item, "parse_error", "") or getattr(item, "error", "")
         if error:
-            self.detail_fields.addWidget(label(error, "warningChip"))
+            self.detail_fields.addWidget(set_ui(label(error, "tag"), tone="danger"))
         self._render_destinations()
-        self.footer_status.setText(f"{self.item_title(item)}  ·  назначений: {len(item.destinations)}")
+        self.footer_status.setText(f"Назначений: {len(item.destinations)}")
 
     def _render_destinations(self) -> None:
         if not self.items:
@@ -1171,19 +1254,19 @@ class ToolPage(QWidget):
     def __init__(self, title: str, subtitle: str, action: str, stages: tuple[str, ...], parent=None):
         super().__init__(parent)
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 24, 28, 24)
-        root.setSpacing(18)
+        root.setContentsMargins(t.PAGE_INSET, t.PAGE_INSET, t.PAGE_INSET, t.PAGE_INSET)
+        root.setSpacing(t.SECTION_GAP)
         root.addWidget(label(title, "pageTitle"))
         panel = QFrame()
         panel.setObjectName("panel")
         panel_layout = QVBoxLayout(panel)
-        panel_layout.setContentsMargins(24, 24, 24, 24)
-        panel_layout.setSpacing(14)
+        panel_layout.setContentsMargins(t.LARGE_GAP, t.LARGE_GAP, t.LARGE_GAP, t.LARGE_GAP)
+        panel_layout.setSpacing(t.SECTION_GAP)
         panel_layout.addWidget(label("РАБОЧАЯ ОБЛАСТЬ", "eyebrow"))
         panel_layout.addWidget(label("Инструмент пока работает как самостоятельный раздел макета.", "sectionTitle"))
         panel_layout.addWidget(label("На следующем этапе здесь будет подключена логика существующего приложения без изменения её поведения.", "muted"))
         flow = QHBoxLayout()
-        flow.setSpacing(8)
+        flow.setSpacing(t.ITEM_GAP)
         for index, stage in enumerate(stages):
             flow.addWidget(StepCard(str(index + 1), stage, "Будет подключено", "current" if index == 0 else "idle"), 1)
         panel_layout.addLayout(flow)
@@ -1209,6 +1292,7 @@ class AspectImageLabel(QLabel):
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setObjectName("printDatabasePreview")
         self.setMinimumHeight(190)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
 
     def set_preview(self, path: str = "", missing_text: str = "Изображение появится после обработки артикула") -> bool:
         self._source_pixmap = QPixmap(path) if path else QPixmap()
@@ -1223,7 +1307,7 @@ class AspectImageLabel(QLabel):
     def _update_pixmap(self) -> None:
         if self._source_pixmap.isNull():
             return
-        target = self.size() - QSize(20, 20)
+        target = self.size() - QSize(t.PAGE_INSET, t.PAGE_INSET)
         if target.width() > 0 and target.height() > 0:
             self.setPixmap(self._source_pixmap.scaled(
                 target, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
@@ -1301,7 +1385,7 @@ class PrintDatabaseDialog(QDialog):
         preview_panel = QFrame()
         preview_panel.setObjectName("databasePreviewPanel")
         preview_layout = QVBoxLayout(preview_panel)
-        preview_layout.setContentsMargins(10, 10, 10, 8)
+        preview_layout.setContentsMargins(t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET, t.ITEM_GAP)
         self.preview = AspectImageLabel()
         preview_layout.addWidget(self.preview, 1)
         self.preview_meta = label("", "muted")
@@ -1390,8 +1474,8 @@ class PrintDatabaseDialog(QDialog):
         field = QLineEdit("" if value is None else str(value))
         field.setObjectName("resizerCellInput")
         field.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        field.setFixedHeight(28)
-        field.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        field.setFixedHeight(t.DENSE_TARGET)
+        field.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         field.setToolTip(field.text())
         return field
 
@@ -1399,7 +1483,7 @@ class PrintDatabaseDialog(QDialog):
     def _database_combo(values: list[str], current: str, allow_empty: bool = False) -> QComboBox:
         combo = QComboBox()
         combo.setObjectName("resizerCellCombo")
-        combo.setFixedHeight(28)
+        combo.setFixedHeight(t.DENSE_TARGET)
         combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         choices = ([""] if allow_empty else []) + list(values)
         if current and current not in choices:
@@ -1416,7 +1500,7 @@ class PrintDatabaseDialog(QDialog):
         container = QWidget()
         container.setObjectName("databaseCellContainer")
         layout = QHBoxLayout(container)
-        layout.setContentsMargins(3, 3, 3, 3)
+        inset(layout, t.RESIZER_EDITOR_INSET)
         layout.setSpacing(0)
         layout.addWidget(editor)
         return container
@@ -1598,20 +1682,22 @@ class ResizerPreviewDialog(QDialog):
         self.setWindowTitle(f"Предпросмотр: {data['name']}")
         self.resize(900, 560)
         root = QHBoxLayout(self)
-        preview = QLabel()
-        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        preview.setMinimumSize(390, 390)
+        inset(root, t.DIALOG_INSET)
+        root.setSpacing(t.PANEL_INSET)
+        preview = AspectImageLabel()
         preview.setObjectName("imagePreview")
-        pixmap = QPixmap(data["path"])
-        if pixmap.isNull():
+        preview.setMinimumSize(240, 240)
+        available = preview.set_preview(data["path"])
+        if not available:
             preview.setText("Не удалось открыть изображение")
-        else:
-            preview.setPixmap(pixmap.scaled(430, 480, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        pixmap = QPixmap(data["path"]) if available else QPixmap()
         root.addWidget(preview, 1)
         info = QFrame()
         info.setObjectName("softPanel")
-        info.setFixedWidth(430)
+        info.setMinimumWidth(t.ROUTE_CENTER_MINIMUM)
+        info.setMaximumWidth(440)
         info_layout = QVBoxLayout(info)
+        inset(info_layout)
         info_layout.addWidget(label(data["name"], "detailTitle"))
         if not pixmap.isNull():
             info_layout.addWidget(label(f"{pixmap.width()} × {pixmap.height()} px", "muted"))
@@ -1634,7 +1720,21 @@ class ResizerPreviewDialog(QDialog):
             database_table.hide()
             info_layout.addWidget(label("Для этого принта в базе пока нет сохранённых данных.", "muted"))
             info_layout.addStretch()
-        root.addWidget(info)
+        root.addWidget(info, 1)
+
+
+class ResizerFileTable(QTableWidget):
+    """Let the file column absorb free space while keeping its title readable."""
+
+    def fit_file_column(self, column=None, *_):
+        if column == 1:
+            return
+        others = sum(self.columnWidth(i) for i in range(self.columnCount()) if i != 1)
+        self.setColumnWidth(1, max(t.RESIZER_FILE_MINIMUM, self.viewport().width() - others))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_file_column()
 
 
 class ResizerPage(QWidget):
@@ -1664,49 +1764,39 @@ class ResizerPage(QWidget):
 
         workspace = QWidget()
         workspace_root = QVBoxLayout(workspace)
-        workspace_root.setContentsMargins(18, 16, 18, 18)
-        workspace_root.setSpacing(10)
+        workspace_root.setContentsMargins(t.PAGE_INSET, t.SECTION_GAP, t.PAGE_INSET, t.PAGE_INSET)
+        workspace_root.setSpacing(t.ITEM_GAP)
+        self.workspace_root = workspace_root
         self.views.addWidget(workspace)
 
         heading = QVBoxLayout()
-        heading.setSpacing(2)
+        heading.setSpacing(t.LABEL_GAP)
         heading.addWidget(label("RexResizer", "pageTitle"))
         workspace_root.addLayout(heading)
 
-        toolbar = QFrame()
+        toolbar = ActionBar()
         self.toolbar = toolbar
         toolbar.setObjectName("articlesToolbar")
-        toolbar.setFixedHeight(60)
-        toolbar_layout = QHBoxLayout(toolbar)
-        toolbar_layout.setContentsMargins(10, 9, 10, 9)
-        toolbar_layout.setSpacing(8)
-        database_action = button("▣  База принтов", "articlesToolButton")
-        database_action.clicked.connect(self.show_database)
-        toolbar_layout.addWidget(database_action, 0, Qt.AlignmentFlag.AlignVCenter)
-        load_action = button("📂  Загрузить файлы", "articlesToolButton")
-        load_action.clicked.connect(self.load_files)
-        toolbar_layout.addWidget(load_action, 0, Qt.AlignmentFlag.AlignVCenter)
-        clear_action = button("⌫  Очистить", "articlesToolButton")
-        clear_action.clicked.connect(self.clear)
-        toolbar_layout.addWidget(clear_action, 0, Qt.AlignmentFlag.AlignVCenter)
-        toolbar_layout.addStretch()
-        self.process_action = button("▶  Обработать пачку", "primaryButton")
-        self.process_action.setProperty("resizerAction", True)
-        self.process_action.setFixedSize(95, 40)
+        toolbar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        for text, asset, callback in (
+            ("База принтов", "database", self.show_database),
+            ("Загрузить файлы", "folder", self.load_files),
+            ("Очистить", "trash", self.clear),
+        ):
+            action = equip_icon(button(text, "articlesToolButton"), asset, text)
+            action.clicked.connect(callback)
+            toolbar.leading.addWidget(action)
+        self.process_action = button("Обработать пачку")
         self.process_action.clicked.connect(self.process)
-        toolbar_layout.addWidget(self.process_action, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.process_all_action = button("▶  Обработать все", "primaryButton")
-        self.process_all_action.setProperty("resizerAction", True)
-        self.process_all_action.setFixedSize(190, 40)
+        toolbar.trailing.addWidget(self.process_action)
+        self.process_all_action = button("Обработать все", "primaryButton")
         self.process_all_action.clicked.connect(self.process_all)
-        toolbar_layout.addWidget(self.process_all_action, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.continue_action = button("Подтвердить результаты", "secondaryButton")
-        self.continue_action.setProperty("resizerAction", True)
-        self.continue_action.setFixedSize(190, 40)
+        toolbar.trailing.addWidget(self.process_all_action)
+        self.continue_action = button("Подтвердить результаты")
         self.continue_action.setEnabled(False)
         self.continue_action.clicked.connect(self.complete_workflow_results)
-        toolbar_layout.addWidget(self.continue_action, 0, Qt.AlignmentFlag.AlignVCenter)
-        QTimer.singleShot(0, self._equalise_action_buttons)
+        self.continue_action.installEventFilter(self)
+        toolbar.trailing.addWidget(self.continue_action)
         workspace_root.addWidget(toolbar)
 
         self.body_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -1729,28 +1819,32 @@ class ResizerPage(QWidget):
         files.setObjectName("panel")
         files_layout = QVBoxLayout(files)
         group_defaults = QHBoxLayout()
-        group_defaults.setSpacing(8)
+        group_defaults.setSpacing(t.ITEM_GAP)
         group_defaults.addWidget(label("Для выбранной группы:", "muted"))
-        group_defaults.addWidget(label("Магазин", "muted"))
+        store_label = label("Магазин", "muted")
+        group_defaults.addWidget(store_label)
         self.global_store = QComboBox()
         self.global_store.setObjectName("resizerGlobalStore")
         self.global_store.currentTextChanged.connect(self.apply_global_store)
+        store_label.setBuddy(self.global_store)
         group_defaults.addWidget(self.global_store)
-        group_defaults.addWidget(label("Тип", "muted"))
+        type_label = label("Тип", "muted")
+        group_defaults.addWidget(type_label)
         self.global_type = QComboBox()
         self.global_type.setObjectName("resizerGlobalType")
         self.global_type.currentTextChanged.connect(self.apply_global_type)
+        type_label.setBuddy(self.global_type)
         group_defaults.addWidget(self.global_type)
         group_defaults.addStretch()
         files_layout.addLayout(group_defaults)
-        self.table = QTableWidget(0, 9)
+        self.table = ResizerFileTable(0, 9)
         self.table.setObjectName("resizerTable")
         self.table.setHorizontalHeaderLabels(("", "Файл", "Размер", "Магазин", "Тип", "Расположение", "Ширина", "Высота", ""))
         self.table.verticalHeader().setVisible(False)
         table_header = self.table.horizontalHeader()
         table_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         table_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        table_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        table_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         table_header.setSectionResizeMode(8, QHeaderView.ResizeMode.Fixed)
         for column in (3, 4, 5):
             table_header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
@@ -1758,7 +1852,8 @@ class ResizerPage(QWidget):
         table_header.resizeSection(8, 38)
         for column, width in ((2, 76), (3, 125), (4, 125), (5, 135), (6, 80), (7, 80)):
             table_header.resizeSection(column, width)
-        self.table.verticalHeader().setDefaultSectionSize(36)
+        table_header.sectionResized.connect(self.table.fit_file_column)
+        self.table.verticalHeader().setDefaultSectionSize(t.ACTION_HEIGHT)
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -1771,13 +1866,13 @@ class ResizerPage(QWidget):
         self.body_splitter.setStretchFactor(1, 1)
         workspace_root.addWidget(self.body_splitter, 1)
         QTimer.singleShot(0, self._set_initial_folder_width)
-        self.status = label("", "muted")
-        self.status.hide()
+        self.status = label("Загрузите изображения или папку", "muted")
+        workspace_root.addWidget(self.status)
 
         database_page = QWidget()
         database_root = QVBoxLayout(database_page)
-        database_root.setContentsMargins(18, 16, 18, 18)
-        database_root.setSpacing(10)
+        database_root.setContentsMargins(t.PAGE_INSET, t.SECTION_GAP, t.PAGE_INSET, t.PAGE_INSET)
+        database_root.setSpacing(t.ITEM_GAP)
         database_header = QHBoxLayout()
         back = button("←  Назад", "articlesToolButton")
         self.database_back = back
@@ -1792,21 +1887,26 @@ class ResizerPage(QWidget):
         if self.workflow:
             self.refresh_workflow_jobs()
 
-    def _equalise_action_buttons(self) -> None:
-        try:
-            self.process_action.setFixedSize(95, 40)
-            for action in (self.process_all_action, self.continue_action):
-                action.setFixedSize(190, 40)
-        except RuntimeError:
-            return
+    def eventFilter(self, watched, event):
+        if watched is self.continue_action and event.type() == QEvent.Type.EnabledChange:
+            self._style_process_actions()
+        return super().eventFilter(watched, event)
+
+    def _style_process_actions(self):
+        primary = self.continue_action if self.continue_action.isEnabled() else (
+            self.process_action if self.active_scope[0] == "folder" and self.process_action.isEnabled()
+            else self.process_all_action
+        )
+        for action in (self.process_action, self.process_all_action, self.continue_action):
+            set_ui(action, role="primary" if action is primary else "secondary")
 
     def _set_initial_folder_width(self) -> None:
         try:
             available = self.body_splitter.width() - self.body_splitter.handleWidth()
         except RuntimeError:
             return
-        if available > 247:
-            self.body_splitter.setSizes([247, available - 247])
+        if available > t.RESIZER_SPLIT:
+            self.body_splitter.setSizes([t.RESIZER_SPLIT, available - t.RESIZER_SPLIT])
 
     @staticmethod
     def _natural_key(value: str) -> list:
@@ -1897,10 +1997,15 @@ class ResizerPage(QWidget):
         if self._processing:
             self.process_action.setEnabled(False)
             self.process_all_action.setEnabled(False)
+            active_action = self.process_action if self.process_action.property("uiRole") == "primary" else self.process_all_action
+            active_action.setText("Обработка…")
             return
         self.process_action.setEnabled(self._scope_is_available())
         self.process_all_action.setEnabled(bool(self._eligible_all_files()))
+        self.process_action.setText("Обработать пачку")
+        self.process_all_action.setText("Обработать все")
         self.remove_folder_action.setEnabled(self.active_scope[0] == "folder")
+        self._style_process_actions()
 
     def _resize_choice_columns(self, config: dict | None = None) -> None:
         for column in (3, 4, 5):
@@ -2017,7 +2122,7 @@ class ResizerPage(QWidget):
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Unchecked if excluded or (processed and not forced) else Qt.CheckState.Checked)
             if processed and not forced:
-                item.setForeground(QColor("#d6a800"))
+                item.setForeground(QColor(t.WARNING))
                 item.setToolTip("Обработана ранее — включите, чтобы обработать повторно")
             elif excluded:
                 item.setToolTip("Временно исключена из команды «Обработать все»")
@@ -2080,7 +2185,7 @@ class ResizerPage(QWidget):
             name_item = QTableWidgetItem(str(data["name"]))
             name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             if data.get("unsupported"):
-                name_item.setForeground(QColor("#d86b6b"))
+                name_item.setForeground(QColor(t.DANGER))
             self.table.setItem(row, 1, name_item)
             size_input = self._cell_input(data["size"])
             size_input.editingFinished.connect(lambda current_row=row, field=size_input: self._field_edited(current_row, "size", field.text()))
@@ -2116,6 +2221,7 @@ class ResizerPage(QWidget):
             height_input.editingFinished.connect(lambda current_row=row, field=height_input: self._field_edited(current_row, "height", field.text()))
             self.table.setCellWidget(row, 7, height_input)
             remove = button("×", "dangerCompactButton")
+            remove.setAccessibleName("Убрать файл из списка")
             remove.setToolTip("Убрать файл из списка")
             remove.setFixedSize(28, 28)
             remove.clicked.connect(lambda _checked=False, current=data: self.remove_file(current))
@@ -2918,11 +3024,11 @@ class MugPresetDialog(QDialog):
         self.setWindowTitle("Пресет холста")
         self.setFixedWidth(390)
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 20, 20, 20)
-        root.setSpacing(12)
+        root.setContentsMargins(t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET)
+        root.setSpacing(t.PANEL_INSET)
         root.addWidget(label("Пресет холста", "dialogTitle"))
         form = QFormLayout()
-        form.setSpacing(9)
+        form.setSpacing(t.ITEM_GAP)
         self.name = QLineEdit(preset.name if preset else "")
         self.name.setPlaceholderText("Например, Лист 30 × 40")
         self.width = QDoubleSpinBox()
@@ -2965,8 +3071,8 @@ class MugCanvasSettingsDialog(QDialog):
         self.setFixedWidth(440)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 20, 20, 20)
-        root.setSpacing(12)
+        root.setContentsMargins(t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET)
+        root.setSpacing(t.PANEL_INSET)
         root.addWidget(label("Настройки холста", "dialogTitle"))
 
         root.addWidget(label("ПРЕСЕТ", "eyebrow"))
@@ -2974,15 +3080,15 @@ class MugCanvasSettingsDialog(QDialog):
         self.preset_combo = QComboBox()
         self.preset_combo.currentIndexChanged.connect(self._preset_changed)
         preset_row.addWidget(self.preset_combo, 1)
-        self.add_preset_button = button("＋", "compactButton")
+        self.add_preset_button = equip_icon(button("", "compactButton"), "add", "Добавить пресет", icon_only=True)
         self.add_preset_button.setToolTip("Создать пресет")
         self.add_preset_button.clicked.connect(self.create_preset)
         preset_row.addWidget(self.add_preset_button)
-        self.edit_preset_button = button("✎", "compactButton")
+        self.edit_preset_button = equip_icon(button("", "compactButton"), "edit", "Изменить пресет", icon_only=True)
         self.edit_preset_button.setToolTip("Изменить пресет")
         self.edit_preset_button.clicked.connect(self.edit_preset)
         preset_row.addWidget(self.edit_preset_button)
-        self.delete_preset_button = button("−", "compactButton")
+        self.delete_preset_button = equip_icon(button("", "compactButton"), "trash", "Удалить пресет", icon_only=True)
         self.delete_preset_button.setToolTip("Удалить пресет")
         self.delete_preset_button.clicked.connect(self.delete_preset)
         preset_row.addWidget(self.delete_preset_button)
@@ -3004,8 +3110,8 @@ class MugCanvasSettingsDialog(QDialog):
 
         root.addWidget(label("ПОЛЯ ХОЛСТА", "eyebrow"))
         margins = QGridLayout()
-        margins.setHorizontalSpacing(10)
-        margins.setVerticalSpacing(8)
+        margins.setHorizontalSpacing(t.ITEM_GAP)
+        margins.setVerticalSpacing(t.ITEM_GAP)
         self.margin_fields = {}
         for index, (key, title) in enumerate((("left", "Слева"), ("top", "Сверху"), ("right", "Справа"), ("bottom", "Снизу"))):
             field_widget = QDoubleSpinBox()
@@ -3119,8 +3225,8 @@ class MugLayoutPage(QWidget):
         self._workers = []
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 18)
-        root.setSpacing(10)
+        root.setContentsMargins(t.PAGE_INSET, t.SECTION_GAP, t.PAGE_INSET, t.PAGE_INSET)
+        root.setSpacing(t.ITEM_GAP)
         header = QHBoxLayout()
         page_title = label("Автораскладка принтов кружек", "pageTitle")
         page_title.setWordWrap(False)
@@ -3129,18 +3235,18 @@ class MugLayoutPage(QWidget):
         self.canvas_settings_button = button("Настройки холста", "secondaryButton")
         self.canvas_settings_button.clicked.connect(self.show_canvas_settings)
         header.addWidget(self.canvas_settings_button)
-        self.summary = label("Добавьте PNG или JPG", "connectedChip")
+        self.summary = set_ui(label("Добавьте PNG или JPG", "tag"), tone="info")
         header.addWidget(self.summary)
         root.addLayout(header)
 
         body = QHBoxLayout()
-        body.setSpacing(12)
+        body.setSpacing(t.PANEL_INSET)
         controls = QFrame()
         controls.setObjectName("panel")
         controls.setFixedWidth(340)
         controls_layout = QVBoxLayout(controls)
-        controls_layout.setContentsMargins(12, 12, 12, 12)
-        controls_layout.setSpacing(5)
+        controls_layout.setContentsMargins(t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET)
+        controls_layout.setSpacing(t.LABEL_GAP)
         controls_layout.addWidget(label("Папки поставки", "sectionTitle"))
         group_actions = QHBoxLayout()
         self.load_button = button("Загрузить", "secondaryButton")
@@ -3156,28 +3262,32 @@ class MugLayoutPage(QWidget):
         controls_layout.addLayout(group_actions)
         self.group_list = QListWidget()
         self.group_list.setObjectName("mugGroupList")
-        self.group_list.setMinimumHeight(120)
+        self.group_list.setMinimumHeight(t.MUG_LIST_MINIMUM)
         self.group_list.currentItemChanged.connect(self._group_selected)
         controls_layout.addWidget(self.group_list, 1)
         controls_layout.addWidget(label("ПРИНТЫ В ПАПКЕ", "eyebrow"))
         self.print_list = QListWidget()
         self.print_list.setObjectName("mugPrintList")
-        self.print_list.setMinimumHeight(120)
+        self.print_list.setMinimumHeight(t.MUG_LIST_MINIMUM)
         self.print_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.print_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.print_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         controls_layout.addWidget(self.print_list, 1)
         controls_layout.addWidget(label("ИТОГОВОЕ ИМЯ", "eyebrow"))
         self.base_name = QLineEdit("Автораскладка")
+        self.base_name.setAccessibleName("Итоговое имя")
         self.base_name.setPlaceholderText("Автораскладка")
         self.base_name.textChanged.connect(self._base_name_changed)
         controls_layout.addWidget(self.base_name)
         controls_layout.addWidget(label("ПАПКА РЕЗУЛЬТАТА", "eyebrow"))
         output_row = QHBoxLayout()
         self.output_path = QLineEdit()
+        self.output_path.setAccessibleName("Папка результата")
         self.output_path.setReadOnly(True)
         self.output_path.setPlaceholderText("Выберите папку")
         self.output_path.setText(self.preferences.output_path)
         output_row.addWidget(self.output_path, 1)
-        choose_output = button("…", "compactButton")
+        choose_output = equip_icon(button("", "compactButton"), "more", "Выбрать папку результата", icon_only=True)
         choose_output.clicked.connect(self.choose_output)
         output_row.addWidget(choose_output)
         controls_layout.addLayout(output_row)
@@ -3195,8 +3305,8 @@ class MugLayoutPage(QWidget):
         self.preview_panel.setObjectName("panel")
         self.preview_panel.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         preview_layout = QVBoxLayout(self.preview_panel)
-        preview_layout.setContentsMargins(12, 12, 12, 12)
-        preview_layout.setSpacing(8)
+        preview_layout.setContentsMargins(t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET)
+        preview_layout.setSpacing(t.ITEM_GAP)
         preview_header = QHBoxLayout()
         preview_header.addWidget(label("Предпросмотр", "sectionTitle"))
         self.back_to_tiles_button = button("← Назад", "ghostButton")
@@ -3204,31 +3314,28 @@ class MugLayoutPage(QWidget):
         self.back_to_tiles_button.hide()
         preview_header.addWidget(self.back_to_tiles_button)
         preview_header.addStretch()
-        assets = Path(__file__).parent / "assets"
         self.single_view_button = button("", "compactButton")
         self.single_view_button.setCheckable(True)
         self.single_view_button.setChecked(True)
-        self.single_view_button.setIcon(QIcon(str(assets / "mug-view-single.svg")))
-        self.single_view_button.setToolTip("По одной")
+        equip_icon(self.single_view_button, "mug-view-single", "По одной", icon_only=True)
         self.single_view_button.clicked.connect(lambda: self.set_preview_mode("single"))
         preview_header.addWidget(self.single_view_button)
         self.tiles_view_button = button("", "compactButton")
         self.tiles_view_button.setCheckable(True)
-        self.tiles_view_button.setIcon(QIcon(str(assets / "mug-view-tiles.svg")))
-        self.tiles_view_button.setToolTip("Плитки")
+        equip_icon(self.tiles_view_button, "mug-view-tiles", "Плитки", icon_only=True)
         self.tiles_view_button.clicked.connect(lambda: self.set_preview_mode("tiles"))
         preview_header.addWidget(self.tiles_view_button)
         self.preview_mode_buttons = QButtonGroup(self)
         self.preview_mode_buttons.setExclusive(True)
         self.preview_mode_buttons.addButton(self.single_view_button)
         self.preview_mode_buttons.addButton(self.tiles_view_button)
-        self.previous_button = button("‹", "compactButton")
+        self.previous_button = equip_icon(button("", "compactButton"), "chevron-left", "Предыдущий лист", icon_only=True)
         self.previous_button.clicked.connect(lambda: self.change_sheet(-1))
         preview_header.addWidget(self.previous_button)
         self.sheet_label = label("Нет листов", "muted")
         self.sheet_label.setWordWrap(False)
         preview_header.addWidget(self.sheet_label)
-        self.next_button = button("›", "compactButton")
+        self.next_button = equip_icon(button("", "compactButton"), "chevron-right", "Следующий лист", icon_only=True)
         self.next_button.clicked.connect(lambda: self.change_sheet(1))
         preview_header.addWidget(self.next_button)
         preview_layout.addLayout(preview_header)
@@ -3454,7 +3561,7 @@ class MugLayoutPage(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, group.key)
             item.setToolTip(group.root_path or "Файлы, выбранные отдельно")
             if errors:
-                item.setForeground(QColor("#e58a91"))
+                item.setForeground(QColor(t.DANGER))
             self.group_list.addItem(item)
             if group.key == selected_key:
                 selected_row = row
@@ -3480,7 +3587,7 @@ class MugLayoutPage(QWidget):
                 item.setData(Qt.ItemDataRole.UserRole, path)
                 item.setToolTip(path)
                 if error:
-                    item.setForeground(QColor("#e58a91"))
+                    item.setForeground(QColor(t.DANGER))
                 self.print_list.addItem(item)
         self._update_preview()
         self._update_summary_and_export()
@@ -3495,6 +3602,8 @@ class MugLayoutPage(QWidget):
             and any(Path(group.export_path).rglob("*.png"))
         )
         self.confirm_workflow_button.setEnabled(exported)
+        set_ui(self.export_button, role="secondary" if exported else "primary")
+        set_ui(self.confirm_workflow_button, role="primary" if exported else "secondary")
         self.output_path.setText(group.export_path if workflow_group else self.preferences.output_path)
         self.output_path.setToolTip(group.root_path if workflow_group else "")
         if workflow_group and group.unsupported_paths:
@@ -3651,6 +3760,7 @@ class MugLayoutPage(QWidget):
         if not group or generation != group.generation:
             return
         group.calculating = False
+        set_ui(self.summary, tone="danger")
         self.summary.setText("Ошибка расчёта")
         self.status.setText(error)
         self.export_button.setEnabled(False)
@@ -3771,6 +3881,7 @@ class MugLayoutPage(QWidget):
         total_sheets = sum(len(group.result.sheets) for group in self.groups if group.result)
         total_errors = sum(len(group.result.errors) for group in self.groups if group.result)
         calculating = any(group.calculating for group in self.groups)
+        set_ui(self.summary, tone="danger" if total_errors else "success" if total_sheets else "info")
         self.summary.setText(f"Папок: {len(self.groups)} · листов: {total_sheets} · принтов: {total_prints}" if self.groups else "Добавьте PNG или JPG")
         ready_groups = [group for group in self.groups if group.paths]
         ready = bool(ready_groups) and not calculating and all(
@@ -3848,6 +3959,7 @@ class MugLayoutPage(QWidget):
             if answer != QMessageBox.StandardButton.Yes:
                 return
         self.export_button.setEnabled(False)
+        self.export_button.setText("Экспорт PNG…")
         self.status.setText("Экспорт PNG…")
         worker = MugExportWorker(tasks)
         worker.signals.finished.connect(self._export_finished)
@@ -3857,6 +3969,7 @@ class MugLayoutPage(QWidget):
 
     def _export_finished(self, outputs) -> None:
         self._workers = [worker for worker in self._workers if not isinstance(worker, MugExportWorker)]
+        self.export_button.setText("Экспортировать PNG")
         self._update_summary_and_export()
         self.status.setText(f"Экспорт завершён · файлов: {len(outputs)}")
         self._update_workflow_controls()
@@ -3875,6 +3988,7 @@ class MugLayoutPage(QWidget):
 
     def _export_failed(self, error: str) -> None:
         self._workers = [worker for worker in self._workers if not isinstance(worker, MugExportWorker)]
+        self.export_button.setText("Экспортировать PNG")
         self._update_summary_and_export()
         self.status.setText("Ошибка экспорта")
         QMessageBox.critical(self, "Автораскладка", error)
@@ -3900,8 +4014,8 @@ class HistoryPage(QWidget):
         super().__init__(parent)
         self.workflow = workflow
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 18)
-        root.setSpacing(10)
+        root.setContentsMargins(t.PAGE_INSET, t.SECTION_GAP, t.PAGE_INSET, t.PAGE_INSET)
+        root.setSpacing(t.ITEM_GAP)
         root.addWidget(label("История", "pageTitle"))
         panel = QFrame()
         panel.setObjectName("panel")
@@ -3914,6 +4028,8 @@ class HistoryPage(QWidget):
         table.setAlternatingRowColors(True)
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         panel_layout.addWidget(table)
+        self.empty_message = label("Завершённых поставок пока нет", "muted")
+        panel_layout.addWidget(self.empty_message)
         root.addWidget(panel, 1)
         self.refresh()
 
@@ -3921,6 +4037,7 @@ class HistoryPage(QWidget):
         if not self.workflow:
             return
         jobs = self.workflow.repository.completed_jobs()
+        self.empty_message.setVisible(not jobs)
         self.table.setRowCount(len(jobs))
         for row_index, job in enumerate(jobs):
             result = "Завершено" if job.stage == WorkflowStage.COMPLETED else (job.error or "Ошибка")
@@ -4056,8 +4173,8 @@ class RexResizerSettingsWidget(QWidget):
         self.config = load_resizer_config()
         self.current_store = ""
         root = QHBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
-        root.setSpacing(12)
+        inset(root)
+        root.setSpacing(t.PANEL_INSET)
         side = QFrame()
         side.setObjectName("softPanel")
         side.setFixedWidth(225)
@@ -4093,12 +4210,12 @@ class RexResizerSettingsWidget(QWidget):
         self.place_combo.currentTextChanged.connect(self.load_sizes)
         selectors.addWidget(label("Тип:", "muted"))
         selectors.addWidget(self.type_combo, 1)
-        add_type = button("＋", "compactButton")
+        add_type = equip_icon(button("", "compactButton"), "add", "Добавить тип", icon_only=True)
         add_type.clicked.connect(lambda: self.add_value("types", self.type_combo))
         selectors.addWidget(add_type)
         selectors.addWidget(label("Расположение:", "muted"))
         selectors.addWidget(self.place_combo, 1)
-        add_place = button("＋", "compactButton")
+        add_place = equip_icon(button("", "compactButton"), "add", "Добавить расположение", icon_only=True)
         add_place.clicked.connect(lambda: self.add_value("placements", self.place_combo))
         selectors.addWidget(add_place)
         layout.addLayout(selectors)
@@ -4176,7 +4293,7 @@ class RexResizerSettingsWidget(QWidget):
         self.sizes.insertRow(row)
         selector = QComboBox()
         selector.setObjectName("resizerPresetTarget")
-        selector.setFixedHeight(28)
+        selector.setFixedHeight(t.DENSE_TARGET)
         selector.setEditable(True)
         selector.lineEdit().setPlaceholderText("Размер или диапазон")
         selector.addItem("", "")
@@ -4370,30 +4487,29 @@ class SettingsPage(QWidget):
         super().__init__(parent)
         self.workspace_settings = workspace_settings or load_workspace_settings()
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 18)
-        root.setSpacing(10)
+        root.setContentsMargins(t.PAGE_INSET, t.SECTION_GAP, t.PAGE_INSET, t.PAGE_INSET)
+        root.setSpacing(t.ITEM_GAP)
         root.addWidget(label("Настройки", "pageTitle"))
         tabs = QTabWidget()
-        tabs.addTab(self._general_tab(), "Общее")
+        tabs.addTab(scroll_content(self._general_tab()), "Общее")
         self.articles_settings = ArticlesSettingsWidget()
         tabs.addTab(self.articles_settings, "RexArticles")
-        tabs.addTab(RexResizerSettingsWidget(), "RexResizer")
+        tabs.addTab(scroll_content(RexResizerSettingsWidget()), "RexResizer")
         self.tabs = tabs
         root.addWidget(tabs, 1)
 
     def _general_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(t.SECTION_GAP, t.SECTION_GAP, t.SECTION_GAP, t.SECTION_GAP)
+        layout.setSpacing(t.PANEL_INSET)
 
         panel = QFrame()
         panel.setObjectName("softPanel")
-        panel.setMinimumWidth(720)
         panel.setMaximumWidth(820)
         panel_layout = QVBoxLayout(panel)
-        panel_layout.setContentsMargins(18, 16, 18, 18)
-        panel_layout.setSpacing(10)
+        panel_layout.setContentsMargins(t.PAGE_INSET, t.SECTION_GAP, t.PAGE_INSET, t.PAGE_INSET)
+        panel_layout.setSpacing(t.ITEM_GAP)
         panel_layout.addWidget(label("Рабочий путь", "sectionTitle"))
         panel_layout.addWidget(label("Общая папка для найденных принтов и результатов обработки.", "muted"))
 
@@ -4417,21 +4533,21 @@ class SettingsPage(QWidget):
         usage.setObjectName("workingPathUsage")
         usage.setMinimumHeight(76)
         usage_layout = QHBoxLayout(usage)
-        usage_layout.setContentsMargins(12, 10, 12, 10)
-        usage_layout.setSpacing(18)
+        usage_layout.setContentsMargins(t.PANEL_INSET, t.ITEM_GAP, t.PANEL_INSET, t.ITEM_GAP)
+        usage_layout.setSpacing(t.SECTION_GAP)
         for title, detail in (
             ("RexArticles", "Сохраняет найденные принты"),
             ("RexResizer", "Читает содержимое папки"),
             ("Результаты", "Используются на следующих этапах"),
         ):
             item = QVBoxLayout()
-            item.setSpacing(3)
+            item.setSpacing(t.LABEL_GAP)
             item.addWidget(label(title, "sectionTitle"))
             item.addWidget(label(detail, "muted"))
             usage_layout.addLayout(item, 1)
         panel_layout.addWidget(usage)
 
-        layout.addWidget(panel, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(panel, 0, Qt.AlignmentFlag.AlignTop)
         layout.addStretch()
         return page
 
@@ -4450,11 +4566,13 @@ class NavigationButton(QPushButton):
         super().__init__(parent)
         self.setObjectName("navButton")
         self.setCheckable(True)
-        self.setFixedHeight(40)
+        self.setAccessibleName(title)
+        self.setToolTip(title)
+        self.setFixedHeight(t.NAV_TARGET)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(t.ITEM_GAP)
         asset_name = {
             "Поставки": "supplies.svg",
             "Маршруты поставок": "supplies.svg",
@@ -4462,23 +4580,25 @@ class NavigationButton(QPushButton):
             "RexResizer": "resizer.svg",
             "Финальная обработка": "final-processing.svg",
             "Автораскладка принтов кружек": "mug-layout.svg",
+            "История": "history.svg",
+            "Настройки": "settings.svg",
         }.get(title)
         if asset_name:
             self.icon_label = QLabel()
             self.icon_label.setObjectName("navIcon")
             source = QPixmap(str(Path(__file__).parent / "assets" / asset_name))
-            source = source.scaled(21, 21, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            source = source.scaled(t.NAV_ICON_SIZE, t.NAV_ICON_SIZE, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             tinted = QPixmap(source.size())
             tinted.fill(Qt.GlobalColor.transparent)
             painter = QPainter(tinted)
             painter.drawPixmap(0, 0, source)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
-            painter.fillRect(tinted.rect(), QColor("#eef1f5"))
+            painter.fillRect(tinted.rect(), QColor(t.TEXT))
             painter.end()
             self.icon_label.setPixmap(tinted)
         else:
             self.icon_label = label(icon, "navIcon")
-        self.icon_label.setFixedSize(40, 40)
+        self.icon_label.setFixedSize(t.NAV_TARGET, t.NAV_TARGET)
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title_label = label(title, "navText")
         layout.addWidget(self.icon_label)
@@ -4505,14 +4625,13 @@ class Sidebar(QFrame):
         super().__init__(parent)
         self.setObjectName("sidebar")
         self._expanded = False
-        self.setMinimumWidth(56)
-        self.setMaximumWidth(56)
+        self.setFixedWidth(t.NAV_WIDTH)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(7, 17, 7, 14)
-        layout.setSpacing(11)
+        layout.setContentsMargins(t.ITEM_GAP, t.SECTION_GAP, t.ITEM_GAP, t.SECTION_GAP)
+        layout.setSpacing(t.ITEM_GAP)
         brand = QHBoxLayout()
         mark = label("R", "brandMark")
-        mark.setFixedSize(40, 40)
+        mark.setFixedSize(t.NAV_TARGET, t.NAV_TARGET)
         mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
         brand.addWidget(mark)
         self.brand_title = label("Rex Workspace", "brand")
@@ -4553,8 +4672,7 @@ class Sidebar(QFrame):
     def set_expanded(self, expanded: bool, *, animate: bool = True) -> None:
         self._expanded = False
         self._set_content_visible(False)
-        self.setMinimumWidth(56)
-        self.setMaximumWidth(56)
+        self.setFixedWidth(t.NAV_WIDTH)
 
     def _set_content_visible(self, visible: bool) -> None:
         self.brand_title.setVisible(visible)
@@ -4569,8 +4687,15 @@ class MainWindow(QMainWindow):
     def __init__(self, workflow_repository: WorkflowRepository | None = None, workspace_settings: WorkspaceSettings | None = None, mug_preset_store: MugLayoutPresetStore | None = None, mug_preferences_store: MugLayoutPreferencesStore | None = None):
         super().__init__()
         self.setWindowTitle("Rex Workspace")
-        self.resize(1488, 948)
-        self.setMinimumSize(1040, 680)
+        minimum_width, minimum_height = t.WINDOW_MINIMUM
+        width, height = t.WINDOW_DEFAULT
+        screen = self.screen()
+        if screen is not None and QApplication.platformName() not in ("offscreen", "minimal"):
+            available = screen.availableGeometry()
+            width = max(minimum_width, min(width, available.width()))
+            height = max(minimum_height, min(height, available.height() - t.ROW_HEIGHT))
+        self.resize(width, height)
+        self.setMinimumSize(minimum_width, minimum_height)
         self.setAcceptDrops(True)
         root = QWidget()
         root.setObjectName("appRoot")
@@ -4605,6 +4730,17 @@ class MainWindow(QMainWindow):
         self.settings_page.settings_changed.connect(self._workspace_settings_changed)
         layout.addWidget(self.sidebar)
         layout.addWidget(self.pages, 1)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        available = event.size().width() - t.NAV_WIDTH
+        margin = t.SECTION_GAP if available < t.COMPACT_BREAKPOINT else t.PAGE_INSET
+        for layout in (
+            self.articles_page.centralWidget().layout(), self.resizer_page.workspace_root,
+            self.resizer_page.database_root, self.mug_layout_page.layout(),
+            self.pages.widget(5).layout(), self.settings_page.layout(),
+        ):
+            inset(layout, margin)
 
     def _workspace_settings_changed(self, settings: WorkspaceSettings) -> None:
         self.workspace_settings = settings
@@ -4691,7 +4827,7 @@ def create_application(argv=None) -> QApplication:
     app = QApplication.instance() or QApplication(argv or sys.argv)
     app.setApplicationName("Rex Workspace")
     app.setOrganizationName("Rex")
-    app.setStyleSheet(APP_STYLE)
+    apply_theme(app)
     return app
 
 

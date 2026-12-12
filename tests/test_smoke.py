@@ -11,8 +11,9 @@ import fitz
 from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QComboBox, QGroupBox, QHeaderView, QLabel, QLineEdit, QPushButton, QSplitter, QTabWidget, QTableWidget
+from PySide6.QtWidgets import QComboBox, QGroupBox, QHeaderView, QLabel, QLineEdit, QMenu, QPushButton, QSplitter, QTabWidget, QTableWidget
 
+from rex_workspace import design_tokens as tokens
 from rex_workspace.app import (
     DeliveryReviewDialog,
     MainWindow,
@@ -91,6 +92,130 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertTrue(any(widget.text() == "Маршруты поставок" for widget in supplies.findChildren(QLabel)))
         self.assertFalse(hasattr(supplies, "folder_tree"))
         self.assertEqual(supplies.destination_list.count(), 0)
+
+    def test_route_columns_and_confirmation_fit_at_minimum_width(self):
+        self.window.resize(*tokens.WINDOW_MINIMUM)
+        self.window.show()
+        for index in (0, 3):
+            with self.subTest(page=index):
+                self.window.pages.setCurrentIndex(index)
+                self.app.processEvents()
+                page = self.window.pages.widget(index)
+                self.assertEqual(page.queue_panel.width(), tokens.ROUTE_COLUMNS_COMPACT[0])
+                self.assertEqual(page.detail_panel.width(), tokens.ROUTE_COLUMNS_COMPACT[1])
+                self.assertTrue(page.rect().contains(page.detail_panel.geometry()))
+                confirm = page.confirm_button
+                self.assertTrue(page.rect().contains(confirm.mapTo(page, confirm.rect().bottomRight())))
+                self.assertEqual(confirm.property("uiRole"), "primary")
+
+                self.window.resize(tokens.COMPACT_BREAKPOINT + tokens.NAV_WIDTH, tokens.WINDOW_MINIMUM[1])
+                self.app.processEvents()
+                self.assertEqual(page.queue_panel.width(), tokens.ROUTE_COLUMNS[0])
+                self.assertEqual(page.detail_panel.width(), tokens.ROUTE_COLUMNS[1])
+                self.window.resize(*tokens.WINDOW_MINIMUM)
+
+    def test_supply_row_click_animates_expand_and_collapse(self):
+        page = self.window.articles_page
+        tree = page.tree_view
+        model = page.tree_model
+        delivery = model.add_delivery("/tmp/test.pdf", "Магазин", "WB", "/tmp")
+        model.add_articles(delivery, ["АРТ-001"], ["M"], ["Грудь"])
+        self.window.pages.setCurrentIndex(1)
+        self.window.show()
+        self.app.processEvents()
+        parent = model.index(delivery.row(), 0)
+        point = tree.visualRect(parent).center()
+        self.assertTrue(tree.isAnimated())
+        for expanded in (True, False):
+            QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=point)
+            self.assertEqual(tree.state(), tree.State.AnimatingState)
+            for _ in range(100):
+                if tree.state() != tree.State.AnimatingState:
+                    break
+                QTest.qWait(10)
+            self.assertNotEqual(tree.state(), tree.State.AnimatingState)
+            self.assertEqual(tree.isExpanded(parent), expanded)
+
+    def test_rexarticles_row_actions_open_and_run_from_keyboard(self):
+        page = self.window.articles_page
+        model = page.tree_model
+        delivery = model.add_delivery("/tmp/test.pdf", "Магазин", "WB", "/tmp")
+        model.add_articles(delivery, ["АРТ-001"], ["M"], ["Грудь"], photo_urls=["https://example.invalid/photo"])
+        view = page.tree_view
+        self.window.pages.setCurrentIndex(1)
+        self.window.show()
+        view.expandAll()
+        view.setCurrentIndex(model.index(0, 0, model.index(0, 0)))
+        view.setFocus()
+        self.app.processEvents()
+
+        with patch.object(page.override_delegate, "photo_clicked") as photo_clicked:
+            QTest.keyClick(view, Qt.Key.Key_F10, Qt.KeyboardModifier.ShiftModifier)
+            self.app.processEvents()
+            menu = self.app.activePopupWidget()
+            self.assertIsInstance(menu, QMenu)
+            self.assertEqual([action.text() for action in menu.actions()], [
+                "Фото товара", "Выбрать принт вручную", "Уточнить артикул",
+            ])
+            menu.setActiveAction(menu.actions()[0])
+            QTest.keyClick(menu, Qt.Key.Key_Return)
+            photo_clicked.emit.assert_called_once_with(delivery, 0)
+
+        view.setFocus()
+        self.app.processEvents()
+        QTest.keyClick(view, Qt.Key.Key_Menu)
+        self.app.processEvents()
+        menu = self.app.activePopupWidget()
+        self.assertIsInstance(menu, QMenu)
+        QTest.keyClick(menu, Qt.Key.Key_Escape)
+        self.assertFalse(menu.isVisible())
+
+    def test_route_dialog_keyboard_order_and_escape(self):
+        from rex_workspace.app import DestinationEditorDialog
+        dialog = DestinationEditorDialog(parent=self.window)
+        dialog.show()
+        dialog.path.setFocus()
+        self.app.processEvents()
+        QTest.keyClick(dialog.path, Qt.Key.Key_Tab)
+        self.assertEqual(dialog.focusWidget().accessibleName(), "Выбрать папку")
+        QTest.keyClick(dialog.focusWidget(), Qt.Key.Key_Backtab)
+        self.assertIs(dialog.focusWidget(), dialog.path)
+        QTest.keyClick(dialog.path, Qt.Key.Key_Escape)
+        self.assertFalse(dialog.isVisible())
+        self.assertEqual(dialog.result(), dialog.DialogCode.Rejected)
+
+    def test_long_progress_path_keeps_progress_bar_below_the_text(self):
+        from rex_workspace.articles.gui.settings_window import IndexProgressDialog
+        dialog = IndexProgressDialog(2, self.window)
+        dialog.store_started(1, 2, "Магазин печати и персонализированных изделий")
+        dialog.folder_scanned("/tmp/" + "ДлинныйПуть" * 24, 1, 17)
+        dialog.show()
+        for _ in range(4):
+            self.app.processEvents()
+        self.assertLess(dialog.folder_label.geometry().bottom(), dialog.progress_bar.geometry().top())
+        self.assertTrue(dialog.rect().contains(dialog.status_label.geometry()))
+        self.assertEqual(dialog.width(), 560)
+        dialog.hide()
+
+    def test_design_token_contrasts_for_text_and_controls(self):
+        def luminance(color):
+            channels = [int(color[offset:offset + 2], 16) / 255 for offset in (1, 3, 5)]
+            linear = [channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+                      for channel in channels]
+            return sum(channel * weight for channel, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+        for foreground, background, minimum in (
+            (tokens.TEXT, tokens.WINDOW, 4.5), (tokens.TEXT, tokens.SELECTED, 4.5),
+            (tokens.MUTED, tokens.SURFACE_ALT, 4.5),
+            (tokens.ON_ACCENT, tokens.ACCENT, 4.5), (tokens.ON_ACCENT, tokens.ACCENT_HOVER, 4.5),
+            (tokens.ON_ACCENT, tokens.ACCENT_ACTIVE, 4.5),
+            (tokens.DANGER, tokens.DANGER_SURFACE, 4.5), (tokens.WARNING, tokens.WARNING_SURFACE, 4.5),
+            (tokens.SUCCESS, tokens.SUCCESS_SURFACE, 4.5), (tokens.INFO, tokens.INFO_SURFACE, 4.5),
+            (tokens.CONTROL_BORDER, tokens.SURFACE_ALT, 3), (tokens.ACCENT, tokens.SELECTED, 3),
+        ):
+            with self.subTest(foreground=foreground, background=background):
+                low, high = sorted((luminance(foreground), luminance(background)))
+                self.assertGreaterEqual((high + 0.05) / (low + 0.05), minimum)
 
     def test_navigation_switches_page(self):
         self.window.sidebar.buttons[2].click()
@@ -648,26 +773,35 @@ class WorkspaceSmokeTests(unittest.TestCase):
                 self.assertEqual(combo.currentText(), value)
                 self.assertGreaterEqual(combo.width(), combo.sizeHint().width())
 
-    def test_rexresizer_action_buttons_share_size_and_vertical_alignment(self):
+    def test_rexresizer_toolbar_wraps_groups_and_fits_action_text(self):
         resizer = self.window.pages.widget(2)
         self.window.pages.setCurrentIndex(2)
+        self.window.resize(*tokens.WINDOW_MINIMUM)
         self.window.show()
         self.app.processEvents()
-        self.assertEqual(resizer.process_action.size().width(), 95)
-        self.assertEqual(resizer.process_action.size().height(), 40)
-        self.assertEqual(resizer.process_all_action.size(), resizer.continue_action.size())
-        self.assertEqual(resizer.process_all_action.size().width(), 190)
-        self.assertEqual(resizer.process_all_action.size().height(), 40)
-        toolbar_layout = resizer.process_action.parentWidget().layout()
-        actions = resizer.toolbar.findChildren(QPushButton, options=Qt.FindChildOption.FindDirectChildrenOnly)
-        self.assertEqual(len(actions), 6)
+        actions = (resizer.process_action, resizer.process_all_action, resizer.continue_action)
+        leading_resizer_action = resizer.toolbar.leading.itemAt(0).widget()
+        leading_y = leading_resizer_action.mapTo(resizer.toolbar, leading_resizer_action.rect().center()).y()
+        trailing_y = actions[0].mapTo(resizer.toolbar, actions[0].rect().center()).y()
+        groups_width = resizer.toolbar.leading.sizeHint().width() + resizer.toolbar.trailing.sizeHint().width()
+        if resizer.toolbar.width() < groups_width + 2 * tokens.TOOLBAR_INSET + tokens.ACTION_GAP:
+            self.assertLess(leading_y, trailing_y)
+        else:
+            self.assertEqual(leading_y, trailing_y)
         for action in actions:
-            alignment = toolbar_layout.itemAt(toolbar_layout.indexOf(action)).alignment()
-            self.assertTrue(alignment & Qt.AlignmentFlag.AlignVCenter)
-            self.assertEqual(action.geometry().center().y(), resizer.toolbar.rect().center().y())
-        self.assertTrue(resizer.process_action.property("resizerAction"))
-        self.assertTrue(resizer.process_all_action.property("resizerAction"))
-        self.assertTrue(resizer.continue_action.property("resizerAction"))
+            self.assertGreaterEqual(action.height(), tokens.ACTION_HEIGHT)
+            self.assertGreaterEqual(action.width(), action.sizeHint().width())
+            self.assertTrue(resizer.toolbar.rect().contains(action.mapTo(resizer.toolbar, action.rect().bottomRight())))
+        self.assertEqual(resizer.process_all_action.property("uiRole"), "primary")
+        self.assertGreaterEqual(resizer.table.columnWidth(1), tokens.RESIZER_FILE_MINIMUM)
+        self.assertEqual(len({action.geometry().center().y() for action in actions}), 1)
+
+        self.window.resize(*tokens.WINDOW_DEFAULT)
+        self.app.processEvents()
+        self.assertEqual(
+            actions[0].mapTo(resizer.toolbar, actions[0].rect().center()).y(),
+            leading_resizer_action.mapTo(resizer.toolbar, leading_resizer_action.rect().center()).y(),
+        )
 
     def test_rexresizer_rows_have_preview_and_setting_dropdowns(self):
         resizer = self.window.pages.widget(2)
@@ -706,7 +840,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.app.processEvents()
 
             image = resizer.table.viewport().grab().toImage()
-            editor_colours = {"#202833", "#2b3543"}
+            editor_colours = {tokens.SURFACE_ALT.lower(), tokens.CONTROL_BORDER.lower()}
 
             def painted_span(column):
                 editor = resizer.table.cellWidget(0, column)
@@ -722,7 +856,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
             spans = [painted_span(column) for column in range(2, 8)]
             gaps = [right_span[0] - left_span[1] - 1 for left_span, right_span in zip(spans, spans[1:])]
             for gap in gaps:
-                self.assertAlmostEqual(gap, 6, delta=1, msg=f"Неодинаковые отступы: {gaps}; границы: {spans}")
+                self.assertAlmostEqual(gap, tokens.RESIZER_EDITOR_GAP, delta=1, msg=f"Неодинаковые отступы: {gaps}; границы: {spans}")
 
     def test_rexresizer_parameter_change_keeps_existing_row_widgets(self):
         resizer = self.window.pages.widget(2)
@@ -1137,7 +1271,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
             self.assertEqual(dialog.sizes.item(0, 0).text(), "XL")
             size_editor = dialog.sizes.cellWidget(0, 0).findChild(QLineEdit)
             self.assertIsInstance(size_editor, QLineEdit)
-            self.assertEqual(size_editor.focusPolicy(), Qt.FocusPolicy.ClickFocus)
+            self.assertEqual(size_editor.focusPolicy(), Qt.FocusPolicy.StrongFocus)
             self.assertEqual(dialog.sizes.rowHeight(0), 36)
             self.assertIsInstance(dialog.sizes.cellWidget(0, 3).findChild(QComboBox), QComboBox)
             for column, value in ((3, size_rows[0]["store"]), (4, size_rows[0]["type"]), (5, size_rows[0]["placement"])):

@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import re
 
+from rex_workspace import design_tokens as t
+from rex_workspace.theme import dialog_actions, inset, set_ui
+
 from PySide6.QtCore import QEvent, QObject, QRunnable, QThreadPool, QTimer, Qt, Signal, Slot
-from PySide6.QtGui import QColor, QStandardItem, QStandardItemModel
+from PySide6.QtGui import QColor, QKeySequence, QShortcut, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QMessageBox,
     QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
-    QWidget, QComboBox, QHeaderView, QListWidget, QListWidgetItem, QSplitter,
+    QWidget, QApplication, QComboBox, QHeaderView, QListWidget, QListWidgetItem, QSplitter,
     QLineEdit, QStyle, QStyleOptionButton, QFrame, QListView,
 )
 
@@ -18,8 +21,8 @@ from rex_workspace.articles.core.trigu_api import (
 )
 
 
-FILTER_COMBO_WIDTH = 150
-SUPPLY_SEARCH_WIDTH = 220
+FILTER_COMBO_WIDTH = 144
+SUPPLY_SEARCH_WIDTH = 208
 
 
 class _SelectionHeader(QHeaderView):
@@ -82,11 +85,12 @@ class _CategoryFilterCombo(QComboBox):
         self.lineEdit().installEventFilter(self)
         self._category_popup = QFrame(self, Qt.WindowType.Popup)
         popup_layout = QVBoxLayout(self._category_popup)
-        popup_layout.setContentsMargins(1, 1, 1, 1)
+        inset(popup_layout, t.BORDER)
         self._category_view = QListView(self._category_popup)
         self._category_view.setModel(self.model())
         popup_layout.addWidget(self._category_view)
         self.view().viewport().installEventFilter(self)
+        self.view().installEventFilter(self)
 
     def view(self):
         return self._category_view
@@ -94,8 +98,20 @@ class _CategoryFilterCombo(QComboBox):
     def showPopup(self):
         if not self.count():
             return
-        self._category_popup.resize(max(self.width(), 240), min(320, self.count() * 30 + 8))
-        self._category_popup.move(self.mapToGlobal(self.rect().bottomLeft()))
+        popup = self._category_popup
+        height = min(320, self.count() * t.ROW_HEIGHT + t.ITEM_GAP)
+        width = max(self.width(), t.ROUTE_COLUMNS_COMPACT[0])
+        origin = self.mapToGlobal(self.rect().bottomLeft())
+        screen = QApplication.screenAt(origin) or self.screen()
+        bounds = screen.availableGeometry()
+        if origin.y() + height > bounds.bottom() and origin.y() - self.height() - height >= bounds.top():
+            origin.setY(origin.y() - self.height() - height)
+        origin.setX(max(bounds.left(), min(origin.x(), bounds.right() - width + 1)))
+        origin.setY(max(bounds.top(), min(origin.y(), bounds.bottom() - height + 1)))
+        popup.resize(width, height)
+        popup.move(origin)
+        if not self.view().currentIndex().isValid():
+            self.view().setCurrentIndex(self.model().index(0, 0))
         self._category_popup.show()
         self._category_view.setFocus()
 
@@ -160,6 +176,18 @@ class _CategoryFilterCombo(QComboBox):
         self.selection_changed.emit()
 
     def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if watched is self.lineEdit() and key in (Qt.Key.Key_Down, Qt.Key.Key_Space):
+                self.showPopup()
+                return True
+            if watched is self.view() and key in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._toggle_category(self.view().currentIndex())
+                return True
+            if watched is self.view() and key == Qt.Key.Key_Escape:
+                self.hidePopup()
+                self.setFocus()
+                return True
         if (
             watched is self.lineEdit()
             and event.type() == QEvent.Type.MouseButtonPress
@@ -197,6 +225,7 @@ class _CategoryFilterCombo(QComboBox):
         else:
             text = f"Выбрано: {len(selected)}"
         self.lineEdit().setText(text)
+        self.lineEdit().setCursorPosition(0)
         self.setToolTip(", ".join(selected) if selected else "Все категории")
 
 
@@ -240,23 +269,24 @@ class LoadSuppliesDialog(QDialog):
         self._load_worker = None
 
         layout = QVBoxLayout(self)
+        inset(layout, t.DIALOG_INSET)
         tabs = QTabWidget()
         layout.addWidget(tabs)
 
         trigu_tab = QWidget()
         trigu_layout = QVBoxLayout(trigu_tab)
         filters = QHBoxLayout()
-        filters.setSpacing(8)
+        filters.setSpacing(t.ITEM_GAP)
         filters.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         def add_filter(label, widget):
             block = QWidget()
             block_layout = QVBoxLayout(block)
             block_layout.setContentsMargins(0, 0, 0, 0)
-            block_layout.setSpacing(2)
-            block.setFixedHeight(58)
-            widget.setFixedHeight(30)
-            block_layout.addWidget(QLabel(label))
+            block_layout.setSpacing(t.LABEL_GAP)
+            caption = QLabel(label)
+            caption.setBuddy(widget)
+            block_layout.addWidget(caption)
             block_layout.addWidget(widget)
             filters.addWidget(block)
 
@@ -291,8 +321,7 @@ class LoadSuppliesDialog(QDialog):
         refresh_block = QWidget()
         refresh_layout = QVBoxLayout(refresh_block)
         refresh_layout.setContentsMargins(0, 0, 0, 0)
-        refresh_block.setFixedHeight(58)
-        refresh.setFixedHeight(30)
+        refresh_block.setMinimumHeight(t.FIELD_HEIGHT + t.TYPE_BODY[1] + t.LABEL_GAP)
         refresh_layout.addStretch()
         refresh_layout.addWidget(refresh)
         filters.addWidget(refresh_block)
@@ -304,6 +333,8 @@ class LoadSuppliesDialog(QDialog):
             "Позиций",
         ])
         self.table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(t.ROW_HEIGHT)
         self.table.setSortingEnabled(False)
         table_header = _SelectionHeader(self.table)
         self.table.setHorizontalHeader(table_header)
@@ -312,34 +343,31 @@ class LoadSuppliesDialog(QDialog):
         table_header.setSortIndicator(1, self._sort_order)
         table_header.sortIndicatorChanged.connect(self._on_sort_changed)
         table_header.selection_toggled.connect(self._toggle_visible_selection)
+        select_visible = QShortcut(QKeySequence.StandardKey.SelectAll, self.table)
+        select_visible.setContext(Qt.ShortcutContext.WidgetShortcut)
+        select_visible.activated.connect(self._toggle_visible_selection)
+        table_header.setAccessibleName("Выбор видимых поставок")
+        table_header.setToolTip(f"Отметить видимые поставки ({select_visible.key().toString(QKeySequence.SequenceFormat.NativeText)})")
         self.table.itemChanged.connect(self._on_checkbox_changed)
+        self._resize_columns_to_all_contents()
         splitter.addWidget(self.table)
 
         selected_panel = QWidget()
         selected_panel.setMinimumWidth(280)
         selected_layout = QVBoxLayout(selected_panel)
         selected_layout.setContentsMargins(12, 0, 0, 0)
-        selected_title = QLabel("Выбрано")
-        selected_title.setStyleSheet("font-weight: 600;")
+        selected_title = set_ui(QLabel("Выбрано"), role="sectionTitle")
         selected_layout.addWidget(selected_title)
         self.selected_list = QListWidget()
         self.selected_list.setWordWrap(True)
         self.selected_list.setTextElideMode(Qt.TextElideMode.ElideNone)
-        self.selected_list.setStyleSheet("""
-            QListWidget::item {
-                border-bottom: 1px solid #4a4a4a;
-                padding: 6px;
-            }
-            QListWidget::item:selected {
-                background: #3b536d;
-            }
-        """)
         self.selected_list.setToolTip(
-            "Двойной клик снимает выбор поставки"
+            "Двойной клик или Delete снимает выбор поставки"
         )
-        self.selected_list.itemDoubleClicked.connect(
-            self._remove_from_selected
-        )
+        self.selected_list.itemDoubleClicked.connect(self._remove_from_selected)
+        remove_selected = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.selected_list)
+        remove_selected.setContext(Qt.ShortcutContext.WidgetShortcut)
+        remove_selected.activated.connect(lambda: self._remove_from_selected(self.selected_list.currentItem()))
         selected_layout.addWidget(self.selected_list)
         self.selected_count = QLabel("Выбрано поставок: 0")
         selected_layout.addWidget(self.selected_count)
@@ -366,7 +394,7 @@ class LoadSuppliesDialog(QDialog):
         tabs.addTab(local_tab, "Локально")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Готово")
+        dialog_actions(buttons)
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -471,11 +499,13 @@ class LoadSuppliesDialog(QDialog):
                 values_by_column[column].append(str(value))
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        header.resizeSection(0, 42)
-        for column, values in enumerate(values_by_column, start=1):
-            width = max(metrics.horizontalAdvance(value) for value in values) + 34
+        header.resizeSection(0, t.ICON_TARGET)
+        bounds = ((72, 92), (120, 240), (88, 116), (88, 96), (88, 116), (72, 80))
+        for column, (values, (minimum, maximum)) in enumerate(zip(values_by_column, bounds), start=1):
+            width = max(metrics.horizontalAdvance(value) for value in values) + t.LARGE_GAP
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
-            header.resizeSection(column, max(72, width))
+            header.resizeSection(column, max(minimum, min(width, maximum)))
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
 
     def _apply_filters(self):
         shop = self.shop_filter.currentText()
@@ -508,15 +538,16 @@ class LoadSuppliesDialog(QDialog):
             )
             checkbox.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             if item.number.upper() in self._processed_numbers:
-                checkbox.setBackground(QColor("#244d35"))
+                checkbox.setBackground(QColor(t.SUCCESS_SURFACE))
                 checkbox.setToolTip("Поставка уже была обработана")
             self.table.setItem(row, 0, checkbox)
             values = self._supply_values(item)
             for column, value in enumerate(values, start=1):
                 cell = QTableWidgetItem(value)
                 cell.setData(Qt.ItemDataRole.UserRole, item.number)
+                cell.setToolTip(cell.text())
                 if item.number.upper() in self._processed_numbers:
-                    cell.setBackground(QColor("#244d35"))
+                    cell.setBackground(QColor(t.SUCCESS_SURFACE))
                     cell.setToolTip("Поставка уже была обработана")
                 self.table.setItem(row, column, cell)
         self._updating_table = False
@@ -627,6 +658,8 @@ class LoadSuppliesDialog(QDialog):
         )
 
     def _remove_from_selected(self, item):
+        if item is None:
+            return
         self._selected_numbers.discard(
             item.data(Qt.ItemDataRole.UserRole)
         )

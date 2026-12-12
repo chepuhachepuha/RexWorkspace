@@ -1,6 +1,8 @@
+from rex_workspace import design_tokens as t
+
 from PySide6.QtWidgets import QTreeView, QAbstractItemView, QHeaderView
-from PySide6.QtCore import Qt, QAbstractItemModel, QModelIndex, QSize
-from PySide6.QtGui import QFont, QColor
+from PySide6.QtCore import Signal, Qt, QAbstractItemModel, QModelIndex, QSize
+from PySide6.QtGui import QFont, QFontDatabase, QColor
 from rex_workspace.articles.core.text_normalization import normalize_article
 
 
@@ -121,7 +123,7 @@ class SupplyTreeModel(QAbstractItemModel):
     ]
 
     # ✅ Цвет для ненайденных (Material Red 800)
-    COLOR_NOT_FOUND = "#C62828"
+    COLOR_NOT_FOUND = t.DANGER
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -152,11 +154,10 @@ class SupplyTreeModel(QAbstractItemModel):
                 return data[column] if column < len(data) else ""
 
         elif role == Qt.ItemDataRole.FontRole:
-            font = QFont()
+            font = QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont)
+            font.setPixelSize(t.TYPE_BODY[0])
             if isinstance(item, SupplyDeliveryItem):
-                font.setPointSize(13)
-            else:
-                font.setPointSize(12)
+                font.setWeight(QFont.Weight.DemiBold)
             return font
 
         # ✅ НОВОЕ: Красный цвет текста для ненайденных
@@ -172,10 +173,13 @@ class SupplyTreeModel(QAbstractItemModel):
                         return QColor(self.COLOR_NOT_FOUND)
 
         elif role == Qt.ItemDataRole.SizeHintRole:
-            if isinstance(item, SupplyDeliveryItem):
-                return QSize(0, 34)
-            else:
-                return QSize(0, 28)
+            return QSize(0, t.ROW_HEIGHT)
+
+        elif role in (Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.AccessibleTextRole):
+            if isinstance(item, (SupplyDeliveryItem, SupplyArticleItem)):
+                if column == 5:
+                    return "Действия строки. Нажмите Shift+F10."
+                return item.get_display_data()[column].strip()
 
         elif role == Qt.ItemDataRole.TextAlignmentRole:
             if column == 4:
@@ -188,7 +192,7 @@ class SupplyTreeModel(QAbstractItemModel):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
             return self.HEADERS[section]
         elif orientation == Qt.Orientation.Vertical and role == Qt.ItemDataRole.SizeHintRole:
-            return QSize(0, 34)
+            return QSize(0, t.ROW_HEIGHT)
         return None
 
     def index(self, row, column, parent=QModelIndex()):
@@ -380,6 +384,8 @@ class SupplyTreeModel(QAbstractItemModel):
 class SupplyTreeView(QTreeView):
     """Виджет дерева поставок — залоченные колонки, компактный."""
 
+    row_menu_requested = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setup_ui()
@@ -391,15 +397,13 @@ class SupplyTreeView(QTreeView):
         self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setRootIsDecorated(True)
-        # Единая геометрия строк не даёт индикаторам раскрытия «прыгать» во
-        # время анимации на длинном списке поставок. Саму анимацию сохраняем.
         self.setAnimated(True)
         self.setExpandsOnDoubleClick(False)
         self.setUniformRowHeights(True)
-        self.setIndentation(20)
+        self.setIndentation(t.PAGE_INSET)
 
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
         header = self.header()
         header.setStretchLastSection(False)
@@ -409,6 +413,15 @@ class SupplyTreeView(QTreeView):
             header.setSectionResizeMode(i, QHeaderView.ResizeMode.Interactive)
 
         header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+
+    def keyPressEvent(self, event):
+        menu_key = event.key() == Qt.Key.Key_Menu
+        shift_f10 = event.key() == Qt.Key.Key_F10 and event.modifiers() == Qt.KeyboardModifier.ShiftModifier
+        if menu_key or shift_f10:
+            self.row_menu_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def set_model(self, model):
         """Устанавливает модель и настраивает пропорции колонок."""

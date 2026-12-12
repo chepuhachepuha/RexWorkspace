@@ -9,6 +9,7 @@ from rex_workspace.articles.core import trigu_api
 from rex_workspace.articles.core import trigu_product_images
 from rex_workspace.articles.core.trigu_api import TriguApiError, TriguSupply
 from rex_workspace.articles.core.ozon_sizes import strip_matching_article_size_suffix
+from rex_workspace import design_tokens as tokens
 from rex_workspace.articles.gui.dialogs.load_supplies_dialog import (
     FILTER_COMBO_WIDTH, SUPPLY_SEARCH_WIDTH, LoadSuppliesDialog,
 )
@@ -337,7 +338,7 @@ class LoadSuppliesDialogTests(unittest.TestCase):
         ):
             dialog = self._dialog()
         wb_row = self._row_for(dialog, "WB-1")
-        self.assertEqual(dialog.table.item(wb_row, 2).background().color().name(), "#244d35")
+        self.assertEqual(dialog.table.item(wb_row, 2).background().color().name(), tokens.SUCCESS_SURFACE.lower())
         self.assertEqual(dialog.table.item(wb_row, 2).toolTip(), "Поставка уже была обработана")
 
     def test_checkbox_survives_filter_and_right_list_can_remove_it(self):
@@ -379,13 +380,20 @@ class LoadSuppliesDialogTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(dialog._selected_numbers, {"WB-1"})
 
-    def test_columns_are_measured_then_fixed(self):
+    def test_name_column_absorbs_spare_width_without_resizing_status_columns(self):
         dialog = self._dialog()
+        dialog.resize(1000, 640)
+        dialog.show()
+        self.app.processEvents()
         header = dialog.table.horizontalHeader()
-        self.assertEqual(
-            header.sectionResizeMode(2), QHeaderView.ResizeMode.Fixed,
-        )
-        self.assertGreater(header.sectionSize(2), header.sectionSize(6))
+        self.assertEqual(header.sectionResizeMode(2), QHeaderView.ResizeMode.Stretch)
+        previous_name = header.sectionSize(2)
+        previous_status = header.sectionSize(5)
+        dialog.resize(1488, 800)
+        self.app.processEvents()
+        self.assertGreater(header.sectionSize(2), previous_name)
+        self.assertEqual(header.sectionSize(5), previous_status)
+        dialog.close()
 
     def test_filter_controls_have_compact_search_and_wider_combos(self):
         dialog = self._dialog()

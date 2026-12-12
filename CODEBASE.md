@@ -28,6 +28,7 @@ main.py → rex_workspace.app.run()
 | Путь | Ответственность |
 | --- | --- |
 | `rex_workspace/app.py` | UI, навигация и страницы инструментов. |
+| `rex_workspace/design_tokens.py`, `rex_workspace/theme.py` | Токены, общая тема Qt, роли и переиспользуемые элементы UI. [Дизайн-система](docs/DESIGN_SYSTEM.md). |
 | `rex_workspace/workflow.py` | Задания, этапы, назначения и SQLite repository. |
 | `rex_workspace/workflow_service.py` | Фиксированные переходы между этапами. |
 | `rex_workspace/file_operations.py` | Безопасные локальные copy/move и журнал операций. |

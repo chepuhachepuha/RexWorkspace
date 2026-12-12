@@ -1,6 +1,9 @@
 import os
 from copy import deepcopy
 import sys
+from rex_workspace import design_tokens as t
+from rex_workspace.theme import equip_icon, inset, set_ui
+
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QComboBox, QFileDialog, QMessageBox, QGridLayout, QWidget,
@@ -11,98 +14,6 @@ from PySide6.QtCore import Qt
 from rex_workspace.articles.supply_detector import detect_supply_type
 from rex_workspace.articles.core.store_manager import load_stores, save_stores
 from rex_workspace.articles.core.pdf_cache import get_pdf_text
-
-
-# ============================================
-# Стили для комбобокса (проверенные, без SVG)
-# ============================================
-
-COMBOBOX_STYLE = """
-    /* Основной комбобокс */
-    QComboBox {
-        background-color: #FFFFFF;
-        border: 1px solid #CCCCCC;
-        border-radius: 4px;
-        padding: 6px 32px 6px 10px;
-        font-size: 13px;
-        color: #212121;
-        min-height: 24px;
-    }
-
-    QComboBox:hover {
-        border-color: #9E9E9E;
-    }
-
-    QComboBox:focus {
-        border: 1px solid #2196F3;
-    }
-
-    /* Убираем встроенный фрейм Qt (решает проблему "прямоугольника") */
-    QComboBox > QAbstractItemView {
-        background-color: #FFFFFF;
-        border: 1px solid #CCCCCC;
-        selection-background-color: #E3F2FD;
-        selection-color: #212121;
-        outline: none;
-        padding: 4px;
-    }
-
-    /* Кнопка раскрытия (drop-down) */
-    QComboBox::drop-down {
-        subcontrol-origin: padding;
-        subcontrol-position: center right;
-        width: 28px;
-        border: none;
-        border-left: 1px solid #E0E0E0;
-        border-top-right-radius: 4px;
-        border-bottom-right-radius: 4px;
-        background-color: transparent;
-    }
-
-    QComboBox::drop-down:hover {
-        background-color: #F0F7FF;
-    }
-
-    /* ✅ Стрелка через border (надёжно работает во всех Qt 6) */
-    QComboBox::down-arrow {
-        image: none;
-        border-left: 5px solid transparent;
-        border-right: 5px solid transparent;
-        border-top: 6px solid #616161;
-        margin-right: 8px;
-    }
-
-    QComboBox::drop-down:hover QComboBox::down-arrow {
-        border-top-color: #2196F3;
-    }
-
-    /* Элементы выпадающего списка */
-    QComboBox QAbstractItemView {
-        background-color: #FFFFFF;
-        border: 1px solid #CCCCCC;
-        border-radius: 4px;
-        selection-background-color: #2196F3;
-        selection-color: #FFFFFF;
-        outline: none;
-        padding: 4px;
-    }
-
-    QComboBox QAbstractItemView::item {
-        padding: 6px 12px;
-        min-height: 24px;
-        border-radius: 3px;
-    }
-
-    QComboBox QAbstractItemView::item:hover {
-        background-color: #F5F5F5;
-        color: #212121;
-    }
-
-    QComboBox QAbstractItemView::item:selected {
-        background-color: #2196F3;
-        color: #FFFFFF;
-    }
-"""
 
 
 class NewStoreDialog(QDialog):
@@ -130,14 +41,12 @@ class NewStoreDialog(QDialog):
         self.setModal(True)
 
         self.setup_ui()
-        for widget in self.findChildren(QWidget):
-            widget.setStyleSheet("")
-        self.save_button.setProperty("accent", True)
+        set_ui(self.save_button, role="primary")
 
     def setup_ui(self):
         layout = QVBoxLayout(self)
-        layout.setSpacing(12)
-        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(t.PANEL_INSET)
+        inset(layout, t.DIALOG_INSET)
 
         # Заголовок
         if self.existing_store:
@@ -147,7 +56,7 @@ class NewStoreDialog(QDialog):
 
         self.title_label = QLabel(title_text)
         self.title_label.setWordWrap(True)
-        self.title_label.setStyleSheet("font-weight: 600; font-size: 14px; margin-bottom: 8px;")
+        set_ui(self.title_label, role="dialogTitle")
         layout.addWidget(self.title_label)
 
         mode_layout = QHBoxLayout()
@@ -161,42 +70,24 @@ class NewStoreDialog(QDialog):
 
         # Форма
         form_layout = QGridLayout()
-        form_layout.setSpacing(10)
-        form_layout.setHorizontalSpacing(12)
+        form_layout.setSpacing(t.ITEM_GAP)
+        form_layout.setHorizontalSpacing(t.PANEL_INSET)
 
         # Магазин
         store_label = QLabel("Магазин:")
-        store_label.setStyleSheet("font-weight: 500;")
         form_layout.addWidget(store_label, 0, 0)
 
         self.store_name_input = QLineEdit(self.store_name)
-        self.store_name_input.setStyleSheet("""
-            QLineEdit {
-                padding: 6px 10px;
-                border: 1px solid #CCCCCC;
-                border-radius: 4px;
-                font-size: 13px;
-                background-color: #FFFFFF;
-                color: #212121;
-            }
-            QLineEdit:hover {
-                border-color: #9E9E9E;
-            }
-            QLineEdit:focus {
-                border: 1px solid #2196F3;
-            }
-        """)
         form_layout.addWidget(self.store_name_input, 0, 1, 1, 2)
+        store_label.setBuddy(self.store_name_input)
 
         # Тип поставки — ОБЫЧНЫЙ QComboBox (без анимации)
         type_label = QLabel("Тип поставки:")
-        type_label.setStyleSheet("font-weight: 500;")
         form_layout.addWidget(type_label, 1, 0)
 
         self.type_combo = QComboBox()  # ✅ Обычный, без подкласса
         self.type_combo.addItems(["WB", "OZON"])
         self.type_combo.setCurrentText(self.supply_type)
-        self.type_combo.setStyleSheet(COMBOBOX_STYLE)
 
         # ✅ ВАЖНО: убираем внутренний frame Qt
         self.type_combo.setFrame(False)
@@ -204,56 +95,29 @@ class NewStoreDialog(QDialog):
 
         self.type_combo.currentTextChanged.connect(self.on_type_changed)
         form_layout.addWidget(self.type_combo, 1, 1)
+        type_label.setBuddy(self.type_combo)
 
         self.source_label = QLabel("Источник файлов:")
-        self.source_label.setStyleSheet("font-weight: 500;")
         form_layout.addWidget(self.source_label, 2, 0)
 
         self.source_combo = QComboBox()
         self.source_combo.addItem("Локально или сетевая папка", "local")
-        self.source_combo.setStyleSheet(COMBOBOX_STYLE)
         self.source_combo.setFrame(False)
         self.source_combo.currentIndexChanged.connect(self.on_source_changed)
         form_layout.addWidget(self.source_combo, 2, 1, 1, 2)
+        self.source_label.setBuddy(self.source_combo)
 
         # Папка
         self.folder_label = QLabel("Папка с принтами:")
-        self.folder_label.setStyleSheet("font-weight: 500;")
         form_layout.addWidget(self.folder_label, 3, 0)
 
         self.folder_input = QLineEdit()
         self.folder_input.setReadOnly(True)
-        self.folder_input.setStyleSheet("""
-            QLineEdit {
-                padding: 6px 10px;
-                border: 1px solid #CCCCCC;
-                border-radius: 4px;
-                font-size: 12px;
-                background-color: #F5F5F5;
-                color: #424242;
-            }
-        """)
         form_layout.addWidget(self.folder_input, 3, 1)
+        self.folder_label.setBuddy(self.folder_input)
 
-        self.browse_button = QPushButton("...")
-        self.browse_button.setFixedWidth(40)
-        self.browse_button.setStyleSheet("""
-            QPushButton {
-                background-color: #FFFFFF;
-                border: 1px solid #CCCCCC;
-                border-radius: 4px;
-                padding: 6px;
-                font-weight: bold;
-                font-size: 14px;
-            }
-            QPushButton:hover {
-                background-color: #F0F0F0;
-                border-color: #9E9E9E;
-            }
-            QPushButton:pressed {
-                background-color: #E0E0E0;
-            }
-        """)
+        self.browse_button = equip_icon(set_ui(QPushButton(), role="icon"), "more", "Выбрать папку", icon_only=True)
+        self.browse_button.setFixedSize(t.ICON_TARGET, t.ICON_TARGET)
         self.browse_button.clicked.connect(self.choose_folder)
         form_layout.addWidget(self.browse_button, 3, 2)
 
@@ -272,36 +136,33 @@ class NewStoreDialog(QDialog):
         self.template_container = QFrame()
         template_layout = QGridLayout(self.template_container)
         template_layout.setContentsMargins(0, 0, 0, 0)
-        template_layout.setSpacing(10)
+        template_layout.setSpacing(t.ITEM_GAP)
         template_layout.addWidget(QLabel("Профиль-шаблон:"), 0, 0)
         self.template_store_combo = QComboBox()
-        self.template_store_combo.setStyleSheet(COMBOBOX_STYLE)
         self.template_store_combo.setFrame(False)
         template_layout.addWidget(self.template_store_combo, 0, 1)
         self.template_info = QLabel()
         self.template_info.setWordWrap(True)
-        self.template_info.setStyleSheet("color: #757575; font-size: 11px;")
+        set_ui(self.template_info, role="caption")
         template_layout.addWidget(self.template_info, 1, 0, 1, 2)
         layout.addWidget(self.template_container)
 
         self.profile_container = QFrame()
         profile_layout = QGridLayout(self.profile_container)
         profile_layout.setContentsMargins(0, 0, 0, 0)
-        profile_layout.setSpacing(10)
+        profile_layout.setSpacing(t.ITEM_GAP)
         profile_layout.addWidget(QLabel("Профиль магазина:"), 0, 0)
         self.profile_store_combo = QComboBox()
         self.profile_store_combo.addItems(sorted(self.stores, key=str.casefold))
-        self.profile_store_combo.setStyleSheet(COMBOBOX_STYLE)
         self.profile_store_combo.setFrame(False)
         profile_layout.addWidget(self.profile_store_combo, 0, 1)
         profile_layout.addWidget(QLabel("Тип профиля:"), 1, 0)
         self.profile_type_combo = QComboBox()
-        self.profile_type_combo.setStyleSheet(COMBOBOX_STYLE)
         self.profile_type_combo.setFrame(False)
         profile_layout.addWidget(self.profile_type_combo, 1, 1)
         self.profile_info = QLabel()
         self.profile_info.setWordWrap(True)
-        self.profile_info.setStyleSheet("color: #757575; font-size: 11px;")
+        set_ui(self.profile_info, role="caption")
         profile_layout.addWidget(self.profile_info, 2, 0, 1, 2)
         layout.addWidget(self.profile_container)
 
@@ -320,7 +181,8 @@ class NewStoreDialog(QDialog):
             self.existing_info_label = QLabel(
                 f"Уже добавленные типы: {', '.join(self.existing_types)}"
             )
-            self.existing_info_label.setStyleSheet("color: #757575; font-size: 11px; margin-top: 8px;")
+            self.existing_info_label.setWordWrap(True)
+            set_ui(self.existing_info_label, role="caption")
             layout.addWidget(self.existing_info_label)
         else:
             self.existing_info_label = None
@@ -329,48 +191,17 @@ class NewStoreDialog(QDialog):
         line = QFrame()
         line.setFrameShape(QFrame.HLine)
         line.setFrameShadow(QFrame.Sunken)
-        line.setStyleSheet("color: #E0E0E0;")
         layout.addWidget(line)
 
         # Кнопки
         button_layout = QHBoxLayout()
         button_layout.addStretch()
 
-        self.cancel_button = QPushButton("Отмена")
-        self.cancel_button.setStyleSheet("""
-            QPushButton {
-                background-color: #FFFFFF;
-                border: 1px solid #CCCCCC;
-                border-radius: 4px;
-                padding: 8px 16px;
-                font-size: 13px;
-            }
-            QPushButton:hover {
-                background-color: #F0F0F0;
-                border-color: #9E9E9E;
-            }
-        """)
+        self.cancel_button = set_ui(QPushButton("Отмена"), role="ghost")
         self.cancel_button.clicked.connect(self.reject)
         button_layout.addWidget(self.cancel_button)
 
         self.save_button = QPushButton("Сохранить")
-        self.save_button.setStyleSheet("""
-            QPushButton {
-                background-color: #2196F3;
-                border: none;
-                border-radius: 4px;
-                padding: 8px 16px;
-                font-size: 13px;
-                font-weight: 600;
-                color: white;
-            }
-            QPushButton:hover {
-                background-color: #1976D2;
-            }
-            QPushButton:pressed {
-                background-color: #0D47A1;
-            }
-        """)
         self.save_button.clicked.connect(self.save)
         button_layout.addWidget(self.save_button)
 

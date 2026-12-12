@@ -4,25 +4,17 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QApplication, QMessageBox, QToolBar, QAbstractItemView
+from PySide6.QtWidgets import QApplication, QMessageBox, QLabel, QAbstractItemView
 
 from .articles.gui.main_window import MainWindow as OriginalArticlesWindow
 from .articles.gui.settings_window import SettingsWindow
 from .articles.core.store_manager import get_type_data
 from .articles.core.cancellation import CancellationToken
 from .articles.article_corrections import get_corrected_article
-from .articles.styles.theme import ThemeManager
+from .theme import set_ui
 from .parsing import ParsedArticle, ParsedDelivery
 from .workflow import WorkflowStage
 from .workspace_settings import load_workspace_settings
-
-
-ARTICLES_STYLE = ThemeManager.stylesheet({
-    "window": "#0c0f14", "surface": "#151a22", "surface_alt": "#1c222d",
-    "text": "#e8ecf3", "muted": "#929eaf", "border": "#2a3342",
-    "accent": "#7e86ff", "accent_hover": "#9299ff", "selection": "#252e47",
-    "danger": "#ef8190", "notice": "#3c311f", "notice_text": "#f2ce8b",
-}, windows=False)
 
 
 class ArticlesSettingsWidget(SettingsWindow):
@@ -31,7 +23,6 @@ class ArticlesSettingsWidget(SettingsWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowFlags(Qt.WindowType.Widget)
-        self.setStyleSheet(ARTICLES_STYLE)
         self.update_check_button.parentWidget().hide()
 
     def showEvent(self, event):
@@ -62,7 +53,6 @@ class ArticlesPage(OriginalArticlesWindow):
         self.setParent(parent)
         self.setWindowFlags(Qt.WindowType.Widget)
         self.setObjectName("embeddedArticles")
-        self.setStyleSheet(ARTICLES_STYLE)
         self.tree_view.setObjectName("rexArticlesTree")
         self.tree_view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._sync_output_folder()
@@ -72,17 +62,26 @@ class ArticlesPage(OriginalArticlesWindow):
     def setup_toolbar(self):
         super().setup_toolbar()
         self.path_button.hide()
-        toolbar = self.findChild(QToolBar)
-        self.continue_action = QAction("Подтвердить и продолжить", self)
-        self.continue_action.triggered.connect(self.confirm_workflow_results)
-        toolbar.addAction(self.continue_action)
-        self.continue_action.setEnabled(False)
-        cancel = QAction("Отменить", self)
-        cancel.triggered.connect(self.cancel_processing)
-        toolbar.addAction(cancel)
+        heading = QLabel("RexArticles")
+        heading.setObjectName("pageTitle")
+        self.centralWidget().layout().insertWidget(0, heading)
+
         logs = QAction("Логи", self)
         logs.triggered.connect(self.open_logs)
-        toolbar.addAction(logs)
+        self._add_action_button(logs, self.action_bar.leading)
+        cancel = QAction("Отменить", self)
+        cancel.triggered.connect(self.cancel_processing)
+        self._add_action_button(cancel, self.action_bar.trailing, "ghost")
+        self.continue_action = QAction("Подтвердить и продолжить", self)
+        self.continue_action.setEnabled(False)
+        self.continue_action.triggered.connect(self.confirm_workflow_results)
+        self.continue_button = self._add_action_button(self.continue_action, self.action_bar.trailing)
+        self.continue_action.changed.connect(self._style_run_actions)
+
+    def _style_run_actions(self):
+        ready = self.continue_action.isEnabled()
+        set_ui(self.run_button, role="secondary" if ready else "primary")
+        set_ui(self.continue_button, role="primary" if ready else "secondary")
 
     def _sync_output_folder(self):
         settings = self.workflow.settings if self.workflow else load_workspace_settings()
@@ -101,6 +100,7 @@ class ArticlesPage(OriginalArticlesWindow):
 
     def _set_actions_enabled(self, enabled):
         super()._set_actions_enabled(enabled)
+        self.run_action.setText("Выполняется…" if not enabled else "Запустить")
         self.busy_changed.emit(not enabled)
         if not enabled:
             self.continue_action.setEnabled(False)

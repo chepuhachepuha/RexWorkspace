@@ -8,6 +8,8 @@
 - [Потоки данных](docs/data-flow.md)
 - [Внешние сервисы](docs/external-services.md)
 
+При любом изменении интерфейса руководствуйтесь [дизайн-системой Rex Workspace](docs/DESIGN_SYSTEM.md) и используйте утверждённые дизайн-токены.
+
 Работайте по текущим исходникам, а не только по документации: UI Яндекс Диска, финальная обработка, история и сохранение pipeline-профилей сейчас не являются подключёнными сервисами.
 
 Для проверки используйте: `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v`, `python3 -m py_compile rex_workspace/*.py tests/test_smoke.py` и `git diff --check`.

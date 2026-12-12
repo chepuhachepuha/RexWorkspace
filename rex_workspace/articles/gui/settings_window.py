@@ -4,6 +4,9 @@ import time
 import sys
 import re
 from copy import deepcopy
+from rex_workspace import design_tokens as t
+from rex_workspace.theme import ContentHeightDialog, ElidedButton, WrappedText, dialog_actions, inset, scroll_content, set_ui
+
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QScrollArea, QWidget, QFrame, QLineEdit,
@@ -74,6 +77,7 @@ class SizeRangeEditDialog(QDialog):
         self.sizes.setFixedHeight(90)
         layout.addWidget(self.sizes)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        dialog_actions(buttons)
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -118,6 +122,7 @@ class SizeRangesDialog(QDialog):
         actions.addStretch()
         layout.addLayout(actions)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        dialog_actions(buttons)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -293,30 +298,29 @@ class UpdateDownloadWorker(QRunnable):
         self.signals.completed.emit(installer_path)
 
 
-class IndexProgressDialog(QDialog):
+class IndexProgressDialog(ContentHeightDialog):
     def __init__(self, total, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Обновление индексов")
         self.setModal(True)
-        self.setFixedSize(560, 210)
+        self.resize(560, 210)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(12)
+        inset(layout, t.DIALOG_INSET)
+        layout.setSpacing(t.PANEL_INSET)
 
         self.title_label = QLabel("Подготовка индексации…")
-        self.title_label.setProperty("settingsTitle", True)
+        set_ui(self.title_label, role="dialogTitle")
+        self.title_label.setWordWrap(True)
         layout.addWidget(self.title_label)
 
-        self.folder_label = QLabel("Ожидание первой папки")
-        self.folder_label.setWordWrap(True)
-        self.folder_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.folder_label = WrappedText("Ожидание первой папки", "Текущая папка индексации")
         layout.addWidget(self.folder_label)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)
-        self.progress_bar.setTextVisible(True)
-        self.progress_bar.setFixedHeight(24)
+        self.progress_bar.setTextVisible(False)
+        set_ui(self.progress_bar, density="track")
         layout.addWidget(self.progress_bar)
 
         self.status_label = QLabel(f"0 из {total} индексов")
@@ -331,11 +335,11 @@ class IndexProgressDialog(QDialog):
     def store_started(self, position, total, label):
         self.title_label.setText(f"Индексируется: {label}")
         self.status_label.setText(f"Индекс {position} из {total}")
-        self.folder_label.setText("Подключение к папке…")
+        self.folder_label.setPlainText("Подключение к папке…")
         self.progress_bar.setRange(0, 0)
 
     def folder_scanned(self, path, folder_number, files_found):
-        self.folder_label.setText(
+        self.folder_label.setPlainText(
             f"Папка {folder_number} · найдено файлов: {files_found}\n{path}"
         )
 
@@ -346,7 +350,7 @@ class IndexProgressDialog(QDialog):
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(1)
         self.title_label.setText("Индексы обновлены")
-        self.folder_label.setText("Все выбранные папки успешно обработаны")
+        self.folder_label.setPlainText("Все выбранные папки успешно обработаны")
         self.status_label.setText("Готово")
 
 
@@ -405,6 +409,7 @@ class StoreSuffixExclusionsDialog(QDialog):
             | QDialogButtonBox.StandardButton.Cancel,
             parent=self,
         )
+        dialog_actions(buttons)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -452,6 +457,7 @@ class TriguProductImageStoresDialog(QDialog):
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
             parent=self,
         )
+        dialog_actions(buttons)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -500,6 +506,7 @@ class AdditionalSourcesDialog(QDialog):
         actions.addStretch()
         layout.addLayout(actions)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        dialog_actions(buttons)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -567,7 +574,7 @@ class SettingsWindow(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Настройки магазинов")
-        self.setGeometry(150, 150, 980, 640)
+        self.resize(980, 640)
         self.setObjectName("settingsWindow")
 
         self.stores = load_stores()
@@ -609,12 +616,11 @@ class SettingsWindow(QDialog):
         self.tabs = QTabWidget()
         self.tabs.setObjectName("settingsTabs")
         self.tabs.setTabPosition(QTabWidget.North)
-        self.tabs.setDocumentMode(True)
         main_layout.addWidget(self.tabs)
         stores_tab = QWidget()
         stores_layout = QHBoxLayout(stores_tab)
-        stores_layout.setContentsMargins(16, 16, 16, 16)
-        stores_layout.setSpacing(12)
+        inset(stores_layout)
+        stores_layout.setSpacing(t.PANEL_INSET)
 
         splitter = QSplitter(Qt.Horizontal)
 
@@ -626,8 +632,8 @@ class SettingsWindow(QDialog):
         left_widget.setMinimumWidth(220)
         left_widget.setMaximumWidth(280)
         left_layout = QVBoxLayout(left_widget)
-        left_layout.setContentsMargins(12, 14, 12, 12)
-        left_layout.setSpacing(10)
+        inset(left_layout)
+        left_layout.setSpacing(t.ITEM_GAP)
 
         left_title = QLabel("Магазины")
         left_title.setObjectName("settingsSidebarTitle")
@@ -641,7 +647,7 @@ class SettingsWindow(QDialog):
         self.stores_scroll_area.setObjectName("storesScroll")
         self.stores_scroll_area.setWidgetResizable(True)
         self.stores_scroll_area.setFrameShape(QFrame.NoFrame)
-        self.stores_scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.stores_scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.stores_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.stores_scroll_area.viewport().setObjectName("storesViewport")
 
@@ -649,7 +655,7 @@ class SettingsWindow(QDialog):
         self.stores_container.setObjectName("storesContainer")
         self.stores_layout = QVBoxLayout(self.stores_container)
         self.stores_layout.setContentsMargins(0, 0, 0, 0)
-        self.stores_layout.setSpacing(4)
+        self.stores_layout.setSpacing(t.LABEL_GAP)
         self.stores_layout.setAlignment(Qt.AlignTop)
 
         self.stores_scroll_area.setWidget(self.stores_container)
@@ -661,27 +667,12 @@ class SettingsWindow(QDialog):
         left_layout.addWidget(separator)
 
         self.update_all_indexes_button = QPushButton("Обновить все индексы")
-        self.update_all_indexes_button.setProperty("primary", True)
-        self.update_all_indexes_button.setFixedHeight(36)
+        set_ui(self.update_all_indexes_button, role="secondary")
         self.update_all_indexes_button.clicked.connect(self.update_all_indexes)
         left_layout.addWidget(self.update_all_indexes_button)
 
         self.delete_store_button = QPushButton("Удалить магазин")
-        self.delete_store_button.setProperty("destructive", True)
-        self.delete_store_button.setFixedHeight(32)
-        self.delete_store_button.setStyleSheet("""
-            QPushButton {
-                background-color: #FFFFFF;
-                border: 1px solid #CCCCCC;
-                border-radius: 4px;
-                padding: 6px;
-                font-size: 12px;
-            }
-            QPushButton:hover {
-                background-color: #F5F5F5;
-                border-color: #9E9E9E;
-            }
-        """)
+        set_ui(self.delete_store_button, role="destructive")
         self.delete_store_button.clicked.connect(self.delete_store)
         left_layout.addWidget(self.delete_store_button)
 
@@ -693,17 +684,17 @@ class SettingsWindow(QDialog):
         right_widget = QWidget()
         right_widget.setObjectName("settingsContent")
         right_layout = QVBoxLayout(right_widget)
-        right_layout.setContentsMargins(10, 2, 2, 2)
-        right_layout.setSpacing(4)
+        inset(right_layout, t.ITEM_GAP)
+        right_layout.setSpacing(t.LABEL_GAP)
 
         title_layout = QHBoxLayout()
         self.store_title = QLabel("Выберите магазин")
         self.store_title.setObjectName("settingsTitle")
+        self.store_title.setWordWrap(True)
         title_layout.addWidget(self.store_title, 1)
 
         self.update_store_index_button = QPushButton("Обновить индексы")
-        self.update_store_index_button.setProperty("primary", True)
-        self.update_store_index_button.setFixedHeight(34)
+        set_ui(self.update_store_index_button, role="primary")
         self.update_store_index_button.setEnabled(False)
         self.update_store_index_button.clicked.connect(self.update_selected_store_indexes)
         title_layout.addWidget(self.update_store_index_button)
@@ -711,6 +702,7 @@ class SettingsWindow(QDialog):
 
         self.store_subtitle = QLabel("Настройте папки принтов и правила обработки поставок")
         self.store_subtitle.setObjectName("settingsSubtitle")
+        self.store_subtitle.setWordWrap(True)
         right_layout.addWidget(self.store_subtitle)
 
         settings_scroll = QScrollArea()
@@ -718,41 +710,27 @@ class SettingsWindow(QDialog):
         settings_scroll.setObjectName("settingsScroll")
         settings_scroll.setWidgetResizable(True)
         settings_scroll.setFrameShape(QFrame.NoFrame)
-        settings_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        settings_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         settings_scroll.viewport().setObjectName("settingsViewport")
 
         self.settings_container = QWidget()
         self.settings_container.setObjectName("settingsContainer")
         self.settings_layout = QVBoxLayout(self.settings_container)
-        self.settings_layout.setSpacing(14)
-        self.settings_layout.setContentsMargins(2, 12, 10, 12)
+        self.settings_layout.setSpacing(t.SECTION_GAP)
+        inset(self.settings_layout, t.ITEM_GAP)
         self.settings_layout.setAlignment(Qt.AlignTop)
 
         self.types_container = QWidget()
         self.types_container.setObjectName("typesContainer")
         self.types_layout = QVBoxLayout(self.types_container)
-        self.types_layout.setSpacing(8)
+        self.types_layout.setSpacing(t.ITEM_GAP)
         self.types_layout.setContentsMargins(0, 0, 0, 0)
         self.settings_layout.addWidget(self.types_container)
 
         # Секция overrides
         overrides_group = QGroupBox("Ручные уточнения (overrides)")
         overrides_group.setProperty("settingsCard", True)
-        overrides_group.setStyleSheet("""
-            QGroupBox {
-                font-weight: 600;
-                border: 1px solid #CCCCCC;
-                border-radius: 4px;
-                margin-top: 12px;
-                padding-top: 16px;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 5px;
-            }
-        """)
         overrides_layout = QVBoxLayout(overrides_group)
 
         self.overrides_label = QLabel("—")
@@ -761,34 +739,10 @@ class SettingsWindow(QDialog):
         overrides_buttons = QHBoxLayout()
 
         self.view_overrides_button = QPushButton("Просмотреть")
-        self.view_overrides_button.setStyleSheet("""
-            QPushButton {
-                background-color: #FFFFFF;
-                border: 1px solid #CCCCCC;
-                border-radius: 4px;
-                padding: 6px 12px;
-                font-size: 12px;
-            }
-            QPushButton:hover {
-                background-color: #F5F5F5;
-            }
-        """)
         self.view_overrides_button.clicked.connect(self.view_overrides)
         overrides_buttons.addWidget(self.view_overrides_button)
 
-        self.clear_overrides_button = QPushButton("Очистить")
-        self.clear_overrides_button.setStyleSheet("""
-            QPushButton {
-                background-color: #FFFFFF;
-                border: 1px solid #CCCCCC;
-                border-radius: 4px;
-                padding: 6px 12px;
-                font-size: 12px;
-            }
-            QPushButton:hover {
-                background-color: #F5F5F5;
-            }
-        """)
+        self.clear_overrides_button = set_ui(QPushButton("Очистить"), role="destructive")
         self.clear_overrides_button.clicked.connect(self.clear_overrides)
         overrides_buttons.addWidget(self.clear_overrides_button)
 
@@ -805,18 +759,17 @@ class SettingsWindow(QDialog):
 
         stores_layout.addWidget(splitter)
         self.tabs.addTab(stores_tab, "Магазины")
-        self.tabs.addTab(self._create_ozon_sizes_tab(), "Словарь размеров Ozon")
-        self.tabs.addTab(self._create_personalization_tab(), "Персонализация")
-        self.tabs.addTab(self._create_api_tab(), "API")
+        self.tabs.addTab(scroll_content(self._create_ozon_sizes_tab()), "Словарь размеров Ozon")
+        self.tabs.addTab(scroll_content(self._create_personalization_tab()), "Персонализация")
+        self.tabs.addTab(scroll_content(self._create_api_tab()), "API")
 
         self.refresh_store_buttons()
-        self._clear_inline_styles()
 
     def _create_ozon_sizes_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(12)
+        layout.setContentsMargins(t.LARGE_GAP, t.LARGE_GAP, t.LARGE_GAP, t.LARGE_GAP)
+        layout.setSpacing(t.PANEL_INSET)
 
         title = QLabel("Словарь размеров Ozon")
         title.setObjectName("settingsTitle")
@@ -830,7 +783,7 @@ class SettingsWindow(QDialog):
         layout.addWidget(hint)
 
         columns = QHBoxLayout()
-        columns.setSpacing(12)
+        columns.setSpacing(t.PANEL_INSET)
 
         builtins_group = QGroupBox("Готовые размеры")
         builtins_group.setProperty("settingsCard", True)
@@ -872,7 +825,7 @@ class SettingsWindow(QDialog):
         self.ozon_size_edit_button.clicked.connect(self._edit_ozon_size)
         actions.addWidget(self.ozon_size_edit_button)
         self.ozon_size_delete_button = QPushButton("Удалить")
-        self.ozon_size_delete_button.setProperty("destructive", True)
+        set_ui(self.ozon_size_delete_button, role="destructive")
         self.ozon_size_delete_button.clicked.connect(self._delete_ozon_size)
         actions.addWidget(self.ozon_size_delete_button)
         actions.addStretch()
@@ -946,8 +899,8 @@ class SettingsWindow(QDialog):
     def _create_personalization_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(12)
+        layout.setContentsMargins(t.LARGE_GAP, t.LARGE_GAP, t.LARGE_GAP, t.LARGE_GAP)
+        layout.setSpacing(t.PANEL_INSET)
 
         title = QLabel("Персонализация")
         title.setObjectName("settingsTitle")
@@ -960,7 +913,7 @@ class SettingsWindow(QDialog):
         behavior_group = QGroupBox("Поведение поставок")
         behavior_group.setProperty("settingsCard", True)
         behavior_layout = QVBoxLayout(behavior_group)
-        behavior_layout.setSpacing(12)
+        behavior_layout.setSpacing(t.PANEL_INSET)
 
         self.auto_expand_delivery_checkbox = QCheckBox(
             "Автоматически раскрывать поставку после загрузки"
@@ -1232,6 +1185,7 @@ class SettingsWindow(QDialog):
             QDialogButtonBox.StandardButton.Save
             | QDialogButtonBox.StandardButton.Cancel
         )
+        dialog_actions(buttons)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
@@ -1290,8 +1244,8 @@ class SettingsWindow(QDialog):
         """Настройка read-only интеграции Trigu."""
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(12)
+        layout.setContentsMargins(t.LARGE_GAP, t.LARGE_GAP, t.LARGE_GAP, t.LARGE_GAP)
+        layout.setSpacing(t.PANEL_INSET)
         title = QLabel("Trigu API")
         title.setObjectName("settingsTitle")
         layout.addWidget(title)
@@ -1305,7 +1259,7 @@ class SettingsWindow(QDialog):
         layout.addWidget(self.trigu_key_input)
         buttons = QHBoxLayout()
         apply_key = QPushButton("Сохранить ключ")
-        apply_key.setProperty("accent", True)
+        set_ui(apply_key, role="primary")
         apply_key.clicked.connect(self._apply_trigu_key)
         buttons.addWidget(apply_key)
         check_connection = QPushButton("Проверить подключение")
@@ -1486,10 +1440,6 @@ class SettingsWindow(QDialog):
         self.trigu_category_order.setCurrentRow(target)
         self._save_trigu_order_settings()
 
-    def _clear_inline_styles(self):
-        """Оставляет оформление глобальной системной теме, а не жёстким цветам."""
-        for widget in self.findChildren(QWidget):
-            widget.setStyleSheet("")
 
     @staticmethod
     def _restore_scroll_value(scroll_area, value):
@@ -1518,9 +1468,9 @@ class SettingsWindow(QDialog):
 
         self.store_buttons = {}
         for store_name in self.stores.keys():
-            button = QPushButton(self._display_store_name(store_name))
-            button.setFixedHeight(30)
+            button = ElidedButton(self._display_store_name(store_name))
             button.setProperty("sidebarItem", True)
+            set_ui(button, role="ghost")
             button.setProperty("selected", store_name == self.selected_store)
             button.clicked.connect(
                 lambda checked=False, name=store_name: self.select_store(name)
@@ -1547,7 +1497,6 @@ class SettingsWindow(QDialog):
 
         self.refresh_types_for_store(store_name)
         self.update_overrides_stats()
-        self._clear_inline_styles()
         self._update_store_button_selection()
         QTimer.singleShot(
             0,
@@ -1594,7 +1543,6 @@ class SettingsWindow(QDialog):
                     lambda _checked=False, kind=supply_type: self.add_type_to_store(kind)
                 )
                 self.types_layout.addWidget(add_button, alignment=Qt.AlignLeft)
-        self._clear_inline_styles()
 
     def add_type_to_store(self, supply_type):
         """Создаёт карточку отсутствующего формата только по нажатию пользователя."""
@@ -1640,52 +1588,21 @@ class SettingsWindow(QDialog):
 
         group = QGroupBox(f"  {supply_type}  ")
         group.setProperty("settingsCard", True)
-        group.setStyleSheet("""
-            QGroupBox {
-                font-weight: bold;
-                border: 1px solid #CCCCCC;
-                border-radius: 4px;
-                margin-top: 12px;
-                padding-top: 16px;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 5px;
-            }
-        """)
 
         group_layout = QVBoxLayout(group)
-        group_layout.setSpacing(8)
+        group_layout.setSpacing(t.ITEM_GAP)
 
         # Заголовок с кнопкой удаления
         header_layout = QHBoxLayout()
         header_label = QLabel(f"Настройки {supply_type}")
-        header_label.setStyleSheet("font-weight: 600; font-size: 12px;")
         header_layout.addWidget(header_label)
         header_layout.addStretch()
 
         delete_button = QPushButton("×")
-        delete_button.setProperty("destructive", True)
+        set_ui(delete_button, role="destructive")
         delete_button.setProperty("compact", True)
         delete_button.setFixedSize(28, 26)
         delete_button.setToolTip(f"Удалить тип {supply_type}")
-        delete_button.setStyleSheet("""
-            QPushButton {
-                background-color: #F44336;
-                color: white;
-                font-weight: bold;
-                font-size: 16px;
-                border: none;
-                border-radius: 4px;
-            }
-            QPushButton:hover {
-                background-color: #D32F2F;
-            }
-            QPushButton:pressed {
-                background-color: #B71C1C;
-            }
-        """)
         delete_button.clicked.connect(
             lambda checked, t=supply_type: self.remove_type_from_store(t)
         )
@@ -1750,43 +1667,16 @@ class SettingsWindow(QDialog):
         folder_layout = QHBoxLayout()
         folder_label = QLabel("Папка с принтами:")
         folder_label.setFixedWidth(120)
-        folder_label.setStyleSheet("font-size: 12px;")
         folder_layout.addWidget(folder_label)
 
         path_input = QLineEdit(vars_dict["path"])
         path_input.setReadOnly(True)
-        path_input.setStyleSheet("""
-            QLineEdit {
-                background-color: #F5F5F5;
-                padding: 5px 8px;
-                border: 1px solid #CCCCCC;
-                border-radius: 3px;
-                font-size: 12px;
-            }
-        """)
         folder_layout.addWidget(path_input, 1)
 
         browse_button = QPushButton("...")
         browse_button.setProperty("compact", True)
         browse_button.setFixedSize(36, 28)
         browse_button.setToolTip("Выбрать папку")
-        browse_button.setStyleSheet("""
-            QPushButton {
-                background-color: #F5F5F5;
-                border: 1px solid #CCCCCC;
-                border-radius: 4px;
-                font-weight: bold;
-                font-size: 14px;
-                color: #424242;
-            }
-            QPushButton:hover {
-                background-color: #E0E0E0;
-                border-color: #9E9E9E;
-            }
-            QPushButton:pressed {
-                background-color: #D5D5D5;
-            }
-        """)
         browse_button.clicked.connect(
             lambda checked, st=supply_type: self.browse_folder(st)
         )
@@ -1828,14 +1718,12 @@ class SettingsWindow(QDialog):
         group_layout.addWidget(png_only_checkbox)
 
         override_title = QLabel("Настройки уточнения:")
-        override_title.setStyleSheet("font-weight: 600; font-size: 12px;")
         group_layout.addWidget(override_title)
 
         # ✅ Только один чекбокс — "Копировать и переименовывать"
         copy_checkbox = QCheckBox("Копировать и переименовывать при уточнении")
         copy_checkbox.setObjectName("copyOnOverride")
         copy_checkbox.setChecked(vars_dict["copy_on_override"])
-        copy_checkbox.setStyleSheet("font-size: 12px;")
         copy_checkbox.setToolTip(
             "Если включено:\n"
             "• Файл извне → копируется в подпапку overrided с именем артикула\n"
@@ -1852,18 +1740,9 @@ class SettingsWindow(QDialog):
         override_layout.setContentsMargins(0, 0, 0, 0)
         override_label = QLabel("Путь для копирования:")
         override_label.setFixedWidth(120)
-        override_label.setStyleSheet("font-size: 12px;")
         override_layout.addWidget(override_label)
 
         override_input = QLineEdit(vars_dict["override_path"])
-        override_input.setStyleSheet("""
-            QLineEdit {
-                padding: 5px 8px;
-                border: 1px solid #CCCCCC;
-                border-radius: 3px;
-                font-size: 12px;
-            }
-        """)
         override_input.textChanged.connect(
             lambda text, st=supply_type: self._on_override_text_changed(st, text)
         )
@@ -1873,20 +1752,6 @@ class SettingsWindow(QDialog):
         override_browse.setProperty("compact", True)
         override_browse.setFixedSize(36, 28)
         override_browse.setToolTip("Выбрать папку")
-        override_browse.setStyleSheet("""
-            QPushButton {
-                background-color: #F5F5F5;
-                border: 1px solid #CCCCCC;
-                border-radius: 4px;
-                font-weight: bold;
-                font-size: 14px;
-                color: #424242;
-            }
-            QPushButton:hover {
-                background-color: #E0E0E0;
-                border-color: #9E9E9E;
-            }
-        """)
         override_browse.clicked.connect(
             lambda checked, st=supply_type: self.browse_override_path(st)
         )
@@ -2354,21 +2219,12 @@ class SettingsWindow(QDialog):
 
         view_dialog = QDialog(self)
         view_dialog.setWindowTitle(f"Overrides: {self.selected_store}")
-        view_dialog.setGeometry(150, 150, 700, 500)
+        view_dialog.resize(700, 500)
 
         layout = QVBoxLayout(view_dialog)
 
         text_edit = QTextEdit()
         text_edit.setReadOnly(True)
-        text_edit.setStyleSheet("""
-            QTextEdit {
-                font-family: 'Consolas', 'Monaco', monospace;
-                font-size: 12px;
-                background-color: #1E1E1E;
-                color: #D4D4D4;
-                border: none;
-            }
-        """)
 
         content = ""
         if wb_overrides:
@@ -2385,18 +2241,6 @@ class SettingsWindow(QDialog):
         layout.addWidget(text_edit)
 
         close_button = QPushButton("Закрыть")
-        close_button.setStyleSheet("""
-            QPushButton {
-                background-color: #FFFFFF;
-                border: 1px solid #CCCCCC;
-                border-radius: 4px;
-                padding: 6px 16px;
-                font-size: 12px;
-            }
-            QPushButton:hover {
-                background-color: #F5F5F5;
-            }
-        """)
         close_button.clicked.connect(view_dialog.close)
         layout.addWidget(close_button)
 

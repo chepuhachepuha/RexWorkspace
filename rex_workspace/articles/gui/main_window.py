@@ -6,8 +6,8 @@ import sys
 import re
 import time
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QToolBar, QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QToolButton, QFrame, QLabel, QFileDialog, QMessageBox, QSizePolicy,
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QPushButton, QToolButton, QFrame, QLabel, QFileDialog, QMessageBox,
     QDialog, QLineEdit, QDialogButtonBox,
 )
 from PySide6.QtCore import (
@@ -15,6 +15,9 @@ from PySide6.QtCore import (
     QTimer, QStandardPaths,
 )
 from PySide6.QtGui import QAction, QDesktopServices
+from rex_workspace import design_tokens as t
+from rex_workspace.theme import dialog_actions, ActionBar, equip_icon, icon, inset, set_ui
+
 from rex_workspace.articles.core.paths import get_data_path
 from rex_workspace.articles.core.json_storage import atomic_write_json
 from rex_workspace.articles.core.cancellation import CancellationToken, OperationCancelled
@@ -262,8 +265,8 @@ class ArticleCorrectionDialog(QDialog):
         self.setWindowTitle("Уточнить артикул")
         self.setModal(True)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(10)
+        inset(layout, t.DIALOG_INSET)
+        layout.setSpacing(t.ITEM_GAP)
 
         layout.addWidget(QLabel("Артикул, прочитанный программой:"))
         detected_label = QLabel(str(detected_article))
@@ -282,6 +285,7 @@ class ArticleCorrectionDialog(QDialog):
             QDialogButtonBox.StandardButton.Save
             | QDialogButtonBox.StandardButton.Cancel
         )
+        dialog_actions(buttons)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -778,7 +782,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Автосбор принтов по поставкам")
-        self.setGeometry(100, 100, 1200, 700)
+        self.resize(1200, 700)
 
         self.config_file = get_data_path("config.json")
         self.load_config()
@@ -961,8 +965,8 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central_widget)
 
         layout = QVBoxLayout(central_widget)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(8)
+        inset(layout, t.PAGE_INSET)
+        layout.setSpacing(t.ITEM_GAP)
 
         self.tree_model = SupplyTreeModel()
         self.tree_view = SupplyTreeView()
@@ -972,12 +976,20 @@ class MainWindow(QMainWindow):
         self.override_delegate.override_clicked.connect(self.on_override_clicked)
         self.override_delegate.restart_clicked.connect(self.on_restart_clicked)
         self.override_delegate.photo_clicked.connect(self.on_photo_clicked)
+        self.override_delegate.attach_menu(self.tree_view, self.on_article_clicked)
         self.tree_view.setItemDelegateForColumn(5, self.override_delegate)
 
         # ✅ Пункт 1: Клик по строке поставки раскрывает/сворачивает
         self.tree_view.clicked.connect(self.on_tree_clicked)
 
         layout.addWidget(self.tree_view, stretch=1)
+        self.empty_message = set_ui(QLabel("Загрузите PDF или выберите поставки Trigu"), role="caption")
+        layout.addWidget(self.empty_message)
+        for signal in (self.tree_model.rowsInserted, self.tree_model.rowsRemoved, self.tree_model.modelReset):
+            signal.connect(self._update_empty_message)
+
+    def _update_empty_message(self, *_):
+        self.empty_message.setVisible(self.tree_model.rowCount() == 0)
 
     def on_tree_clicked(self, index):
         """
@@ -1056,59 +1068,43 @@ class MainWindow(QMainWindow):
             delivery_item.child(row).copied_file = None
 
     def setup_toolbar(self):
-        toolbar = QToolBar()
-        toolbar.setObjectName("mainToolbar")
-        toolbar.setMovable(False)
-        toolbar.setContentsMargins(0, 0, 0, 0)
-        self.addToolBar(toolbar)
+        self.action_bar = ActionBar()
+        self.action_bar.setObjectName("mainToolbar")
+        self.action_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.centralWidget().layout().insertWidget(0, self.action_bar)
 
-        # QToolBar игнорирует часть внутренних отступов на macOS. Обычный
-        # контейнер Qt гарантирует ровно 10 px по верхнему и левому краю.
-        toolbar_content = QWidget()
-        toolbar_content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        toolbar_layout = QHBoxLayout(toolbar_content)
-        toolbar_layout.setContentsMargins(10, 10, 10, 10)
-        toolbar_layout.setSpacing(10)
-        toolbar.addWidget(toolbar_content)
-
-        def add_action_button(action):
-            button = QToolButton(toolbar_content)
-            button.setDefaultAction(action)
-            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-            toolbar_layout.addWidget(button)
-            return button
-
-        self.load_action = QAction("📂 Загрузить", self)
+        self.load_action = QAction(icon("folder"), "Загрузить", self)
         self.load_action.triggered.connect(self.load_supplies)
-        add_action_button(self.load_action)
+        self._add_action_button(self.load_action, self.action_bar.leading)
 
-        self.run_action = QAction("▶️ Запустить", self)
-        self.run_action.triggered.connect(self.run_all)
-        add_action_button(self.run_action)
-
-        self.clear_action = QAction("🗑 Очистить", self)
+        self.clear_action = QAction(icon("trash"), "Очистить", self)
         self.clear_action.triggered.connect(self.clear_table)
-        add_action_button(self.clear_action)
+        self._add_action_button(self.clear_action, self.action_bar.leading)
 
-        separator = QFrame(toolbar_content)
-        separator.setFrameShape(QFrame.Shape.VLine)
-        separator.setFrameShadow(QFrame.Shadow.Sunken)
-        toolbar_layout.addWidget(separator)
-
-        self.settings_action = QAction("⚙️ Настройки", self)
+        self.settings_action = QAction(icon("settings"), "Настройки", self)
         self.settings_action.triggered.connect(self.open_settings)
-        self.settings_button = add_action_button(self.settings_action)
-
-        toolbar_layout.addStretch()
+        self.settings_button = self._add_action_button(self.settings_action, self.action_bar.leading)
 
         self.path_button = QPushButton()
         self.path_button.setObjectName("pathButton")
-        self.path_button.setMinimumWidth(200)
         self.path_button.setMaximumWidth(500)
-        self.path_button.setToolTip("Нажмите, чтобы изменить папку для найденных принтов")
+        equip_icon(self.path_button, "folder", "Папка найденных принтов")
         self.path_button.clicked.connect(self.change_output_path)
         self._update_path_button_text()
-        toolbar_layout.addWidget(self.path_button)
+        self.action_bar.leading.addWidget(self.path_button)
+
+        self.run_action = QAction("Запустить", self)
+        self.run_action.triggered.connect(self.run_all)
+        self.run_button = self._add_action_button(self.run_action, self.action_bar.trailing, "primary")
+
+    @staticmethod
+    def _add_action_button(action, layout, role="secondary"):
+        button = QToolButton()
+        button.setDefaultAction(action)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        set_ui(button, role=role)
+        layout.addWidget(button)
+        return button
 
     def _update_path_button_text(self):
         path = self.output_folder
@@ -1116,7 +1112,7 @@ class MainWindow(QMainWindow):
             display = "..." + path[-57:]
         else:
             display = path
-        self.path_button.setText(f"📁 {display}")
+        self.path_button.setText(display)
         self.path_button.setToolTip(f"Папка найденных принтов:\n{path}\n\nНажмите для изменения")
 
     def change_output_path(self):

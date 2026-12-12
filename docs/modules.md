@@ -3,6 +3,7 @@
 | Модуль | Назначение |
 | --- | --- |
 | `app.py` | Страницы, диалоги, навигация и Qt-сигналы. |
+| `design_tokens.py`, `theme.py` | Семантические значения, тема Qt, роли виджетов, группировка действий и общие функции компоновки. |
 | `workflow.py` | `WorkflowJob`, `WorkflowStage`, `PlannedAction`, `ExecutionPlan`, repository. |
 | `workflow_service.py` | Фиксированный workflow и регистрация папок магазинов. |
 | `file_operations.py` | Локальные файловые операции с журналом. |

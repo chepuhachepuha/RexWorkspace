@@ -1,132 +1,96 @@
-from PySide6.QtWidgets import QStyledItemDelegate, QStyle, QStyleOptionButton, QApplication
-from PySide6.QtCore import Qt, QEvent, Signal, QRect
-from PySide6.QtGui import QPainter
+"""Render and operate the existing actions for RexArticles tree rows."""
+
+from dataclasses import dataclass
+from functools import partial
+
+from PySide6.QtCore import QEvent, QRect, Qt, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QMenu, QStyle, QStyledItemDelegate
+
+from rex_workspace import design_tokens as t
+from rex_workspace.theme import icon, paint_icon
+from .supply_tree import SupplyArticleItem, SupplyDeliveryItem
+
+
+@dataclass(frozen=True)
+class RowAction:
+    text: str
+    asset: str
+    invoke: object
 
 
 class OverrideButtonDelegate(QStyledItemDelegate):
-    """Action controls for delivery rows and Trigu article rows."""
-
     override_clicked = Signal(object, int)
     restart_clicked = Signal(object)
     photo_clicked = Signal(object, int)
 
-    BUTTON_TEXT_OVERRIDE = "🔍"
-    BUTTON_TEXT_RESTART = "🔄"
-    BUTTON_TEXT_PHOTO = "🖼"
+    def _actions(self, item):
+        if isinstance(item, SupplyDeliveryItem):
+            return [RowAction("Повторить поиск поставки", "retry", partial(self.restart_clicked.emit, item))]
+        if not isinstance(item, SupplyArticleItem):
+            return []
+        parent, row = item.parent(), item.row()
+        actions = [
+            RowAction("Выбрать принт вручную", "search", partial(self.override_clicked.emit, parent, row)),
+        ]
+        if item.photo_url:
+            actions.insert(0, RowAction("Фото товара", "photo", partial(self.photo_clicked.emit, parent, row)))
+        return actions
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    @staticmethod
+    def _action_rects(cell, count):
+        width = t.DENSE_TARGET
+        origin = cell.right() + 1 - t.ITEM_GAP - count * width - max(0, count - 1) * t.LABEL_GAP
+        top = cell.y() + (cell.height() - width) // 2
+        return [QRect(origin + i * (width + t.LABEL_GAP), top, width, width) for i in range(count)]
 
     def paint(self, painter, option, index):
-        item = index.internalPointer()
-
-        if item is None:
-            super().paint(painter, option, index)
-            return
-
-        from rex_workspace.articles.gui.widgets.supply_tree import SupplyArticleItem, SupplyDeliveryItem
-
+        super().paint(painter, option, index)
+        actions = self._actions(index.internalPointer())
         painter.save()
-        if option.state & QStyle.State_Selected:
-            painter.fillRect(option.rect, option.palette.highlight())
+        painter.setPen(Qt.PenStyle.NoPen)
+        mouse_over = option.state & QStyle.StateFlag.State_MouseOver
+        for action, rect in zip(actions, self._action_rects(option.rect, len(actions))):
+            painter.setBrush(QColor(t.HOVER if mouse_over else t.SURFACE_ALT))
+            painter.drawRoundedRect(rect, t.RADIUS_SMALL, t.RADIUS_SMALL)
+            paint_icon(painter, action.asset, rect)
         painter.restore()
 
-        if isinstance(item, SupplyArticleItem):
-            widget = option.widget
-            style = widget.style() if widget else QApplication.style()
-            if item.photo_url:
-                photo_option = QStyleOptionButton()
-                photo_option.text = self.BUTTON_TEXT_PHOTO
-                photo_option.rect = self.get_photo_button_rect(option.rect)
-                photo_option.state = QStyle.State_Enabled
-                if option.state & QStyle.State_MouseOver:
-                    photo_option.state |= QStyle.State_MouseOver
-                style.drawControl(QStyle.CE_PushButton, photo_option, painter, widget)
-
-            button_option = QStyleOptionButton()
-            button_option.text = self.BUTTON_TEXT_OVERRIDE
-            button_option.rect = self.get_override_button_rect(option.rect)
-            button_option.state = QStyle.State_Enabled
-            if option.state & QStyle.State_MouseOver:
-                button_option.state |= QStyle.State_MouseOver
-            style.drawControl(QStyle.CE_PushButton, button_option, painter, widget)
-
-        elif isinstance(item, SupplyDeliveryItem):
-            button_option = QStyleOptionButton()
-            button_option.text = self.BUTTON_TEXT_RESTART
-            button_option.rect = self.get_restart_button_rect(option.rect)
-            button_option.state = QStyle.State_Enabled
-            if option.state & QStyle.State_MouseOver:
-                button_option.state |= QStyle.State_MouseOver
-
-            widget = option.widget
-            style = widget.style() if widget else QApplication.style()
-            style.drawControl(QStyle.CE_PushButton, button_option, painter, widget)
-
     def editorEvent(self, event, model, option, index):
-        from rex_workspace.articles.gui.widgets.supply_tree import SupplyArticleItem, SupplyDeliveryItem
-
-        item = index.internalPointer()
-        if item is None:
+        if event.type() != QEvent.Type.MouseButtonRelease or event.button() != Qt.MouseButton.LeftButton:
             return False
-
-        if event.type() != QEvent.MouseButtonRelease:
-            return False
-
-        if isinstance(item, SupplyArticleItem):
-            photo_rect = self.get_photo_button_rect(option.rect)
-            if item.photo_url and photo_rect.contains(event.pos()):
-                self.photo_clicked.emit(item.parent(), item.row())
+        actions = self._actions(index.internalPointer())
+        for action, rect in zip(actions, self._action_rects(option.rect, len(actions))):
+            if rect.contains(event.position().toPoint()):
+                action.invoke()
                 return True
-            button_rect = self.get_override_button_rect(option.rect)
-            if button_rect.contains(event.pos()):
-                delivery_item = item.parent()
-                article_index = item.row()
-                self.override_clicked.emit(delivery_item, article_index)
-                return True
-
-        elif isinstance(item, SupplyDeliveryItem):
-            button_rect = self.get_restart_button_rect(option.rect)
-            if button_rect.contains(event.pos()):
-                self.restart_clicked.emit(item)
-                return True
-
         return False
 
-    def get_override_button_rect(self, cell_rect):
-        """
-        Прямоугольник кнопки 🔍 для артикула.
-        ✅ Пункт 3: сдвиг на 8px влево
-        """
-        button_width = 28
-        button_height = 22
+    def create_menu(self, view, index, correct_article):
+        item = index.internalPointer() if index.isValid() else None
+        actions = self._actions(item)
+        if isinstance(item, SupplyArticleItem):
+            actions.append(RowAction("Уточнить артикул", "edit", partial(correct_article, item)))
+        if not actions:
+            return None
+        menu = QMenu(view)
+        for action in actions:
+            menu.addAction(icon(action.asset), action.text, action.invoke)
+        return menu
 
-        # Было: x = cell_rect.x() + 4
-        # Стало: сдвигаем на 8px влево (внутри ячейки)
-        x = cell_rect.x() + cell_rect.width() - button_width - 8
-        y = cell_rect.y() + (cell_rect.height() - button_height) // 2
+    def attach_menu(self, view, correct_article):
+        def open_menu(index, position):
+            menu = self.create_menu(view, index, correct_article)
+            if menu is not None:
+                menu.aboutToHide.connect(menu.deleteLater)
+                menu.popup(view.viewport().mapToGlobal(position))
 
-        return QRect(x, y, button_width, button_height)
+        def current_row_menu():
+            index = view.currentIndex()
+            if index.isValid():
+                view.scrollTo(index)
+                open_menu(index, view.visualRect(index).center())
 
-    def get_photo_button_rect(self, cell_rect):
-        button_width = 28
-        button_height = 22
-        override_rect = self.get_override_button_rect(cell_rect)
-        x = override_rect.x() - button_width - 4
-        y = cell_rect.y() + (cell_rect.height() - button_height) // 2
-        return QRect(x, y, button_width, button_height)
-
-    def get_restart_button_rect(self, cell_rect):
-        """
-        Прямоугольник кнопки 🔄 для поставки.
-        ✅ Пункт 3: сдвиг на 8px влево от центра
-        """
-        button_width = 36
-        button_height = 22
-
-        # Было: x = cell_rect.x() + (cell_rect.width() - button_width) // 2
-        # Стало: сдвигаем чуть левее центра
-        x = cell_rect.x() + cell_rect.width() - button_width - 8
-        y = cell_rect.y() + (cell_rect.height() - button_height) // 2
-
-        return QRect(x, y, button_width, button_height)
+        view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        view.customContextMenuRequested.connect(lambda position: open_menu(view.indexAt(position), position))
+        view.row_menu_requested.connect(current_row_menu)
