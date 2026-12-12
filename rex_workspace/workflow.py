@@ -26,6 +26,37 @@ class WorkflowStage(str, Enum):
     ERROR = "error"
 
 
+@dataclass(frozen=True)
+class PlannedAction:
+    stage: str
+    artifact_kind: str
+    storage: str
+    action: str
+    path: str
+    node_key: str
+    source_node: str = ""
+
+
+@dataclass
+class ExecutionPlan:
+    """Persisted destinations for the fixed workflow; no graph or profile state."""
+    pdf_actions: list[PlannedAction] = field(default_factory=list)
+    final_actions: list[PlannedAction] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "pdf_actions": [asdict(item) for item in self.pdf_actions],
+            "final_actions": [asdict(item) for item in self.final_actions],
+        }
+
+    @classmethod
+    def from_dict(cls, value: dict) -> "ExecutionPlan":
+        return cls(
+            pdf_actions=[PlannedAction(**item) for item in value.get("pdf_actions", ())],
+            final_actions=[PlannedAction(**item) for item in value.get("final_actions", ())],
+        )
+
+
 @dataclass
 class WorkflowArtifact:
     kind: str
@@ -41,8 +72,6 @@ class WorkflowJob:
     marketplace: str
     store: str
     articles: tuple[tuple[str, str, str], ...]
-    profile_key: str
-    profile_snapshot: dict
     stage: WorkflowStage = WorkflowStage.PDF_REVIEW
     status: str = "Требует проверки"
     error: str = ""
@@ -51,6 +80,7 @@ class WorkflowJob:
     destinations: list[dict] = field(default_factory=list)
     artifacts: list[WorkflowArtifact] = field(default_factory=list)
     search_results: list[dict] = field(default_factory=list)
+    articles_state: dict = field(default_factory=dict)
     print_folder: str = ""
     resize_folder: str = ""
     mug_layout_folder: str = ""
@@ -67,8 +97,6 @@ class WorkflowJob:
         marketplace: str,
         store: str,
         articles,
-        profile_key: str,
-        profile_snapshot: dict,
     ) -> "WorkflowJob":
         now = datetime.now(timezone.utc).isoformat()
         return cls(
@@ -78,8 +106,6 @@ class WorkflowJob:
             marketplace=str(marketplace),
             store=str(store),
             articles=tuple(tuple(value) for value in articles),
-            profile_key=str(profile_key),
-            profile_snapshot=dict(profile_snapshot),
             artifacts=[WorkflowArtifact("pdf", str(source_path), "entry")],
             created_at=now,
             updated_at=now,
@@ -93,7 +119,23 @@ class WorkflowJob:
     @classmethod
     def from_dict(cls, value: dict) -> "WorkflowJob":
         data = dict(value)
-        data["stage"] = WorkflowStage(data.get("stage", WorkflowStage.PDF_REVIEW.value))
+        data.pop("profile_key", None)
+        data.pop("profile_snapshot", None)
+        legacy_stage = data.get("stage", WorkflowStage.PDF_REVIEW.value)
+        if legacy_stage in {"mug_layout_review", "resizer_review", "manual_wait"}:
+            data["stage"] = WorkflowStage.FINAL_REVIEW
+            data["print_folder"] = (
+                data.get("mug_layout_folder") or data.get("resize_folder")
+                or data.get("manual_folder") or data.get("print_folder", "")
+            )
+            plan = ExecutionPlan.from_dict(data.get("execution_plan", {}))
+            plan.final_actions = [
+                PlannedAction(item.stage, "prints", item.storage, item.action, item.path, item.node_key)
+                for item in plan.final_actions
+            ]
+            data["execution_plan"] = plan.to_dict()
+        else:
+            data["stage"] = WorkflowStage(legacy_stage)
         data["articles"] = tuple(tuple(item) for item in data.get("articles", ()))
         data["artifacts"] = [WorkflowArtifact(**item) for item in data.get("artifacts", ())]
         return cls(**data)

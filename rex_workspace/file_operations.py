@@ -1,4 +1,4 @@
-"""Journalled local copy/move backend for pipeline destinations."""
+"""Journalled local copy/move backend for workflow destinations."""
 
 from __future__ import annotations
 
@@ -8,8 +8,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from .pipeline_engine import PlannedAction
-from .workflow import WorkflowRepository
+from .workflow import PlannedAction, WorkflowRepository
 
 
 class RouteConflictError(RuntimeError):

@@ -46,7 +46,7 @@ class DeliveryPdf:
     processing_path: str = "RexArticles"
     articles: tuple[tuple[str, str, str], ...] = field(default_factory=tuple)
     parse_error: str = ""
-    profile: str = "Основной профиль"
+    route: str = "Фиксированный маршрут"
     destinations: list[RouteDestination] = field(default_factory=list)
     workflow_id: str = ""
 
@@ -58,7 +58,7 @@ class FinalRouteReview:
     result_type: str
     source_delivery: str
     store: str
-    profile: str
+    route: str
     destinations: list[RouteDestination]
     status: str = "Готово"
     error: str = ""
@@ -126,7 +126,7 @@ DEMO_DELIVERIES = [
         article_count=46,
         print_type="Ручная",
         processing_path="RexArticles  ›  Папка на компьютере",
-        profile="Ручная печать WB",
+        route="Ручная печать WB",
         destinations=[
             RouteDestination("Локально", "Копировать", "/Работа/Поставки/Kristabell 28.09", "Папка поставок"),
             RouteDestination("Локально", "Копировать", "/Архив/WB/28.09", "Архив WB"),
@@ -142,7 +142,7 @@ DEMO_DELIVERIES = [
         article_count=71,
         print_type="Resize",
         processing_path="RexArticles  ›  Resize  ›  Локальная папка",
-        profile="Resize Ozon",
+        route="Resize Ozon",
         destinations=[
             RouteDestination("Локально", "Переместить", "/Поставки/Resize/Lika Dress 28.09", "Resize"),
         ],
@@ -156,7 +156,7 @@ DEMO_DELIVERIES = [
         [],
         "Требует проверки",
         processing_path="Маршрут не определён",
-        profile="Профиль не определён",
+        route="Фиксированный маршрут",
     ),
 ]
 

@@ -18,8 +18,10 @@ from .rexarticles_settings import load_overrides, load_stores, save_overrides
 SUPPORTED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".pdf", ".tiff", ".tif", ".bmp", ".webp"}
 
 
-def normalize_article(value) -> str:
-    return unicodedata.normalize("NFC", str(value or ""))
+from .articles.core.text_normalization import normalize_article
+from .articles.matcher import MATCHER_CLASSES
+from .articles.gui.main_window import _result_file_base_name, _safe_filename_component, _sync_not_found_file
+from .articles.core.storage_backend import copy_resource
 
 
 def _override_key(store: str, supply_type: str) -> str:
@@ -64,7 +66,7 @@ def apply_manual_override(store: str, supply_type: str, article_sizes, selected_
             destination = source.with_name(destination_name)
             if source != destination:
                 if destination.exists():
-                    destination.unlink()
+                    raise FileExistsError(f"Требуется подтверждение замены: {destination}")
                 source.rename(destination)
             final_path = str(destination)
             status = "Уточнён (переименован)"
@@ -72,6 +74,8 @@ def apply_manual_override(store: str, supply_type: str, article_sizes, selected_
             destination_dir = root / "overrided"
             destination_dir.mkdir(parents=True, exist_ok=True)
             destination = destination_dir / destination_name
+            if destination.exists():
+                raise FileExistsError(f"Требуется подтверждение замены: {destination}")
             shutil.copy2(source, destination)
             final_path = str(destination)
             status = "Уточнён (скопирован)"
@@ -94,67 +98,48 @@ def build_local_index(folder: str, override_path: str = "") -> dict[str, list[st
 
 
 class BaseMatcher:
-    def __init__(self, index: dict[str, list[str]], store: str, supply_type: str):
+    matcher_name = "Simple"
+
+    def __init__(self, index, store, supply_type):
         self.index = index
         self.store = store
         self.supply_type = supply_type
 
-    def _finish(self, matches, article, size, allowed_extensions=None):
-        if allowed_extensions is not None:
-            allowed = {value.casefold() for value in allowed_extensions}
-            matches = [path for path in matches if Path(path).suffix.casefold() in allowed]
-        if matches:
-            return matches
-        override = get_override(self.store, self.supply_type, article, size)
-        return [override] if override else []
+    def find(self, article, size, allowed_extensions=None):
+        return MATCHER_CLASSES[self.matcher_name]().find_file_by_article_and_size(
+            article, size, f"{self.store}_{self.supply_type}",
+            allowed_extensions=allowed_extensions, index=self.index,
+        )
 
 
 class SimpleMatcher(BaseMatcher):
-    def find(self, article, size, allowed_extensions=None):
-        matches = [path for path in self.index.get(normalize_article(article), []) if Path(path).suffix.casefold() != ".jpg"]
-        return self._finish(matches, article, size, allowed_extensions)
+    matcher_name = "Simple"
 
 
 class RozenbergMatcher(BaseMatcher):
-    def find(self, article, size, allowed_extensions=None):
-        key = normalize_article(article).split("-", 1)[0]
-        return self._finish(self.index.get(key, []), article, size, allowed_extensions)
+    matcher_name = "Rozenberg"
 
 
 class AlekseevMatcher(BaseMatcher):
-    def find(self, article, size, allowed_extensions=None):
-        key = normalize_article(article)
-        matches = self.index.get(key, []) or self.index.get(re.sub(r"(Black|White)$", "", key), [])
-        return self._finish(matches, article, size, allowed_extensions)
+    matcher_name = "Alekseev"
 
 
 class PdfOnlyMatcher(BaseMatcher):
-    def find(self, article, size, allowed_extensions=None):
-        matches = [path for path in self.index.get(normalize_article(article), []) if Path(path).suffix.casefold() == ".pdf"]
-        return self._finish(matches, article, size, allowed_extensions)
+    matcher_name = "PdfOnly"
 
 
 class KristabellMatcher(BaseMatcher):
-    def find(self, article, size, allowed_extensions=None):
-        clean = normalize_article(article).replace("/", " ")
-        size_upper = str(size or "").upper().strip()
-        if size_upper in {"XS", "S", "M", "L", "XL"}:
-            suffix = "(XS_XL)"
-        elif size_upper in {"2XL", "3XL", "4XL", "5XL", "6XL"}:
-            suffix = "(2XL_6XL)"
-        else:
-            return self._finish(self.index.get(clean, []), article, size, allowed_extensions)
-        matches = self.index.get(f"{clean} {suffix}", []) or self.index.get(f"{clean} (XS_6XL)", [])
-        return self._finish(matches, article, size, allowed_extensions)
+    matcher_name = "Kristabell"
 
 
-MATCHERS = {
-    "Simple": SimpleMatcher,
-    "Rozenberg": RozenbergMatcher,
-    "Alekseev": AlekseevMatcher,
-    "PdfOnly": PdfOnlyMatcher,
-    "Kristabell": KristabellMatcher,
-}
+class SellerMatcher(BaseMatcher):
+    matcher_name = "Seller"
+
+
+MATCHERS = {cls.matcher_name: cls for cls in (
+    SimpleMatcher, RozenbergMatcher, AlekseevMatcher, PdfOnlyMatcher,
+    KristabellMatcher, SellerMatcher,
+)}
 
 
 @dataclass(frozen=True)
@@ -184,19 +169,19 @@ def collect_found_prints(result: DeliverySearchResult, destination: Path | str) 
     target = Path(destination)
     target.mkdir(parents=True, exist_ok=True)
     copied = []
-    seen = set()
-    for item in result.articles:
+    for position, item in enumerate(result.articles, 1):
         source = Path(item.matched_path).resolve()
-        if source in seen:
-            continue
-        seen.add(source)
-        output = target / source.name
-        if output.exists():
-            if output.read_bytes() != source.read_bytes():
-                raise FileExistsError(f"В рабочей папке уже есть другой файл: {output.name}")
-        else:
-            shutil.copy2(source, output)
+        override = get_override(result.store, result.supply_type, item.article, item.size)
+        base = _result_file_base_name(str(source), item.article, override)
+        size = _safe_filename_component(item.size, "", 50)
+        suffix = f"[{size} СПИНА]" if size and item.location == "СПИНА" else (
+            "[СПИНА]" if item.location == "СПИНА" else f"[{size}]" if size else ""
+        )
+        name = f"{position}. {base}{' ' + suffix if suffix else ''}{source.suffix}"
+        output = target / name
+        copy_resource(str(source), str(output))
         copied.append(str(output))
+    _sync_not_found_file(str(target), [])
     return copied
 
 

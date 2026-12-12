@@ -1,0 +1,653 @@
+"""Choose deliveries from Trigu or load PDF files locally."""
+from __future__ import annotations
+
+import re
+
+from PySide6.QtCore import QEvent, QObject, QRunnable, QThreadPool, QTimer, Qt, Signal, Slot
+from PySide6.QtGui import QColor, QStandardItem, QStandardItemModel
+from PySide6.QtWidgets import (
+    QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QMessageBox,
+    QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
+    QWidget, QComboBox, QHeaderView, QListWidget, QListWidgetItem, QSplitter,
+    QLineEdit, QStyle, QStyleOptionButton, QFrame, QListView,
+)
+
+from rex_workspace.articles.core.trigu_api import (
+    TriguApiError, TriguClient, load_marketplace_order,
+    load_processed_supply_numbers,
+)
+
+
+FILTER_COMBO_WIDTH = 150
+SUPPLY_SEARCH_WIDTH = 220
+
+
+class _SelectionHeader(QHeaderView):
+    """A clickable checkbox in the first header section."""
+
+    selection_toggled = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self._check_state = Qt.CheckState.Unchecked
+
+    def set_check_state(self, state):
+        state = Qt.CheckState(state)
+        if state != self._check_state:
+            self._check_state = state
+            self.viewport().update()
+
+    def paintSection(self, painter, rect, logical_index):
+        super().paintSection(painter, rect, logical_index)
+        if logical_index != 0:
+            return
+        option = QStyleOptionButton()
+        option.rect = rect
+        option.state = QStyle.StateFlag.State_Enabled
+        if self._check_state == Qt.CheckState.Checked:
+            option.state |= QStyle.StateFlag.State_On
+        elif self._check_state == Qt.CheckState.PartiallyChecked:
+            option.state |= QStyle.StateFlag.State_NoChange
+        else:
+            option.state |= QStyle.StateFlag.State_Off
+        indicator = self.style().subElementRect(
+            QStyle.SubElement.SE_CheckBoxIndicator, option, self
+        )
+        option.rect = indicator
+        option.rect.moveCenter(rect.center())
+        self.style().drawControl(
+            QStyle.ControlElement.CE_CheckBox, option, painter, self
+        )
+
+    def mouseReleaseEvent(self, event):
+        if self.logicalIndexAt(event.position().toPoint()) == 0:
+            self.selection_toggled.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+class _CategoryFilterCombo(QComboBox):
+    """Drop-down multi-select that keeps its popup open while ticking items."""
+
+    selection_changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setModel(QStandardItemModel(self))
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.lineEdit().setReadOnly(True)
+        self.lineEdit().setPlaceholderText("Все категории")
+        self.lineEdit().installEventFilter(self)
+        self._category_popup = QFrame(self, Qt.WindowType.Popup)
+        popup_layout = QVBoxLayout(self._category_popup)
+        popup_layout.setContentsMargins(1, 1, 1, 1)
+        self._category_view = QListView(self._category_popup)
+        self._category_view.setModel(self.model())
+        popup_layout.addWidget(self._category_view)
+        self.view().viewport().installEventFilter(self)
+
+    def view(self):
+        return self._category_view
+
+    def showPopup(self):
+        if not self.count():
+            return
+        self._category_popup.resize(max(self.width(), 240), min(320, self.count() * 30 + 8))
+        self._category_popup.move(self.mapToGlobal(self.rect().bottomLeft()))
+        self._category_popup.show()
+        self._category_view.setFocus()
+
+    def hidePopup(self):
+        self._category_popup.hide()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.showPopup()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def set_categories(self, categories):
+        self.model().clear()
+        for category in categories:
+            item = QStandardItem(category)
+            item.setData(category.casefold(), Qt.ItemDataRole.UserRole)
+            item.setFlags(
+                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                | Qt.ItemFlag.ItemIsUserCheckable
+            )
+            item.setData(Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
+            self.model().appendRow(item)
+        self._update_summary()
+
+    def selected_categories(self):
+        return {
+            str(self.model().item(row).data(Qt.ItemDataRole.UserRole))
+            for row in range(self.model().rowCount())
+            if self.model().item(row).checkState() == Qt.CheckState.Checked
+        }
+
+    def set_category_checked(self, category, checked=True):
+        category = str(category or "").casefold()
+        for row in range(self.model().rowCount()):
+            item = self.model().item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == category:
+                item.setCheckState(
+                    Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+                )
+                self._update_summary()
+                self.selection_changed.emit()
+                return
+
+    def _toggle_category(self, index):
+        item = self.model().itemFromIndex(index)
+        if item is None:
+            return
+        item.setCheckState(
+            Qt.CheckState.Unchecked
+            if item.checkState() == Qt.CheckState.Checked
+            else Qt.CheckState.Checked
+        )
+        self._update_summary()
+        self.selection_changed.emit()
+
+    def eventFilter(self, watched, event):
+        if (
+            watched is self.lineEdit()
+            and event.type() == QEvent.Type.MouseButtonPress
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            return True
+        if (
+            watched is self.lineEdit()
+            and event.type() == QEvent.Type.MouseButtonRelease
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            self.showPopup()
+            return True
+        if (
+            watched is self.view().viewport()
+            and event.type() == QEvent.Type.MouseButtonRelease
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            index = self.view().indexAt(event.position().toPoint())
+            if index.isValid():
+                self._toggle_category(index)
+                return True
+        return super().eventFilter(watched, event)
+
+    def _update_summary(self):
+        selected = [
+            self.model().item(row).text()
+            for row in range(self.model().rowCount())
+            if self.model().item(row).checkState() == Qt.CheckState.Checked
+        ]
+        if not selected:
+            text = "Все категории"
+        elif len(selected) == 1:
+            text = selected[0]
+        else:
+            text = f"Выбрано: {len(selected)}"
+        self.lineEdit().setText(text)
+        self.setToolTip(", ".join(selected) if selected else "Все категории")
+
+
+class _SupplyLoadSignals(QObject):
+    completed = Signal(object)
+    failed = Signal(str)
+
+
+class _SupplyLoadWorker(QRunnable):
+    def __init__(self):
+        super().__init__()
+        self.signals = _SupplyLoadSignals()
+
+    @Slot()
+    def run(self):
+        try:
+            self.signals.completed.emit(
+                TriguClient().list_active_supplies(include_categories=True)
+            )
+        except TriguApiError as error:
+            self.signals.failed.emit(str(error))
+
+class LoadSuppliesDialog(QDialog):
+    supplies_loaded = Signal()
+
+    def __init__(self, parent=None, *, auto_load=True):
+        super().__init__(parent)
+        self.setWindowTitle("Загрузить поставки")
+        self.resize(1200, 680)
+        self.setMinimumSize(1000, 600)
+        self.selected_supplies = []
+        self.local_files = []
+        self._supplies = []
+        self._selected_numbers = set()
+        self._processed_numbers = load_processed_supply_numbers()
+        self._updating_table = False
+        self.marketplace_order = load_marketplace_order()
+        self._sort_column = 1
+        self._sort_order = Qt.SortOrder.AscendingOrder
+        self._load_pool = QThreadPool.globalInstance()
+        self._load_worker = None
+
+        layout = QVBoxLayout(self)
+        tabs = QTabWidget()
+        layout.addWidget(tabs)
+
+        trigu_tab = QWidget()
+        trigu_layout = QVBoxLayout(trigu_tab)
+        filters = QHBoxLayout()
+        filters.setSpacing(8)
+        filters.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        def add_filter(label, widget):
+            block = QWidget()
+            block_layout = QVBoxLayout(block)
+            block_layout.setContentsMargins(0, 0, 0, 0)
+            block_layout.setSpacing(2)
+            block.setFixedHeight(58)
+            widget.setFixedHeight(30)
+            block_layout.addWidget(QLabel(label))
+            block_layout.addWidget(widget)
+            filters.addWidget(block)
+
+        self.shop_filter = QComboBox()
+        self.shop_filter.setFixedWidth(FILTER_COMBO_WIDTH)
+        self.shop_filter.currentTextChanged.connect(self._apply_filters)
+        add_filter("Магазин", self.shop_filter)
+        self.status_filter = QComboBox()
+        self.status_filter.setFixedWidth(FILTER_COMBO_WIDTH)
+        self.status_filter.currentTextChanged.connect(self._apply_filters)
+        add_filter("Статус", self.status_filter)
+        self.category_filter = _CategoryFilterCombo()
+        self.category_filter.setFixedWidth(FILTER_COMBO_WIDTH)
+        self.category_filter.selection_changed.connect(self._apply_filters)
+        add_filter("Категория", self.category_filter)
+        self.marketplace_filter = QComboBox()
+        self.marketplace_filter.setFixedWidth(FILTER_COMBO_WIDTH)
+        self.marketplace_filter.addItem("Все", "")
+        self.marketplace_filter.addItem("WB", "WB")
+        self.marketplace_filter.addItem("Ozon", "OZON")
+        self.marketplace_filter.currentIndexChanged.connect(self._apply_filters)
+        add_filter("Площадка", self.marketplace_filter)
+        self.name_search = QLineEdit()
+        self.name_search.setPlaceholderText("Поиск по названию поставки")
+        self.name_search.setClearButtonEnabled(True)
+        self.name_search.setFixedWidth(SUPPLY_SEARCH_WIDTH)
+        self.name_search.textChanged.connect(self._apply_filters)
+        add_filter("Поиск", self.name_search)
+        filters.addStretch()
+        refresh = QPushButton("Обновить")
+        refresh.clicked.connect(self._load_trigu)
+        refresh_block = QWidget()
+        refresh_layout = QVBoxLayout(refresh_block)
+        refresh_layout.setContentsMargins(0, 0, 0, 0)
+        refresh_block.setFixedHeight(58)
+        refresh.setFixedHeight(30)
+        refresh_layout.addStretch()
+        refresh_layout.addWidget(refresh)
+        filters.addWidget(refresh_block)
+        trigu_layout.addLayout(filters, 0)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels([
+            "", "Номер", "Название", "Магазин", "Площадка", "Статус",
+            "Позиций",
+        ])
+        self.table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self.table.setSortingEnabled(False)
+        table_header = _SelectionHeader(self.table)
+        self.table.setHorizontalHeader(table_header)
+        table_header.setStretchLastSection(False)
+        table_header.setSortIndicatorShown(True)
+        table_header.setSortIndicator(1, self._sort_order)
+        table_header.sortIndicatorChanged.connect(self._on_sort_changed)
+        table_header.selection_toggled.connect(self._toggle_visible_selection)
+        self.table.itemChanged.connect(self._on_checkbox_changed)
+        splitter.addWidget(self.table)
+
+        selected_panel = QWidget()
+        selected_panel.setMinimumWidth(280)
+        selected_layout = QVBoxLayout(selected_panel)
+        selected_layout.setContentsMargins(12, 0, 0, 0)
+        selected_title = QLabel("Выбрано")
+        selected_title.setStyleSheet("font-weight: 600;")
+        selected_layout.addWidget(selected_title)
+        self.selected_list = QListWidget()
+        self.selected_list.setWordWrap(True)
+        self.selected_list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.selected_list.setStyleSheet("""
+            QListWidget::item {
+                border-bottom: 1px solid #4a4a4a;
+                padding: 6px;
+            }
+            QListWidget::item:selected {
+                background: #3b536d;
+            }
+        """)
+        self.selected_list.setToolTip(
+            "Двойной клик снимает выбор поставки"
+        )
+        self.selected_list.itemDoubleClicked.connect(
+            self._remove_from_selected
+        )
+        selected_layout.addWidget(self.selected_list)
+        self.selected_count = QLabel("Выбрано поставок: 0")
+        selected_layout.addWidget(self.selected_count)
+        splitter.addWidget(selected_panel)
+        splitter.setStretchFactor(0, 4)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([860, 300])
+        trigu_layout.addWidget(splitter, 1)
+        self.trigu_status = QLabel("Нажмите «Обновить», чтобы получить активные поставки.")
+        self.trigu_status.setWordWrap(True)
+        trigu_layout.addWidget(self.trigu_status, 0)
+        tabs.addTab(trigu_tab, "Trigu")
+
+        local_tab = QWidget()
+        local_layout = QVBoxLayout(local_tab)
+        local_layout.addWidget(QLabel("Выберите PDF-файлы поставок для прежнего локального сценария."))
+        local_button = QPushButton("Выбрать PDF-файлы")
+        local_button.clicked.connect(self._choose_local_files)
+        local_layout.addWidget(local_button)
+        self.local_status = QLabel("Файлы не выбраны")
+        self.local_status.setWordWrap(True)
+        local_layout.addWidget(self.local_status)
+        local_layout.addStretch()
+        tabs.addTab(local_tab, "Локально")
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Готово")
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        if auto_load:
+            QTimer.singleShot(0, self._load_trigu)
+
+    def _load_trigu(self):
+        if self._load_worker is not None:
+            return
+        self.trigu_status.setText("Получаем активные поставки из Trigu…")
+        worker = _SupplyLoadWorker()
+        worker.signals.completed.connect(self._on_supplies_loaded)
+        worker.signals.failed.connect(self._on_supplies_load_failed)
+        self._load_worker = worker
+        self._load_pool.start(worker)
+
+    def _on_supplies_loaded(self, supplies):
+        self._load_worker = None
+        self._supplies = supplies
+        available_numbers = {item.number for item in self._supplies}
+        self._selected_numbers.intersection_update(available_numbers)
+        self._populate_filters()
+        self._resize_columns_to_all_contents()
+        self._apply_filters()
+        self.supplies_loaded.emit()
+
+    def _on_supplies_load_failed(self, error):
+        self._load_worker = None
+        self.trigu_status.setText(error)
+        answer = QMessageBox.question(
+            self, "Trigu API", f"{error}\n\nОткрыть настройки API?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes and hasattr(self.parent(), "open_settings"):
+            self.parent().open_settings()
+
+    def _populate_filters(self):
+        self.shop_filter.blockSignals(True)
+        self.status_filter.blockSignals(True)
+        self.marketplace_filter.blockSignals(True)
+        self.shop_filter.clear(); self.shop_filter.addItem("Все")
+        self.status_filter.clear()
+        self.status_filter.addItem("Все", "")
+        statuses = {}
+        for supply in self._supplies:
+            status = str(supply.status or "").strip().casefold()
+            if status:
+                statuses.setdefault(status, self._status_text(supply))
+        status_order = {"forming": 0, "production": 1}
+        for status, label in sorted(
+            statuses.items(),
+            key=lambda item: (status_order.get(item[0], 2), item[1].casefold()),
+        ):
+            self.status_filter.addItem(label, status)
+        categories = {
+            category
+            for supply in self._supplies
+            for category in supply.categories
+        }
+        self.category_filter.set_categories(sorted(categories, key=str.casefold))
+        self.shop_filter.addItems(sorted({item.shop for item in self._supplies}, key=str.casefold))
+        self.shop_filter.blockSignals(False)
+        self.status_filter.blockSignals(False)
+        self.marketplace_filter.blockSignals(False)
+
+    @staticmethod
+    def _status_text(status):
+        return {
+            "forming": "Формируется",
+            "production": "В работе",
+            "deliversc": "Доставка в СЦ",
+            "sorting": "Сортируется",
+            "ready": "Готова к отгрузке",
+            "delivery": "В доставке",
+            "dogruzka": "Догрузка",
+            "done": "Завершена",
+        }.get(status.status, status.status_label or status.status)
+
+    @staticmethod
+    def _matches_name_query(name, query):
+        """Match all entered words in any order against a supply name."""
+        words = [word for word in re.split(r"[\s+]+", str(query).casefold()) if word]
+        name = str(name or "").casefold()
+        return all(word in name for word in words)
+
+    @classmethod
+    def _supply_values(cls, item):
+        return [
+            item.number, item.name, item.shop, item.marketplace,
+            cls._status_text(item), str(item.items_count),
+        ]
+
+    def _resize_columns_to_all_contents(self):
+        metrics = self.table.fontMetrics()
+        headers = [
+            "Номер", "Название", "Магазин", "Площадка", "Статус", "Позиций",
+        ]
+        values_by_column = [[header] for header in headers]
+        for item in self._supplies:
+            for column, value in enumerate(self._supply_values(item)):
+                values_by_column[column].append(str(value))
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(0, 42)
+        for column, values in enumerate(values_by_column, start=1):
+            width = max(metrics.horizontalAdvance(value) for value in values) + 34
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+            header.resizeSection(column, max(72, width))
+
+    def _apply_filters(self):
+        shop = self.shop_filter.currentText()
+        status = self.status_filter.currentData() or ""
+        categories = self.category_filter.selected_categories()
+        marketplace = self.marketplace_filter.currentData() or ""
+        name_query = self.name_search.text()
+        items = self._sort_supplies([
+            item for item in self._supplies
+            if (shop == "Все" or item.shop == shop)
+            and (not status or str(item.status or "").casefold() == status)
+            and (not categories or any(
+                str(value).casefold() in categories for value in item.categories
+            ))
+            and (not marketplace or item.marketplace.upper() == marketplace)
+            and self._matches_name_query(item.name, name_query)
+        ])
+        self._updating_table = True
+        self.table.setRowCount(len(items))
+        for row, item in enumerate(items):
+            checkbox = QTableWidgetItem()
+            checkbox.setData(Qt.ItemDataRole.UserRole, item.number)
+            checkbox.setFlags(
+                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+            )
+            checkbox.setCheckState(
+                Qt.CheckState.Checked
+                if item.number in self._selected_numbers
+                else Qt.CheckState.Unchecked
+            )
+            checkbox.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if item.number.upper() in self._processed_numbers:
+                checkbox.setBackground(QColor("#244d35"))
+                checkbox.setToolTip("Поставка уже была обработана")
+            self.table.setItem(row, 0, checkbox)
+            values = self._supply_values(item)
+            for column, value in enumerate(values, start=1):
+                cell = QTableWidgetItem(value)
+                cell.setData(Qt.ItemDataRole.UserRole, item.number)
+                if item.number.upper() in self._processed_numbers:
+                    cell.setBackground(QColor("#244d35"))
+                    cell.setToolTip("Поставка уже была обработана")
+                self.table.setItem(row, column, cell)
+        self._updating_table = False
+        self._sync_header_checkbox()
+        self._refresh_selected_list()
+        self.trigu_status.setText(f"Показано активных поставок: {len(items)}")
+
+    def _on_sort_changed(self, column, order):
+        self._sort_column = column
+        self._sort_order = order
+        self._apply_filters()
+
+    def _sort_supplies(self, supplies):
+        rank = {
+            marketplace: index
+            for index, marketplace in enumerate(self.marketplace_order)
+        }
+        groups = {}
+        for supply in supplies:
+            marketplace = str(supply.marketplace or "").upper()
+            groups.setdefault(marketplace, []).append(supply)
+
+        def value(item):
+            value_column = max(0, self._sort_column - 1)
+            if value_column == 5:
+                return item.items_count
+            return str(self._supply_values(item)[value_column]).casefold()
+
+        result = []
+        marketplaces = sorted(
+            groups,
+            key=lambda item: (rank.get(item, len(rank)), item.casefold()),
+        )
+        reverse = self._sort_order == Qt.SortOrder.DescendingOrder
+        for marketplace in marketplaces:
+            result.extend(sorted(groups[marketplace], key=value, reverse=reverse))
+        return result
+
+    def _visible_number(self, row):
+        item = self.table.item(row, 0)
+        return item.data(Qt.ItemDataRole.UserRole) if item else ""
+
+    def _on_checkbox_changed(self, item):
+        if self._updating_table or item.column() != 0:
+            return
+        number = item.data(Qt.ItemDataRole.UserRole)
+        if item.checkState() == Qt.CheckState.Checked:
+            self._selected_numbers.add(number)
+        else:
+            self._selected_numbers.discard(number)
+        self._sync_header_checkbox()
+        self._refresh_selected_list()
+
+    def _visible_numbers(self):
+        return {
+            self._visible_number(row)
+            for row in range(self.table.rowCount())
+            if self._visible_number(row)
+        }
+
+    def _sync_header_checkbox(self):
+        visible = self._visible_numbers()
+        selected = visible & self._selected_numbers
+        if not selected:
+            state = Qt.CheckState.Unchecked
+        elif selected == visible:
+            state = Qt.CheckState.Checked
+        else:
+            state = Qt.CheckState.PartiallyChecked
+        self.table.horizontalHeader().set_check_state(state)
+
+    def _toggle_visible_selection(self):
+        visible = self._visible_numbers()
+        if not visible:
+            return
+        if visible.issubset(self._selected_numbers):
+            self._selected_numbers.difference_update(visible)
+        else:
+            self._selected_numbers.update(visible)
+        self._updating_table = True
+        self._restore_checkbox_states()
+        self._updating_table = False
+        self._sync_header_checkbox()
+        self._refresh_selected_list()
+
+    def _restore_checkbox_states(self):
+        for row in range(self.table.rowCount()):
+            checkbox = self.table.item(row, 0)
+            if checkbox is not None:
+                checkbox.setCheckState(
+                    Qt.CheckState.Checked
+                    if self._visible_number(row) in self._selected_numbers
+                    else Qt.CheckState.Unchecked
+                )
+
+    def _refresh_selected_list(self):
+        self.selected_list.clear()
+        selected = self._sort_supplies([
+            supply for supply in self._supplies
+            if supply.number in self._selected_numbers
+        ])
+        for supply in selected:
+            item = QListWidgetItem(supply.name)
+            item.setData(Qt.ItemDataRole.UserRole, supply.number)
+            self.selected_list.addItem(item)
+        self.selected_count.setText(
+            f"Выбрано поставок: {len(self._selected_numbers)}"
+        )
+
+    def _remove_from_selected(self, item):
+        self._selected_numbers.discard(
+            item.data(Qt.ItemDataRole.UserRole)
+        )
+        self._updating_table = True
+        self._restore_checkbox_states()
+        self._updating_table = False
+        self._sync_header_checkbox()
+        self._refresh_selected_list()
+
+    def _choose_local_files(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Выберите PDF-файлы поставок", "", "PDF files (*.pdf)")
+        if files:
+            self.local_files = files
+            self.local_status.setText("Выбрано файлов: " + str(len(files)))
+
+    def _accept(self):
+        self.selected_supplies = self._sort_supplies([
+            item for item in self._supplies
+            if item.number in self._selected_numbers
+        ])
+        if not self.selected_supplies and not self.local_files:
+            QMessageBox.information(self, "Нет выбора", "Выберите поставки Trigu или PDF-файлы.")
+            return
+        self.accept()
