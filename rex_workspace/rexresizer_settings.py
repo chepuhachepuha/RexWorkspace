@@ -10,8 +10,11 @@ import uuid
 from pathlib import Path
 
 
-APP_DIR = Path.home() / "Library" / "Application Support" / "Rex Workspace" / "RexResizer"
-LEGACY_DIR = Path.home() / "Library" / "Application Support" / "RexResizer"
+from .app_paths import APP_DIR as WORKSPACE_DIR, user_data_dir
+
+
+APP_DIR = WORKSPACE_DIR / "RexResizer"
+LEGACY_DIR = user_data_dir("RexResizer")
 SETTINGS_FILE = APP_DIR / "settings.json"
 DATABASE_FILE = APP_DIR / "history.db"
 PREVIEWS_DIR = APP_DIR / "previews"

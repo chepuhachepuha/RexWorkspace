@@ -14,6 +14,7 @@ from datetime import datetime
 from rex_workspace.articles.core.paths import get_data_dir
 from rex_workspace.articles.core.network_paths import is_network_path, network_operation
 from rex_workspace.articles.core.logger import format_bytes, log_event
+from rex_workspace.articles.core.cancellation import OperationCancelled
 
 
 def is_yandex_uri(path: str) -> bool:
@@ -942,18 +943,27 @@ def update_index_for_store(
     progress_callback=None,
     cancel_token=None,
     updated_source_keys=None,
+    on_source_error=None,
 ) -> bool:
     """Обновляет общие корни и сохраняет совместимую привязку магазина."""
     roots = _roots(folder_path, override_path)
     changed = False
     for root in roots:
-        spec = normalise_source("local", root["path"])
-        if updated_source_keys is not None and spec["key"] in updated_source_keys:
+        try:
+            spec = normalise_source("local", root["path"])
+            if updated_source_keys is not None and spec["key"] in updated_source_keys:
+                continue
+            changed = update_source_index(
+                "local", root["path"], force_full=force,
+                progress_callback=progress_callback, cancel_token=cancel_token,
+            ) or changed
+        except OperationCancelled:
+            raise
+        except Exception as error:
+            if on_source_error is None:
+                raise
+            on_source_error(root["path"], error)
             continue
-        changed = update_source_index(
-            "local", root["path"], force_full=force,
-            progress_callback=progress_callback, cancel_token=cancel_token,
-        ) or changed
         if updated_source_keys is not None:
             updated_source_keys.add(spec["key"])
     with _open_connection() as connection:

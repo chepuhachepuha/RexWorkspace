@@ -1,0 +1,467 @@
+import sqlite3
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from PIL import Image
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QHeaderView, QLabel, QMessageBox, QPushButton, QTableWidget
+
+from rex_workspace.app import MainWindow, create_application
+from rex_workspace import design_tokens as tokens
+from rex_workspace.resizer import config_manager, database, image_core
+from rex_workspace.resizer.database_window import DatabaseWindow
+from rex_workspace.resizer.main_window import ImagePreviewDialog, OUTPUT_FOLDER_NAME
+from rex_workspace.resizer.settings_window import ResizerSettingsWidget
+from rex_workspace.resizer.storage import prepare_data
+from rex_workspace.theme import ActionBar
+from rex_workspace.workflow import WorkflowJob, WorkflowRepository, WorkflowStage
+from rex_workspace.workspace_settings import WorkspaceSettings
+
+
+class ResizerIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = create_application(["rex-workspace-test"])
+
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.enterContext(patch.object(config_manager, "CONFIG_PATH", self.root / "settings.json"))
+        self.enterContext(patch.object(database, "DB_PATH", self.root / "history.db"))
+        self.enterContext(patch.object(database, "LEGACY_HISTORY_PATH", self.root / "history.json"))
+        self.enterContext(patch.object(database, "LEGACY_BACKUP_PATH", self.root / "history.json.backup"))
+        self.window = MainWindow(WorkflowRepository(self.root / "workflow.db"), WorkspaceSettings(temporary.name))
+        self.addCleanup(self.window.close)
+        self.page = self.window.resizer_page
+        self.window.pages.setCurrentWidget(self.page)
+        self.addCleanup(self.app.processEvents)
+
+    def make_print(self, folder, name="1. ART [M].png"):
+        path = self.root / folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGBA", (100, 50), (255, 0, 0, 128)).save(path, dpi=(150, 150))
+        return path
+
+    def add_store(self, store="Магазин"):
+        config_manager.add_store(store)
+        config_manager.save_sizes_for(store, "Обычные", "Грудь", {"M": [2.54, None], "L": [3, None]})
+        self.page.refresh_settings()
+
+    def test_store_popup_fits_names_and_scrolls_only_for_tall_lists(self):
+        stores = {
+            f"Магазин {row} с длинным названием пресета для печати": {}
+            for row in range(5)
+        }
+        config_manager.save_config({"stores": stores})
+        self.page.refresh_settings()
+        self.page.add_paths([str(self.make_print("Поставка"))])
+        self.window.resize(*tokens.WINDOW_MINIMUM)
+        self.window.show()
+        table = self.page.table
+        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        table.setColumnWidth(3, 144)
+        self.app.processEvents()
+        combo = table.cellWidget(0, 3)
+        width = combo.width()
+        combo.showPopup()
+        self.app.processEvents()
+        view = combo.view()
+        last = combo.model().index(combo.count() - 1, 0)
+        name = last.data()
+        self.assertEqual(combo.width(), width)
+        self.assertGreater(view.viewport().width(), width)
+        self.assertGreaterEqual(view.viewport().width(), view.fontMetrics().horizontalAdvance(name))
+        self.assertLessEqual(view.visualRect(last).bottom(), view.viewport().rect().bottom())
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=view.visualRect(last).center())
+        self.assertEqual(table.cellWidget(0, 3).currentText(), name)
+
+        config_manager.save_config({"stores": {f"Магазин {row}": {} for row in range(150)}})
+        self.page.refresh_settings()
+        combo = table.cellWidget(0, 3)
+        combo.showPopup()
+        self.app.processEvents()
+        view = combo.view()
+        self.assertGreater(view.verticalScrollBar().maximum(), 0)
+        available = combo.screen().availableGeometry()
+        self.assertTrue(available.contains(view.window().geometry()), (available, view.window().geometry()))
+        QTest.keyClick(view, Qt.Key.Key_End)
+        QTest.keyClick(view, Qt.Key.Key_Return)
+        self.assertEqual(table.cellWidget(0, 3).currentText(), "Магазин 149")
+
+    def test_embedded_toolbar_settings_and_compact_geometry(self):
+        self.window.resize(1040, 680)
+        self.window.show()
+        self.app.processEvents()
+        self.assertEqual(self.page.table.columnCount(), 9)
+        for action in self.page.findChildren(QPushButton):
+            if action.isVisible():
+                self.assertTrue(self.page.rect().contains(action.mapTo(self.page, action.rect().bottomRight())))
+        button_texts = [button.text() for button in self.page.findChildren(QPushButton)]
+        self.assertNotIn("Загрузить файлы", button_texts)
+        self.assertNotIn("Выбрать папку", button_texts)
+        self.assertNotIn("Настройки", button_texts)
+        database_button = self.page.database_button
+        row_y = database_button.mapTo(self.page, database_button.rect().center()).y()
+        for combo, width in (
+            (self.page.global_store, tokens.RESIZER_TOOLBAR_STORE_WIDTH),
+            (self.page.global_type, tokens.RESIZER_TOOLBAR_TYPE_WIDTH),
+        ):
+            self.assertEqual(combo.width(), width)
+            self.assertLessEqual(abs(combo.mapTo(self.page, combo.rect().center()).y() - row_y), 1)
+        database_button.click()
+        editor = self.page.views.currentWidget()
+        self.assertIsInstance(editor, DatabaseWindow)
+        self.assertFalse(editor.isWindow())
+        self.assertFalse(self.page.table.isVisible())
+        self.app.processEvents()
+        self.assertEqual(self.window.size().toTuple(), (1040, 680))
+        self.assertTrue(editor.rect().contains(editor.back_button.mapTo(editor, editor.back_button.rect().bottomRight())))
+        editor.back_button.click()
+        self.assertTrue(self.page.table.isVisible())
+
+        self.window.sidebar.buttons[6].click()
+        self.assertEqual(self.window.pages.currentWidget(), self.window.settings_page)
+        tabs = self.window.settings_page.tabs
+        tabs.setCurrentIndex(2)
+        self.assertEqual(self.window.settings_page.tabs.tabText(self.window.settings_page.tabs.currentIndex()), "RexResizer")
+        self.assertIn("Найденные_принты_все", self.window.settings_page.resizer_settings.chk_auto_found_prints.text())
+
+    def test_table_gets_extra_height_instead_of_toolbar(self):
+        self.window.show()
+        toolbar = self.page.findChild(ActionBar)
+        table_heights = []
+        for width, height in ((1040, 680), (1488, 948), (1040, 680)):
+            with self.subTest(width=width, height=height):
+                self.window.resize(width, height)
+                self.app.processEvents()
+                self.assertEqual(toolbar.height(), toolbar.sizeHint().height())
+                self.assertGreaterEqual(self.page.table.height(), self.page.height() * 2 // 3)
+                table_heights.append(self.page.table.height())
+
+        compact, wide, compact_again = table_heights
+        self.assertGreaterEqual(wide - compact, (948 - 680) * 9 // 10)
+        self.assertEqual(compact_again, compact)
+
+    def test_autoscan_exclusions_and_new_folders(self):
+        self.add_store()
+        first = self.make_print("inbox/Первый [метка]")
+        self.make_print("inbox/Исключён [скрыть]")
+        config_manager.set_personalization(True, True, True)
+        config_manager.remember_folder_store_alias("метка", "Магазин")
+        config_manager.exclude_folder_tag("СКРЫТЬ")
+        config_manager.set_found_prints_folder(str(first.parent.parent))
+        self.page.refresh_settings()
+        self.assertEqual([group["name"] for group in self.page.folder_groups], ["Первый [метка]"])
+        self.assertEqual(self.page.folder_groups[0]["files"][0]["width"], "2.54")
+        second = self.make_print("inbox/Второй [метка]")
+        self.page._scan_auto_root()
+        self.assertIn(str(second.parent), self.page.watcher.directories())
+        self.assertEqual(len(self.page.folder_groups), 2)
+
+    def test_autoscan_skips_workflow_sources_and_ready_folder(self):
+        managed = self.make_print("Найденные_принты_все/Поставка")
+        standalone = self.make_print("Найденные_принты_все/Отдельные принты")
+        self.make_print("Найденные_принты_все/!READY")
+        config_manager.set_personalization(False, True, True)
+        config_manager.set_found_prints_folder(str(managed.parent.parent))
+        self.page.refresh_settings()
+        job = WorkflowJob.create("123.pdf", "WB", "Магазин", ())
+        job.stage = WorkflowStage.ARTICLES_REVIEW
+        job.print_folder = str(managed.parent)
+        self.window.workflow.repository.save_job(job)
+        self.page._scan_auto_root()
+        self.assertEqual([group["path"] for group in self.page.folder_groups], [str(standalone.parent)])
+
+    def test_folder_alias_learning_and_route_priorities(self):
+        self.add_store()
+        config_manager.set_personalization(True, True)
+        config_manager.save_store_output_routes("Магазин", "Все", {"Особенные": "Ручные"})
+        first = self.make_print("Поставка [WB] [TAG]")
+        second = self.make_print("Поставка [WB] [TAG]", "2. ART [L].png")
+        self.assertTrue(self.page.add_paths([str(first.parent)]))
+        self.page.apply_global_store("Магазин")
+        self.assertEqual(config_manager.get_folder_store_alias(" tag "), "Магазин")
+        self.assertEqual([row["store"] for row in self.page._shown_files()], ["Магазин"] * 2)
+        self.page.table.item(0, 6).setText("4")
+        tasks = self.page._make_tasks(self.page._shown_files())
+        self.assertEqual([task["width"] for task in tasks], [4, 3])
+        self.assertEqual([task["type"] for task in tasks], ["Особенные", "Обычные"])
+        self.assertEqual([Path(task["output"]).parent for task in tasks], [
+            self.root / OUTPUT_FOLDER_NAME / "Ручные" / "Поставка [WB]",
+            self.root / OUTPUT_FOLDER_NAME / "Все" / "Поставка [WB]",
+        ])
+        output_folder = self.root / "Ручное назначение"
+        settings = self.window.settings_page.resizer_settings
+        with patch("rex_workspace.resizer.settings_window.QFileDialog.getExistingDirectory", return_value=str(output_folder)):
+            settings.btn_output_folder.click()
+        self.assertEqual(ResizerSettingsWidget().txt_output_folder.text(), str(output_folder))
+        with patch("rex_workspace.resizer.settings_window.QFileDialog.getExistingDirectory", return_value=""):
+            settings.btn_output_folder.click()
+        tasks = self.page._make_tasks(self.page._shown_files())
+        self.assertEqual([Path(task["output"]).parent for task in tasks], [output_folder] * 2)
+        settings.btn_reset_output.click()
+        self.assertEqual(config_manager.get_output_folder(), "")
+        tasks = self.page._make_tasks(self.page._shown_files())
+        self.assertEqual(Path(tasks[0]["output"]).parent,
+                         self.root / OUTPUT_FOLDER_NAME / "Ручные" / "Поставка [WB]")
+        self.assertTrue(second.is_file())
+
+    def test_unsupported_files_are_visible_and_can_be_removed_from_queue(self):
+        source = self.make_print("Поставка")
+        blocked = source.with_suffix(".tiff")
+        blocked.touch()
+        self.page.add_paths([str(source.parent)])
+        self.assertEqual(self.page.table.item(1, 2).text(), "TIFF")
+        self.assertIn(blocked.name, self.page.warning_banner.text())
+        self.page.table.cellWidget(1, 8).click()
+        self.assertEqual(self.page.table.rowCount(), 1)
+        self.assertTrue(blocked.is_file())
+
+    def test_scope_and_repeat_use_original_sidebar_behavior(self):
+        first = self.make_print("Первый")
+        second = self.make_print("Второй")
+        self.page.add_paths([str(first.parent), str(second.parent)])
+        group = next(group for group in self.page.folder_groups if group["path"] == str(first.parent))
+        self.page._select_group(group)
+        self.assertEqual(self.page._shown_files()[0]["path"], str(first))
+        group["processed"] = True
+        self.page._refresh_sidebar()
+        item = self.page.folder_list.currentItem()
+        self.assertEqual(item.checkState(), Qt.CheckState.Unchecked)
+        item.setCheckState(Qt.CheckState.Checked)
+        self.assertTrue(group["force_reprocess"])
+        self.assertFalse(group["processed"])
+
+    def test_automatic_defaults_write_output_without_article_history(self):
+        source = self.make_print("Поставка")
+        self.add_store()
+        self.page.add_paths([str(source.parent)])
+        self.page.apply_global_store("Магазин")
+        with patch.object(QMessageBox, "information") as complete:
+            self.page.process_current.click()
+            self.assertTrue(self.page.worker.wait(5000))
+            self.app.processEvents()
+        complete.assert_called_once()
+        destination = source.parent / OUTPUT_FOLDER_NAME / f"{source.stem}_print_300dpi.png"
+        with Image.open(destination) as result:
+            self.assertEqual(result.size, (300, 150))
+            self.assertEqual(result.mode, "RGBA")
+            self.assertAlmostEqual(result.info["dpi"][0], 300, places=1)
+        self.assertIsNone(database.get_override("ART", "M", "Магазин"))
+        self.assertTrue(self.page.folder_groups[0]["processed"])
+
+    def test_only_edited_fields_survive_reimport_and_stay_within_store(self):
+        first = self.make_print("Первая поставка")
+        second = self.make_print("Вторая поставка")
+        self.add_store("Первый")
+        self.add_store("Второй")
+        for store in ("Первый", "Второй"):
+            config_manager.save_sizes_for(store, "Обычные", "Грудь", {"M": [4, 9]})
+
+        for source, store, width in ((first, "Первый", 5), (second, "Второй", 7)):
+            self.page.add_paths([str(source.parent)])
+            self.page.apply_global_store(store)
+            self.assertEqual(self.page.table.cellWidget(0, 3).currentText(), store)
+            self.page.table.item(0, 6).setText(str(width))
+            with patch.object(QMessageBox, "information"):
+                self.page.process_current.click()
+                self.assertTrue(self.page.worker.wait(5000))
+                self.app.processEvents()
+            saved = database.get_override("ART", "M", store)
+            self.assertEqual(saved["width"], width)
+            self.assertEqual(saved["fields"], {"width"})
+
+        for store in ("Первый", "Второй"):
+            config_manager.save_sizes_for(store, "Обычные", "Грудь", {"M": [30, 40]})
+        data = self.page._make_data(first, "Первый")
+        self.assertEqual((data["width"], data["height"]), ("5.0", "40"))
+        self.page._set_store(data, "Второй")
+        self.assertEqual((data["width"], data["height"]), ("7.0", "40"))
+        self.assertEqual(self.page._make_data(first)["width"], "")
+        self.assertIsNone(database.get_override("ART", "M"))
+
+        editor = DatabaseWindow(self.page, store="Второй")
+        editor.list_prints.setCurrentCell(0, 0)
+        editor.tbl_sizes.item(0, 4).setText("8")
+        editor.save_current_print()
+        self.assertEqual(database.get_override("ART", "M", "Второй")["width"], 8)
+        self.assertEqual(database.get_override("ART", "M", "Второй")["fields"], {"width"})
+        self.assertEqual(database.get_override("ART", "M", "Первый")["width"], 5)
+
+    def test_store_type_placement_select_size_table(self):
+        source = self.make_print("Поставка")
+        self.add_store("Первый")
+        self.add_store("Второй")
+        config_manager.save_sizes_for("Второй", "Обычные", "Грудь", {"M": [11, None]})
+        config_manager.save_sizes_for("Второй", "Дети", "Грудь", {"M": [9, None]})
+        config_manager.save_sizes_for("Второй", "Дети", "Спина", {"M": [7, None], "L": [10, 15]})
+        config_manager.save_sizes_for("Первый", "Дети", "Спина", {"L": [12, 20]})
+        database.save_override("ART", "L", 22, 24, "Первый", "Спина", "Дети")
+        self.page.add_paths([str(source)])
+        self.assertEqual([self.page.table.horizontalHeaderItem(index).text() for index in (3, 4, 5)],
+                         ["Магазин", "Тип", "Расположение"])
+        self.page.table.cellWidget(0, 3).setCurrentText("Первый")
+        self.assertEqual(float(self.page.table.item(0, 6).text()), 2.54)
+        self.page.table.cellWidget(0, 3).setCurrentText("Второй")
+        self.assertEqual(self.page.table.item(0, 6).text(), "11")
+        self.page.table.cellWidget(0, 4).setCurrentText("Дети")
+        self.assertEqual(self.page.table.item(0, 6).text(), "9")
+        self.page.table.item(0, 6).setText("50")
+        self.page.table.cellWidget(0, 5).setCurrentText("Спина")
+        self.assertEqual(self.page.table.item(0, 6).text(), "7")
+        self.page.table.item(0, 2).setText("L")
+        self.assertEqual([self.page.table.cellWidget(0, col).currentText() for col in (4, 5)], ["Дети", "Спина"])
+        self.assertEqual([self.page.table.item(0, col).text() for col in (6, 7)], ["10", "15"])
+        self.page.table.cellWidget(0, 3).setCurrentText("Первый")
+        self.assertEqual([self.page.table.cellWidget(0, col).currentText() for col in (4, 5)], ["Дети", "Спина"])
+        self.assertEqual([self.page.table.item(0, col).text() for col in (6, 7)], ["12", "20"])
+        self.page.table.item(0, 2).setText("XS")
+        self.assertEqual([self.page.table.item(0, col).text() for col in (6, 7)], ["", ""])
+        self.assertEqual(database.get_override("ART", "L", "Первый")["width"], 22)
+
+        editor = ResizerSettingsWidget()
+        editor.select_store("Второй")
+        editor.cmb_type.setCurrentText("Дети")
+        editor.cmb_place.setCurrentText("Спина")
+        self.assertEqual(editor.tbl_sizes.item(0, 1).text(), "7")
+        editor.tbl_sizes.item(0, 1).setText("8")
+        with patch.object(QMessageBox, "information"):
+            editor.save_current_preset()
+        self.assertEqual(config_manager.get_sizes_for("Второй", "Дети", "Спина")["M"], [8, None])
+        self.assertEqual(config_manager.get_sizes_for("Второй", "Дети", "Грудь")["M"], [9, None])
+
+    def test_restores_store_tables_once_and_preserves_named_preset_data(self):
+        original = {
+            "stores": {"Первый": {}, "Второй": {"presets": {"Обычные": {"Грудь": {"M": [5, None]}}}}},
+            "print_presets": {
+                "shared": {"name": "Одежда", "type": "Обычные", "placement": "Грудь",
+                           "stores": ["Первый", "Второй"], "sizes": {"M": [4, None], "L": [7, None]}},
+                "original": {"name": "Обычные · Грудь", "type": "Обычные", "placement": "Грудь",
+                             "stores": ["Первый"], "legacy_store": "Первый", "sizes": {"M": [3, None]}},
+            },
+            "preset_bindings": {"Первый": {"": "shared"}},
+        }
+        config_manager.save_config(original)
+        prepare_data(self.root, self.root / "empty")
+        self.assertEqual(config_manager.get_sizes_for("Первый", "Обычные", "Грудь"),
+                         {"M": [3, None], "L": [7, None]})
+        self.assertEqual(config_manager.get_sizes_for("Второй", "Обычные", "Грудь")["M"], [5, None])
+        self.assertEqual(config_manager.load_config()["print_presets"], original["print_presets"])
+        config_manager.save_sizes_for("Первый", "Обычные", "Грудь", {})
+        prepare_data(self.root, self.root / "empty")
+        self.assertEqual(config_manager.get_sizes_for("Первый", "Обычные", "Грудь"), {})
+
+    def test_manual_no_store_resizes_without_history(self):
+        source = self.make_print("Без магазина")
+        self.page.add_paths([str(source)])
+        self.page.table.item(0, 6).setText("5")
+        with patch.object(QMessageBox, "information"):
+            self.page.process_current.click()
+            self.assertTrue(self.page.worker.wait(5000))
+            self.app.processEvents()
+        self.assertTrue((source.parent / OUTPUT_FOLDER_NAME / f"{source.stem}_print_300dpi.png").is_file())
+        self.assertEqual(database.get_history_stores(), [])
+
+    def test_migration_keeps_scoped_records_and_archives_global_history(self):
+        with sqlite3.connect(database.DB_PATH) as connection:
+            connection.execute("""
+                CREATE TABLE print_sizes (
+                    store_scope TEXT NOT NULL, base_name TEXT NOT NULL, size_code TEXT NOT NULL,
+                    width REAL, height REAL, store TEXT NOT NULL, placement TEXT NOT NULL, image_type TEXT NOT NULL,
+                    PRIMARY KEY (store_scope, base_name, size_code)
+                )
+            """)
+            connection.executemany("INSERT INTO print_sizes VALUES (?,?,?,?,?,?,?,?)", [
+                ("Первый", "ART", "M", 4, None, "Первый", "Грудь", "Обычные"),
+                ("", "ART", "M", 9, None, "Первый", "Грудь", "Обычные"),
+                ("", "ART", "L", 7, None, "Второй", "Грудь", "Обычные"),
+                ("", "UNKNOWN", "M", 8, None, "", "Грудь", "Обычные"),
+            ])
+        for _ in range(2):
+            with patch.object(database, "_initialized_path", None):
+                database.initialize_history()
+        self.assertEqual(database.get_override("ART", "M", "Первый")["width"], 4)
+        self.assertEqual(database.get_override("ART", "L", "Второй")["width"], 7)
+        self.assertIsNone(database.get_override("UNKNOWN", "M", "Первый"))
+        with sqlite3.connect(database.DB_PATH) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM print_sizes_legacy_archive").fetchone()[0], 3)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM print_sizes").fetchone()[0], 2)
+
+    def test_batch_invalid_input_stops_whole_batch(self):
+        a = self.make_print("Поставка")
+        b = self.make_print("Поставка", "2. OTHER [M].png")
+        self.page.add_paths([str(a.parent)])
+        self.page.table.item(0, 6).setText("2")
+        self.page.table.item(1, 6).setText("ошибка")
+        with patch.object(QMessageBox, "warning") as warning:
+            self.page.start_processing()
+        self.assertIn(b.name, warning.call_args.args[2])
+        self.assertIsNone(self.page.worker)
+        self.assertFalse(list(a.parent.rglob("*_print_300dpi.png")))
+
+    def test_preview_reports_dpi_and_reads_its_store_scope(self):
+        path = self.make_print("Поставка")
+        database.save_override("ART", "M", 5, None, "Один", "Грудь", "Обычные", "Один")
+        database.save_override("ART", "M", 8, None, "Два", "Грудь", "Обычные", "Два")
+        dialog = ImagePreviewDialog(str(path), "ART", "Один", self.page)
+        self.assertEqual([label.width() for label in dialog.findChildren(QLabel, "imagePreview")], [422, 422])
+        self.assertTrue(any(label.text() == "DPI: 150.0 × 150.0" for label in dialog.findChildren(QLabel)))
+        table = dialog.findChild(QTableWidget)
+        self.assertEqual(table.item(0, 3).text(), "Один")
+        self.assertEqual(table.item(0, 1).text(), "5.0")
+        editor = DatabaseWindow(self.page, store="Один")
+        editor.list_prints.setCurrentCell(0, 0)
+        self.assertEqual(editor.tbl_sizes.item(0, 0).text(), "M")
+
+    def test_parser_and_resize_edges_match_original(self):
+        self.assertEqual(image_core.parse_filename("1. ART.png", ["Грудь"]), {
+            "base": "1. ART.png", "size": None, "placement": None,
+        })
+        self.assertEqual(image_core.parse_filename("1. ART [Спина].png", ["Грудь", "Спина"])["size"], "")
+        source = self.make_print("Поставка")
+        destination = self.root / "size.png"
+        image_core.resize_to_cm(str(source), -1, 2.54, str(destination))
+        with Image.open(destination) as result:
+            self.assertEqual(result.size, (600, 300))
+        with self.assertRaises(ValueError):
+            image_core.resize_to_cm(str(source), -1, None, str(destination))
+        webp = destination.with_suffix(".webp")
+        image_core.resize_to_cm(str(source), 2.54, None, str(webp))
+        with Image.open(webp) as result:
+            self.assertEqual(result.size, (300, 150))
+            self.assertEqual(result.mode, "RGBA")
+
+    def test_import_preserves_original_database_and_expands_workspace_ranges(self):
+        config_manager.add_store("Магазин")
+        database.save_override("ART", "M–L", 12, None, "Магазин", "Грудь", "Обычные")
+        with sqlite3.connect(database.DB_PATH) as connection:
+            connection.execute("ALTER TABLE print_sizes ADD COLUMN range_id TEXT NOT NULL DEFAULT 'range'")
+        configuration = config_manager.load_config()
+        values = configuration["stores"]["Магазин"]
+        values["presets"] = {"Обычные": {"Грудь": {"M": [2.54, None]}}}
+        values["size_ranges"] = [{"id": "range", "name": "M–L", "sizes": ["M", "L", "XL"]}]
+        values["range_presets"] = {"Обычные": {"Грудь": {"range": [12, None]}}}
+        config_manager.save_config(configuration)
+        target = self.root / "imported"
+        prepare_data(target, self.root)
+        prepare_data(target, self.root)
+        settings = config_manager.load_config(target / "settings.json")
+        sizes = config_manager.get_sizes_for("Магазин", "Обычные", "Грудь", settings)
+        self.assertEqual(sizes["M"], [2.54, None])
+        self.assertEqual(sizes["XL"], [12, None])
+        with patch.object(database, "DB_PATH", target / "history.db"):
+            self.assertEqual(database.get_override("ART", "XL", "Магазин")["width"], 12)
+        self.assertIsNone(database.get_override("ART", "XL", "Магазин"))
+
+    def test_imported_back_preset_does_not_change_front_placement(self):
+        config_manager.save_config({
+            "stores": {"Магазин": {"presets": {"Обычные": {"Спина": {"M": [12, None]}}}}},
+        })
+        front = self.page._make_data(self.make_print("Поставка"), "Магазин")
+        back = self.page._make_data(self.make_print("Поставка", "2. ART [M СПИНА].png"), "Магазин")
+        self.assertEqual((front["placement"], front["width"]), ("Грудь", ""))
+        self.assertEqual((back["placement"], back["width"]), ("Спина", "12"))

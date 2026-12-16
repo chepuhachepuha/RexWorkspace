@@ -306,6 +306,18 @@ class LoadSuppliesDialogTests(unittest.TestCase):
             if dialog.table.item(row, 0).data(Qt.ItemDataRole.UserRole) == number
         )
 
+    def test_excluded_shop_is_hidden_and_unchecked_without_reloading(self):
+        dialog = self._dialog()
+        dialog._selected_numbers.add("WB-1")
+        with patch("rex_workspace.articles.gui.dialogs.load_supplies_dialog.load_excluded_shops",
+                   return_value={"WB Shop"}):
+            dialog._apply_filters()
+            self.assertEqual(dialog.table.rowCount(), 1)
+            self.assertEqual(dialog._visible_number(0), "OZ-2")
+            self.assertNotIn("WB-1", dialog._selected_numbers)
+        dialog._apply_filters()
+        self.assertEqual(dialog.table.rowCount(), 2)
+
     def test_statuses_are_fixed_and_production_is_shown_as_in_work(self):
         dialog = self._dialog()
         self.assertEqual(

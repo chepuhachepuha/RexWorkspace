@@ -8,7 +8,7 @@ import time
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QToolButton, QFrame, QLabel, QFileDialog, QMessageBox,
-    QDialog, QLineEdit, QDialogButtonBox,
+    QDialog, QLineEdit, QDialogButtonBox, QStackedWidget,
 )
 from PySide6.QtCore import (
     Qt, QUrl, QRunnable, QThreadPool, Signal, QObject, Slot,
@@ -21,13 +21,14 @@ from rex_workspace.theme import dialog_actions, ActionBar, equip_icon, icon, ins
 from rex_workspace.articles.core.paths import get_data_path
 from rex_workspace.articles.core.json_storage import atomic_write_json
 from rex_workspace.articles.core.cancellation import CancellationToken, OperationCancelled
-from rex_workspace.articles.core.logger import log_event
+from rex_workspace.articles.core.logger import current_operation_id, elapsed_ms, log_event, operation
 from rex_workspace.articles.core.app_update import UpdateError, start_installer_after_exit
 from rex_workspace.articles.core.personalization import (
     normalise_store_suffix_exclusions,
     should_append_store_suffix,
 )
 from rex_workspace.articles.gui.widgets.supply_tree import (
+    SEARCH_ERROR_STATUS, SEARCH_WARNING_STATUS,
     SupplyTreeView, SupplyTreeModel, SupplyDeliveryItem, SupplyArticleItem,
 )
 from rex_workspace.articles.gui.widgets.override_delegate import OverrideButtonDelegate
@@ -278,7 +279,6 @@ class ArticleCorrectionDialog(QDialog):
 
         layout.addWidget(QLabel("Фактический артикул:"))
         self.article_input = QLineEdit(str(factual_article))
-        self.article_input.selectAll()
         layout.addWidget(self.article_input)
 
         buttons = QDialogButtonBox(
@@ -289,6 +289,11 @@ class ArticleCorrectionDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.article_input.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.article_input.selectAll()
 
     def factual_article(self):
         return self.article_input.text().strip()
@@ -315,44 +320,50 @@ class ParseWorker(QRunnable):
         self.supply_type = supply_type
         self.cancel_flag = cancel_flag
         self.signals = ParseSignals()
+        self.queued_at = time.perf_counter()
 
     @Slot()
     def run(self):
-        # Проверяем отмену перед стартом
-        if self.cancel_flag.is_canceled():
-            return
-
-        try:
-            self.signals.started.emit(self.delivery_item, self.pdf_path)
-
-            if self.supply_type == "WB":
-                parsed = parse_wb_supply(self.pdf_path)
-                articles = parsed["articles"]
-                sizes = parsed["sizes"]
-                locations = parsed["locations"]
-                store_name = parsed.get("store", "UNKNOWN")
-            elif self.supply_type == "OZON":
-                articles, sizes, locations = parse_ozon_supply(self.pdf_path)
-                store_name = "UNKNOWN"
-            else:
-                raise ValueError(f"Неизвестный тип поставки: {self.supply_type}")
-
-            # Проверяем отмену после парсинга
+        with operation("PDF", "Разбор PDF поставки", queued_at=self.queued_at, file=os.path.basename(self.pdf_path), marketplace=self.supply_type) as diagnostic:
             if self.cancel_flag.is_canceled():
+                diagnostic["status"] = "cancelled"
                 return
 
-            self.signals.finished.emit(
-                self.delivery_item, articles, sizes, locations, store_name
-            )
-        except Exception as e:
-            if not self.cancel_flag.is_canceled():
-                self.signals.error.emit(self.delivery_item, str(e))
+            try:
+                self.signals.started.emit(self.delivery_item, self.pdf_path)
+
+                if self.supply_type == "WB":
+                    parsed = parse_wb_supply(self.pdf_path)
+                    articles = parsed["articles"]
+                    sizes = parsed["sizes"]
+                    locations = parsed["locations"]
+                    store_name = parsed.get("store", "UNKNOWN")
+                elif self.supply_type == "OZON":
+                    articles, sizes, locations = parse_ozon_supply(self.pdf_path)
+                    store_name = "UNKNOWN"
+                else:
+                    raise ValueError(f"Неизвестный тип поставки: {self.supply_type}")
+
+                if self.cancel_flag.is_canceled():
+                    diagnostic["status"] = "cancelled"
+                    return
+
+                diagnostic.update(positions=len(articles), store=store_name)
+                self.signals.finished.emit(
+                    self.delivery_item, articles, sizes, locations, store_name
+                )
+            except Exception as e:
+                if self.cancel_flag.is_canceled():
+                    diagnostic["status"] = "cancelled"
+                else:
+                    diagnostic.update(status="error", error=e)
+                    self.signals.error.emit(self.delivery_item, str(e))
 
 
 class IndexRebuildSignals(QObject):
     progress = Signal(int, int, str)
     finished = Signal()
-    error = Signal(str)
+    warning = Signal(str)
 
 
 class IndexRebuildWorker(QRunnable):
@@ -362,47 +373,74 @@ class IndexRebuildWorker(QRunnable):
         self.stores_to_rebuild = stores_to_rebuild
         self.cancel_token = cancel_token
         self.signals = IndexRebuildSignals()
+        self.parent_id = current_operation_id()
+        self.queued_at = time.perf_counter()
+        self.warning_count = 0
 
     @Slot()
     def run(self):
-        try:
-            total = len(self.stores_to_rebuild)
-            updated_source_keys = set()
-            for i, (key, info) in enumerate(self.stores_to_rebuild.items(), start=1):
+        with operation("INDEX", "Обновление индексов перед поиском", queued_at=self.queued_at, stores=len(self.stores_to_rebuild), parent_id=self.parent_id) as diagnostic:
+            try:
+                total = len(self.stores_to_rebuild)
+                updated_source_keys = set()
+                for i, (key, info) in enumerate(self.stores_to_rebuild.items(), start=1):
+                    if self.cancel_token:
+                        self.cancel_token.raise_if_cancelled()
+                    self.signals.progress.emit(i, total, f"{info['store_name']} ({info['supply_type']})")
+                    try:
+                        self._update_store(key, info, updated_source_keys)
+                    except OperationCancelled:
+                        raise
+                    except Exception as error:
+                        self._report_warning(key, info.get("folder"), error)
                 if self.cancel_token:
                     self.cancel_token.raise_if_cancelled()
-                self.signals.progress.emit(i, total, f"{info['store_name']} ({info['supply_type']})")
-                for source in info.get("additional_sources", []):
-                    source_type = source.get("source", "local")
-                    source_path = source.get("path", "").strip()
-                    if not source_path or source_type == "yandex":
-                        continue
-                    spec = normalise_source(source_type, source_path)
-                    if spec["key"] in updated_source_keys:
-                        continue
-                    update_source_index(
-                        source_type, source_path, force_full=False,
-                        cancel_token=self.cancel_token,
-                    )
-                    updated_source_keys.add(spec["key"])
-                if info.get("source") == "yandex":
-                    print(
-                        f"[INDEX] {key}: облачная автоиндексация при поиске "
-                        "отключена; используется сохранённый SQLite-индекс"
-                    )
+                diagnostic.update(warnings=self.warning_count, status="partial" if self.warning_count else "ok")
+                self.signals.finished.emit()
+            except OperationCancelled:
+                diagnostic["status"] = "cancelled"
+                return
+
+    def _update_store(self, key, info, updated_source_keys):
+        for source in info.get("additional_sources", []):
+            source_path = None
+            try:
+                source_type = source.get("source", "local")
+                source_path = source.get("path", "").strip()
+                if not source_path or source_type == "yandex":
                     continue
-                update_index_for_store(
-                    key, info["folder"],
-                    override_path=info.get("override_path"),
-                    force=info.get("force", False),
+                spec = normalise_source(source_type, source_path)
+                if spec["key"] in updated_source_keys:
+                    continue
+                update_source_index(
+                    source_type, source_path, force_full=False,
                     cancel_token=self.cancel_token,
-                    updated_source_keys=updated_source_keys,
                 )
-            self.signals.finished.emit()
-        except OperationCancelled:
+                updated_source_keys.add(spec["key"])
+            except OperationCancelled:
+                raise
+            except Exception as error:
+                self._report_warning(key, source_path, error)
+
+        if info.get("source") == "yandex":
+            self._report_warning(key, info["folder"], "REST-источник Яндекс Диска отключён")
             return
-        except Exception as e:
-            self.signals.error.emit(str(e))
+        update_index_for_store(
+            key, info["folder"],
+            override_path=info.get("override_path"),
+            force=info.get("force", False),
+            cancel_token=self.cancel_token,
+            updated_source_keys=updated_source_keys,
+            on_source_error=lambda path, error: self._report_warning(key, path, error),
+        )
+
+    def _report_warning(self, key, path, error):
+        self.warning_count += 1
+        log_event(
+            "INDEX", "Не удалось обновить индекс",
+            level="WARNING", store=key, source=path, error=error,
+        )
+        self.signals.warning.emit(key)
 
 
 class DailySupplyExportSignals(QObject):
@@ -520,8 +558,8 @@ class SearchSignals(QObject):
     article_status = Signal(object, int, str)
     article_copied = Signal(object, int, str)
     delivery_finished = Signal(object)
+    delivery_failed = Signal(object)
     all_finished = Signal()
-    error = Signal(str)
 
 
 class SearchWorker(QRunnable):
@@ -545,19 +583,61 @@ class SearchWorker(QRunnable):
             store_suffix_exclusions
         )
         self.signals = SearchSignals()
+        self.parent_id = current_operation_id()
+        self.queued_at = time.perf_counter()
 
     @Slot()
     def run(self):
-        try:
-            for delivery_item in self.delivery_items:
+        with operation("SEARCH", "Поиск по очереди", queued_at=self.queued_at, deliveries=len(self.delivery_items), parent_id=self.parent_id) as diagnostic:
+            failed = 0
+            try:
+                for delivery_item in self.delivery_items:
+                    if self.cancel_token:
+                        self.cancel_token.raise_if_cancelled()
+                    try:
+                        self._process_delivery(delivery_item)
+                    except OperationCancelled:
+                        raise
+                    except Exception as error:
+                        log_event(
+                            "SEARCH", "Не удалось завершить поиск по поставке",
+                            level="ERROR", supply=delivery_item.pdf_path,
+                            store=delivery_item.store_name, error=error,
+                        )
+                        failed += 1
+                        self.signals.delivery_failed.emit(delivery_item)
                 if self.cancel_token:
                     self.cancel_token.raise_if_cancelled()
-                self._process_delivery(delivery_item)
-            self.signals.all_finished.emit()
-        except OperationCancelled:
-            return
-        except Exception as e:
-            self.signals.error.emit(str(e))
+                diagnostic.update(failed=failed, status="partial" if failed else "ok")
+                self.signals.all_finished.emit()
+            except OperationCancelled:
+                diagnostic.update(status="cancelled", failed=failed)
+                return
+
+    def _additional_indexes(self, delivery_item, sources):
+        indexes = []
+        for source in sources:
+            path = None
+            try:
+                source_type = source.get("source", "local")
+                path = source.get("path", "").strip()
+                if not path:
+                    continue
+                if source_type == "yandex":
+                    raise ValueError("REST-источник Яндекс Диска отключён")
+                if not has_source_index(source_type, path):
+                    raise FileNotFoundError("Индекс источника отсутствует")
+                indexes.append((path, get_index_for_source(source_type, path)))
+            except OperationCancelled:
+                raise
+            except Exception as error:
+                delivery_item.index_warning = True
+                log_event(
+                    "SEARCH", "Дополнительный источник пропущен",
+                    level="WARNING", supply=delivery_item.pdf_path,
+                    source=path, error=error,
+                )
+        return indexes
 
     def _process_delivery(self, delivery_item):
         store_name = delivery_item.store_name
@@ -567,6 +647,7 @@ class SearchWorker(QRunnable):
         found_count = 0
         missing_count = 0
         copy_error_count = 0
+        match_seconds = copy_seconds = 0.0
         index_store_name = f"{store_name}_{supply_type}"
 
         type_data = get_type_data(store_name, supply_type)
@@ -601,32 +682,12 @@ class SearchWorker(QRunnable):
 
         not_found_items = []
         delivery_item.index_warning = False
-        additional_indexes = []
-        for source in type_data.get("additional_sources", []):
-            source_type = source.get("source", "local")
-            source_path = source.get("path", "").strip()
-            if not source_path:
-                continue
-            if source_type == "yandex":
-                delivery_item.index_warning = True
-                print(f"[ПОИСК] Источник Яндекс Диска отключён: {source_path}")
-                continue
-            if not os.path.isdir(source_path):
-                delivery_item.index_warning = True
-                print(
-                    f"[ПОИСК] Дополнительный источник недоступен: {source_path}"
-                )
-                continue
-            if not has_source_index(source_type, source_path):
-                delivery_item.index_warning = True
-                print(
-                    f"[ПОИСК] Дополнительный источник пропущен: "
-                    f"индекс отсутствует ({source_path})"
-                )
-                continue
-            additional_indexes.append(
-                (source, get_index_for_source(source_type, source_path))
-            )
+        search_sources = [("Индекс магазина", None, False)]
+        additional_indexes = self._additional_indexes(
+            delivery_item, type_data.get("additional_sources") or [],
+        )
+        search_sources.extend((path, index, False) for path, index in additional_indexes)
+        search_sources.append(("Ручные замены", {}, True))
 
         for i in range(delivery_item.child_count()):
             if self.cancel_token:
@@ -636,50 +697,53 @@ class SearchWorker(QRunnable):
             size = article_item.size
             location = article_item.location
 
-            match_groups = []
-            primary_matches = matcher.find_file_by_article_and_size(
-                article, size, index_store_name,
-                allowed_extensions=allowed_extensions,
-                size_ranges=type_data.get("size_ranges", []),
-                include_override=False,
-            )
-            if primary_matches:
-                match_groups.append(primary_matches)
+            match_started = time.perf_counter()
+            candidates = []
+            search_error = False
+            for source_name, source_index, include_override in search_sources:
+                try:
+                    if self.cancel_token:
+                        self.cancel_token.raise_if_cancelled()
+                    candidates.extend(matcher.find_file_by_article_and_size(
+                        article, size, index_store_name,
+                        allowed_extensions=allowed_extensions,
+                        size_ranges=type_data.get("size_ranges", []),
+                        index=source_index,
+                        include_override=include_override,
+                    ) or [])
+                except OperationCancelled:
+                    raise
+                except Exception as error:
+                    search_error = True
+                    delivery_item.index_warning = True
+                    log_event(
+                        "SEARCH", "Ошибка поиска в источнике",
+                        level="ERROR", supply=supply_name, store=store_name,
+                        marketplace=supply_type, article=article, size=size,
+                        location=location, source=source_name, error=error,
+                    )
 
-            for _source, source_index in additional_indexes:
-                source_matches = matcher.find_file_by_article_and_size(
-                    article, size, index_store_name,
-                    allowed_extensions=allowed_extensions,
-                    size_ranges=type_data.get("size_ranges", []),
-                    index=source_index,
-                    include_override=False,
-                )
-                if source_matches:
-                    match_groups.append(source_matches)
-
-            manual_matches = matcher.find_file_by_article_and_size(
-                article, size, index_store_name,
-                allowed_extensions=allowed_extensions,
-                size_ranges=type_data.get("size_ranges", []),
-                index={},
-                include_override=True,
-            )
-            if manual_matches:
-                match_groups.append(manual_matches)
-
-            if match_groups:
+            match_seconds += time.perf_counter() - match_started
+            if candidates:
                 copied = False
                 last_error = None
-                for file in (
-                    candidate for group in match_groups for candidate in group
-                ):
+                manual_override_path = None
+                try:
+                    manual_override_path = get_override(store_name, supply_type, article, size)
+                except OperationCancelled:
+                    raise
+                except Exception as error:
+                    delivery_item.index_warning = True
+                    log_event(
+                        "SEARCH", "Не удалось прочитать ручную замену",
+                        level="WARNING", supply=supply_name, store=store_name,
+                        marketplace=supply_type, article=article, size=size, error=error,
+                    )
+                for file in candidates:
                     try:
                         if self.cancel_token:
                             self.cancel_token.raise_if_cancelled()
                         _, ext = os.path.splitext(os.path.basename(file))
-                        manual_override_path = get_override(
-                            store_name, supply_type, article, size
-                        )
                         base_name = _result_file_base_name(
                             file, article, manual_override_path
                         )
@@ -700,9 +764,11 @@ class SearchWorker(QRunnable):
                         output_root = os.path.abspath(output_folder)
                         if os.path.commonpath([output_root, target_path]) != output_root:
                             raise ValueError("Недопустимое имя итогового файла")
-                        copy_resource(
-                            file, target_path, cancel_token=self.cancel_token
-                        )
+                        copy_started = time.perf_counter()
+                        try:
+                            copy_resource(file, target_path, cancel_token=self.cancel_token)
+                        finally:
+                            copy_seconds += time.perf_counter() - copy_started
                         self.signals.article_status.emit(
                             delivery_item, i, "Найден"
                         )
@@ -725,9 +791,19 @@ class SearchWorker(QRunnable):
                         )
                         print(f"[ПОИСК] Ошибка копирования {file}: {error}")
                         if isinstance(error, FileNotFoundError):
-                            remove_missing_path_from_index(index_store_name, file)
+                            try:
+                                remove_missing_path_from_index(index_store_name, file)
+                            except OperationCancelled:
+                                raise
+                            except Exception as index_error:
+                                delivery_item.index_warning = True
+                                log_event(
+                                    "INDEX", "Не удалось удалить отсутствующий путь",
+                                    level="WARNING", source=file, error=index_error,
+                                )
 
                 if not copied:
+                    delivery_item.index_warning = True
                     not_found_items.append((i + 1, article, size, location))
                     missing_count += 1
                     self.signals.article_status.emit(
@@ -750,6 +826,9 @@ class SearchWorker(QRunnable):
             else:
                 not_found_items.append((i + 1, article, size, location))
                 missing_count += 1
+                if search_error:
+                    self.signals.article_status.emit(delivery_item, i, SEARCH_ERROR_STATUS)
+                    continue
                 self.signals.article_status.emit(delivery_item, i, "Не найден")
                 log_event(
                     "SEARCH", "Принт не найден",
@@ -766,6 +845,7 @@ class SearchWorker(QRunnable):
             supply=supply_name, store=store_name, marketplace=supply_type,
             found=found_count, missing=missing_count,
             copy_errors=copy_error_count,
+            match_ms=round(match_seconds * 1000, 1), copy_ms=round(copy_seconds * 1000, 1),
             duration_ms=round((time.perf_counter() - started) * 1000),
             output=output_folder,
         )
@@ -777,6 +857,8 @@ class SearchWorker(QRunnable):
 # ============================================
 
 class MainWindow(QMainWindow):
+    output_folder_key = "output_folder"
+    embedded_workspace = False
     CLOUD_AUTO_INDEX_RETRY_MS = 15 * 60 * 1000
 
     def __init__(self):
@@ -804,6 +886,9 @@ class MainWindow(QMainWindow):
         self.matcher_cache = {}
         self.is_searching = False
         self._pending_restart_item = None
+        self._index_warning_stores = set()
+        self._search_warning_deliveries = 0
+        self._search_failed_deliveries = 0
         self._last_toggle_time = 0  # Для debounce кликов
 
         # ✅ Новое: диалог прогресса и флаг отмены
@@ -813,6 +898,11 @@ class MainWindow(QMainWindow):
 
         self.setup_ui()
         self.setup_toolbar()
+        if self.embedded_workspace:
+            self.work_area = self.takeCentralWidget()
+            self.supply_pages = QStackedWidget()
+            self.supply_pages.addWidget(self.work_area)
+            self.setCentralWidget(self.supply_pages)
         self.setup_drag_drop()
         # Compatibility for callers that used to stop the retired cloud timer.
         self.cloud_auto_timer = QTimer(self)
@@ -902,8 +992,8 @@ class MainWindow(QMainWindow):
                 "trigu_report_profiles",
             )
         )
-        configured_output_folder = config.get("output_folder", "")
-        self.output_folder = _normalise_output_folder(configured_output_folder)
+        configured_output_folder = config.get(self.output_folder_key, "")
+        self._output_folder_setting = self._load_output_folder(configured_output_folder)
         token_removed = config.pop("yandex_oauth_token", None) is not None
         if removed_report_data or (token_removed and sys.platform.startswith("win")):
             atomic_write_json(self.config_file, config)
@@ -926,9 +1016,13 @@ class MainWindow(QMainWindow):
         self.trigu_category_order = load_category_order()
         if (
             not os.path.exists(self.config_file)
-            or configured_output_folder != self.output_folder
+            or configured_output_folder != self._output_folder_setting
         ):
             self.save_config()
+
+    def _load_output_folder(self, configured):
+        self.output_folder = _normalise_output_folder(configured)
+        return self.output_folder
 
     def save_config(self):
         config = {}
@@ -941,7 +1035,7 @@ class MainWindow(QMainWindow):
         config.pop("yandex_oauth_token", None)
         config.update({
             "search_folder": "",
-            "output_folder": self.output_folder,
+            self.output_folder_key: self._output_folder_setting,
             "personalization_auto_expand_delivery": self.auto_expand_delivery,
             "personalization_open_results_folder": self.open_results_folder,
             "personalization_append_store_to_delivery_folder": (
@@ -985,6 +1079,11 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.tree_view, stretch=1)
         self.empty_message = set_ui(QLabel("Загрузите PDF или выберите поставки Trigu"), role="caption")
         layout.addWidget(self.empty_message)
+        self.search_summary = QLabel()
+        self.search_summary.setObjectName("warningText")
+        self.search_summary.setWordWrap(True)
+        self.search_summary.hide()
+        layout.addWidget(self.search_summary)
         for signal in (self.tree_model.rowsInserted, self.tree_model.rowsRemoved, self.tree_model.modelReset):
             signal.connect(self._update_empty_message)
 
@@ -1075,15 +1174,16 @@ class MainWindow(QMainWindow):
 
         self.load_action = QAction(icon("folder"), "Загрузить", self)
         self.load_action.triggered.connect(self.load_supplies)
-        self._add_action_button(self.load_action, self.action_bar.leading)
+        self.load_button = self._add_action_button(self.load_action, self.action_bar.leading)
 
         self.clear_action = QAction(icon("trash"), "Очистить", self)
         self.clear_action.triggered.connect(self.clear_table)
         self._add_action_button(self.clear_action, self.action_bar.leading)
 
-        self.settings_action = QAction(icon("settings"), "Настройки", self)
-        self.settings_action.triggered.connect(self.open_settings)
-        self.settings_button = self._add_action_button(self.settings_action, self.action_bar.leading)
+        if not self.embedded_workspace:
+            self.settings_action = QAction(icon("settings"), "Настройки", self)
+            self.settings_action.triggered.connect(self.open_settings)
+            self._add_action_button(self.settings_action, self.action_bar.leading)
 
         self.path_button = QPushButton()
         self.path_button.setObjectName("pathButton")
@@ -1125,6 +1225,7 @@ class MainWindow(QMainWindow):
         )
         if folder:
             self.output_folder = _normalise_output_folder(folder)
+            self._output_folder_setting = self.output_folder
             self._update_path_button_text()
             self.save_config()
 
@@ -1153,16 +1254,37 @@ class MainWindow(QMainWindow):
     # ============================================
 
     def load_supplies(self):
-        dialog = getattr(self, "_supplies_dialog", None)
-        if dialog is None:
-            dialog = LoadSuppliesDialog(self)
-            self._supplies_dialog = dialog
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        if self.embedded_workspace:
+            if self.supply_pages.currentWidget() is not self.work_area:
+                return
+            screen = LoadSuppliesDialog(self.supply_pages, embedded=True)
+            self.supply_pages.addWidget(screen)
+            screen.finished.connect(self._finish_embedded_supply_import)
+            self.supply_pages.setCurrentWidget(screen)
+            screen.name_search.setFocus()
             return
-        if dialog.local_files:
-            self.add_pdfs_to_table(dialog.local_files)
-        if dialog.selected_supplies:
-            self.add_trigu_supplies(dialog.selected_supplies)
+        dialog = LoadSuppliesDialog(self)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self._import_supply_selection(dialog)
+        finally:
+            dialog.deleteLater()
+
+    @Slot(int)
+    def _finish_embedded_supply_import(self, result):
+        screen = self.sender()
+        self.supply_pages.setCurrentWidget(self.work_area)
+        self.supply_pages.removeWidget(screen)
+        screen.deleteLater()
+        self.load_button.setFocus()
+        if result == QDialog.DialogCode.Accepted:
+            self._import_supply_selection(screen)
+
+    def _import_supply_selection(self, selection):
+        if selection.local_files:
+            self.add_pdfs_to_table(selection.local_files)
+        if selection.selected_supplies:
+            self.add_trigu_supplies(selection.selected_supplies)
 
     def _sort_delivery_items(self):
         rank = {
@@ -1272,7 +1394,9 @@ class MainWindow(QMainWindow):
                 self._display_store_name(store_name),
             )
             delivery.trigu_number = supply.number
-            articles, sizes, locations, photo_urls = [], [], [], []
+            delivery.trigu_shop = supply.shop
+            delivery.trigu_marketplace = supply.marketplace
+            articles, sizes, locations, photo_urls, categories = [], [], [], [], []
             sorted_items = self._sort_trigu_items(
                 items, self.trigu_category_order
             )
@@ -1284,17 +1408,20 @@ class MainWindow(QMainWindow):
                 photo_url = str(
                     item.get("photo_big", "") or item.get("photo_min", "")
                 ).strip()
+                category = str(item.get("category", "") or "").strip()
                 for _ in range(quantity):
                     articles.append(article)
                     sizes.append(size)
                     locations.append(self._trigu_location(item))
                     photo_urls.append(photo_url)
+                    categories.append(category)
             self.tree_model.add_articles(
                 delivery, articles, sizes, locations,
                 article_transform=lambda article: get_corrected_article(
                     store_name, supply_type, article
                 ),
                 photo_urls=photo_urls,
+                categories=categories,
             )
             self._queue_trigu_product_images(
                 supply, store_name, supply_type, items,
@@ -1767,177 +1894,114 @@ class MainWindow(QMainWindow):
             delivery_item.child(i).copied_file = None
         self.tree_model.update_delivery_status(delivery_item, "Ожидание")
 
-        self.is_searching = True
-        self._set_actions_enabled(False)
-
-        store_name = delivery_item.store_name
-        supply_type = delivery_item.supply_type
-        key = f"{store_name}_{supply_type}"
-
-        type_data = get_type_data(store_name, supply_type)
-        override_path = type_data.get("override_path") if type_data.get("copy_on_override") else None
-
-        unique_stores = {
-            key: {
-                "store_name": store_name,
-                "supply_type": supply_type,
-                "folder": delivery_item.folder,
-                "override_path": override_path,
-                "force": False,
-                "source": type_data.get("source", "local"),
-                "additional_sources": type_data.get("additional_sources", []),
-            }
-        }
-
         self._pending_restart_item = delivery_item
-
-        if type_data.get("source", "local") == "yandex":
-            self._pending_restart_item = None
-            self.is_searching = False
-            self._set_actions_enabled(True)
-            QMessageBox.warning(
-                self, "Источник недоступен",
-                "REST-интеграция Яндекс Диска удалена. Выберите локальную или смонтированную папку в настройках.",
-            )
-            return
-
-        worker = IndexRebuildWorker(unique_stores, self.shutdown_token)
-        worker.signals.finished.connect(self._on_restart_index_finished)
-        worker.signals.error.connect(self._on_index_error)
-        self.thread_pool.start(worker)
+        self._prepare_search([delivery_item], self._on_restart_index_finished)
 
     def _on_restart_index_finished(self):
         delivery_item = self._pending_restart_item
-        if not delivery_item:
-            self.is_searching = False
-            self._set_actions_enabled(True)
-            return
-
-        self.tree_model.update_delivery_status(delivery_item, "Поиск...")
-
-        worker = SearchWorker(
-            [delivery_item],
-            self.output_folder,
-            self.matcher_cache,
-            self.append_store_to_delivery_folder,
-            self.shutdown_token,
-            store_suffix_exclusions=self.store_suffix_exclusions,
-        )
-        worker.signals.article_status.connect(self._on_article_status)
-        worker.signals.article_copied.connect(self._on_article_copied)
-        worker.signals.delivery_finished.connect(self._on_delivery_finished)
-        worker.signals.all_finished.connect(self._on_search_finished)
-        worker.signals.error.connect(self._on_search_error)
-        self.thread_pool.start(worker)
-
         self._pending_restart_item = None
-
-    def _on_index_error(self, error_message):
-        if self._shutdown_started:
-            return
-        self.is_searching = False
-        self._set_actions_enabled(True)
-        log_event(
-            "INDEX", "Ошибка обновления индексов",
-            level="ERROR", error=error_message,
-        )
-        QMessageBox.critical(self, "Ошибка", f"Ошибка обновления индексов:\n{error_message}")
-
-    # ============================================
-    # Запуск поиска
-    # ============================================
+        if delivery_item is not None:
+            self._start_search([delivery_item])
 
     def run_all(self):
         if self.is_searching:
+            log_event("UI", "Запуск поиска", outcome="blocked", reason="already_running")
             QMessageBox.information(self, "Информация", "Поиск уже идёт")
             return
-
         if not self.delivery_items:
+            log_event("UI", "Запуск поиска", outcome="blocked", reason="empty_queue")
             QMessageBox.information(self, "Информация", "Нет загруженных поставок")
             return
 
-        unique_stores = {}
-        processed_store_keys = set()
-        unavailable_sources = []
-        for delivery_item in self.delivery_items:
-            store_name = delivery_item.store_name
-            supply_type = delivery_item.supply_type
-            key = f"{store_name}_{supply_type}"
-
-            if key not in processed_store_keys:
-                processed_store_keys.add(key)
-                type_data = get_type_data(store_name, supply_type)
-                source = type_data.get("source", "local")
-                if source == "yandex":
-                    unavailable_sources.append(f"{store_name} ({supply_type})")
-                    continue
-                override_path = type_data.get("override_path") if type_data.get("copy_on_override") else None
-
-                unique_stores[key] = {
-                    "store_name": store_name,
-                    "supply_type": supply_type,
-                    "folder": delivery_item.folder,
-                    "override_path": override_path,
-                    "source": source,
-                    "force": False,
-                    "additional_sources": type_data.get("additional_sources", []),
-                }
-
-        if unavailable_sources:
-            QMessageBox.warning(
-                self, "Источник недоступен",
-                "Для профилей ниже сохранён удалённый REST-источник Яндекс Диска:\n\n"
-                + "\n".join(unavailable_sources)
-                + "\n\nВыберите локальную или смонтированную папку в настройках."
-            )
-            return
-
-        self.is_searching = True
         log_event(
             "SEARCH", "Запущен поиск по всем поставкам",
-            deliveries=len(self.delivery_items), stores=len(unique_stores),
-            output=self.output_folder,
+            deliveries=len(self.delivery_items), output=self.output_folder,
         )
-        self._set_actions_enabled(False)
-        if not unique_stores:
-            self._on_index_finished()
-            return
+        self._prepare_search(self.delivery_items, self._on_index_finished)
 
-        worker = IndexRebuildWorker(unique_stores, self.shutdown_token)
-        worker.signals.finished.connect(self._on_index_finished)
-        worker.signals.error.connect(self._on_index_error)
-        self.thread_pool.start(worker)
+    def _prepare_search(self, deliveries, on_index_finished):
+        with operation("SEARCH", "Подготовка поиска", deliveries=len(deliveries)):
+            self._search_started_at = time.perf_counter()
+            self._search_operation_id = current_operation_id()
+            self.is_searching = True
+            self._index_warning_stores.clear()
+            self._search_warning_deliveries = 0
+            self._search_failed_deliveries = 0
+            self.search_summary.hide()
+            self._set_actions_enabled(False)
+
+            stores = {}
+            seen = set()
+            for item in deliveries:
+                key = f"{item.store_name}_{item.supply_type}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    type_data = get_type_data(item.store_name, item.supply_type)
+                    stores[key] = {
+                        "store_name": item.store_name,
+                        "supply_type": item.supply_type,
+                        "folder": item.folder,
+                        "override_path": type_data.get("override_path") if type_data.get("copy_on_override") else None,
+                        "source": type_data.get("source", "local"),
+                        "additional_sources": type_data.get("additional_sources") or [],
+                    }
+                except Exception as error:
+                    log_event(
+                        "INDEX", "Не удалось прочитать настройки источников",
+                        level="ERROR", store=key, error=error,
+                    )
+                    self._on_index_warning(key)
+            if not stores:
+                on_index_finished()
+                return
+            worker = IndexRebuildWorker(stores, self.shutdown_token)
+            worker.signals.finished.connect(on_index_finished)
+            worker.signals.warning.connect(self._on_index_warning)
+            self.thread_pool.start(worker)
+
+    @Slot(str)
+    def _on_index_warning(self, key):
+        self._index_warning_stores.add(key)
 
     def _set_actions_enabled(self, enabled):
         self.load_action.setEnabled(enabled)
         self.run_action.setEnabled(enabled)
         self.clear_action.setEnabled(enabled)
-        self.settings_action.setEnabled(enabled)
+        if not self.embedded_workspace:
+            self.settings_action.setEnabled(enabled)
 
     def _on_index_finished(self):
+        self._start_search(list(self.delivery_items))
+
+    def _start_search(self, deliveries):
+        if self._shutdown_started or self.shutdown_token.is_cancelled():
+            return
         log_event(
-            "SEARCH", "Индексы готовы, начинается поиск принтов",
-            deliveries=len(self.delivery_items),
+            "SEARCH", "Начинается поиск принтов",
+            deliveries=len(deliveries),
         )
-        for delivery_item in self.delivery_items:
+        for delivery_item in deliveries:
             for i in range(delivery_item.child_count()):
                 self.tree_model.update_article_status(delivery_item, i, "Ожидание")
                 delivery_item.child(i).copied_file = None
             self.tree_model.update_delivery_status(delivery_item, "Поиск...")
 
         worker = SearchWorker(
-            self.delivery_items,
+            deliveries,
             self.output_folder,
             self.matcher_cache,
             self.append_store_to_delivery_folder,
             self.shutdown_token,
             store_suffix_exclusions=self.store_suffix_exclusions,
         )
+        worker.parent_id = getattr(self, "_search_operation_id", None)
         worker.signals.article_status.connect(self._on_article_status)
         worker.signals.article_copied.connect(self._on_article_copied)
         worker.signals.delivery_finished.connect(self._on_delivery_finished)
+        worker.signals.delivery_failed.connect(self._on_delivery_failed)
         worker.signals.all_finished.connect(self._on_search_finished)
-        worker.signals.error.connect(self._on_search_error)
         self.thread_pool.start(worker)
 
     def _on_article_status(self, delivery_item, article_index, status):
@@ -1964,24 +2028,30 @@ class MainWindow(QMainWindow):
         output_folder = os.path.join(base_output_folder, folder_name)
 
         delivery_item.output_folder = output_folder
-        status = (
-            "Готово с предупреждением"
-            if getattr(delivery_item, "index_warning", False)
-            else "Готово"
-        )
+        key = f"{delivery_item.store_name}_{delivery_item.supply_type}"
+        warning = delivery_item.index_warning or key in self._index_warning_stores
+        status = SEARCH_WARNING_STATUS if warning else "Готово"
+        self._search_warning_deliveries += int(warning)
         self.tree_model.update_delivery_status(delivery_item, status)
         trigu_number = getattr(delivery_item, "trigu_number", "")
         if trigu_number:
             try:
                 mark_supply_processed(trigu_number)
-            except OSError as error:
+            except Exception as error:
                 log_event(
                     "TRIGU", "Не удалось сохранить историю поставки",
                     level="ERROR", number=trigu_number, error=error,
                 )
 
+    def _on_delivery_failed(self, delivery_item):
+        self._search_failed_deliveries += 1
+        for index in range(delivery_item.child_count()):
+            if delivery_item.child(index).status == "Ожидание":
+                self.tree_model.update_article_status(delivery_item, index, SEARCH_ERROR_STATUS)
+        self.tree_model.update_delivery_status(delivery_item, SEARCH_ERROR_STATUS)
+
     def _on_search_finished(self):
-        if self._shutdown_started:
+        if self._shutdown_started or self.shutdown_token.is_cancelled():
             return
         self.is_searching = False
         self._set_actions_enabled(True)
@@ -1993,19 +2063,18 @@ class MainWindow(QMainWindow):
         log_event(
             "SEARCH", "Обработка всех поставок завершена",
             deliveries=len(self.delivery_items), output=results_folder,
+            failed=self._search_failed_deliveries, warnings=self._search_warning_deliveries,
+            duration_ms=elapsed_ms(getattr(self, "_search_started_at", time.perf_counter())),
+            parent_id=getattr(self, "_search_operation_id", None),
         )
-        QMessageBox.information(self, "Готово", "Обработка всех поставок завершена")
-
-    def _on_search_error(self, error_message):
-        if self._shutdown_started:
-            return
-        self.is_searching = False
-        self._set_actions_enabled(True)
-        log_event(
-            "SEARCH", "Поиск завершился с ошибкой",
-            level="ERROR", error=error_message,
-        )
-        QMessageBox.critical(self, "Ошибка", f"Ошибка поиска:\n{error_message}")
+        if self._search_failed_deliveries or self._search_warning_deliveries:
+            self.search_summary.setText(
+                f"Поиск завершён. Поставок с ошибкой — {self._search_failed_deliveries}. "
+                f"С предупреждениями — {self._search_warning_deliveries}. Подробности в логах."
+            )
+            self.search_summary.show()
+        else:
+            QMessageBox.information(self, "Готово", "Обработка всех поставок завершена")
 
     # ============================================
     # Диалоги
@@ -2015,9 +2084,11 @@ class MainWindow(QMainWindow):
         display_name = str(self.store_display_names.get(store_name, "")).strip()
         return display_name or store_name
 
-    def open_settings(self):
+    def open_settings(self, api=False):
         from rex_workspace.articles.gui.settings_window import SettingsWindow
         dialog = SettingsWindow(self)
+        if api:
+            dialog.tabs.setCurrentWidget(dialog.api_tab)
         dialog.exec()
         if getattr(dialog, 'needs_reset_cache', False):
             self.matcher_cache.clear()

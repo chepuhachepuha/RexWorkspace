@@ -9,9 +9,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import fitz
 from PIL import Image
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QComboBox, QGroupBox, QHeaderView, QLabel, QLineEdit, QMenu, QPushButton, QSplitter, QTabWidget, QTableWidget
+from PySide6.QtWidgets import QComboBox, QGroupBox, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QTabWidget, QTableWidget
 
 from rex_workspace import design_tokens as tokens
 from rex_workspace.app import (
@@ -19,16 +20,13 @@ from rex_workspace.app import (
     MainWindow,
     MugLayoutPage,
     MugPresetDialog,
-    MugLayoutPreview,
-    PrintDatabaseDialog,
-    ResizerPreviewDialog,
-    RexResizerSettingsWidget,
     RoutePreviewDialog,
     collect_pdf_paths,
     create_application,
     describe_articles_next_step,
 )
-from rex_workspace.mug_layout_engine import CanvasPreset, LayoutSheet, Placement, PrintItem, analyze_prints, pack_prints
+from rex_workspace.mug_layout_canvas import MugLayoutCanvas
+from rex_workspace.mug_layout_engine import CanvasPreset, LayoutResult, LayoutSheet, Placement, PrintItem, analyze_prints, pack_prints
 from rex_workspace.mug_layout_settings import MugLayoutPreferences, MugLayoutPreferencesStore, MugLayoutPresetStore
 from rex_workspace import data as workspace_data
 from rex_workspace.data import DEMO_DELIVERIES, DEMO_SUPPLIES
@@ -211,7 +209,9 @@ class WorkspaceSmokeTests(unittest.TestCase):
             (tokens.ON_ACCENT, tokens.ACCENT_ACTIVE, 4.5),
             (tokens.DANGER, tokens.DANGER_SURFACE, 4.5), (tokens.WARNING, tokens.WARNING_SURFACE, 4.5),
             (tokens.SUCCESS, tokens.SUCCESS_SURFACE, 4.5), (tokens.INFO, tokens.INFO_SURFACE, 4.5),
-            (tokens.CONTROL_BORDER, tokens.SURFACE_ALT, 3), (tokens.ACCENT, tokens.SELECTED, 3),
+            (tokens.CONTROL_MARK, tokens.SURFACE, 3), (tokens.ACCENT, tokens.SELECTED, 3),
+            (tokens.TEXT, tokens.INSET_SURFACE, 4.5), (tokens.TEXT, tokens.KEYBOARD_FOCUS, 4.5),
+            (tokens.TEXT, tokens.HOVER, 4.5), (tokens.TEXT, tokens.PRESSED, 4.5),
         ):
             with self.subTest(foreground=foreground, background=background):
                 low, high = sorted((luminance(foreground), luminance(background)))
@@ -245,7 +245,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
             folder_group = page.current_group()
             loose_group = page.groups[1]
             removable = str(first.resolve())
-            page.preview_image.remove_requested.emit(removable)
+            page.canvas.remove_requested.emit(removable)
             self.assertNotIn(removable, folder_group.paths)
             self.assertIn(removable, loose_group.paths)
             self.assertTrue(first.exists())
@@ -305,29 +305,25 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertGreater(page.print_list.maximumHeight(), 70)
         dialog.close()
 
-    def test_mug_layout_preview_fits_available_space(self):
-        preview = MugLayoutPreview()
+    def test_mug_layout_canvas_fits_and_zooms(self):
+        canvas = MugLayoutCanvas()
         preset = CanvasPreset("test", "Test", 21.0, 29.7)
         item = PrintItem("print.png", "print.png", content_bbox=(0, 0, 300, 200))
         sheet = LayoutSheet((Placement(item, 100, 120, 0),))
-        image = Image.new("RGBA", (420, 594), (255, 255, 255, 255))
-
-        preview.resize(600, 320)
-        preview.set_sheet(image, sheet, preset)
-        first_size = preview.pixmap().size()
-        first_region = preview._hit_regions[0][0]
-        self.assertLessEqual(first_size.width(), preview.width() - 24)
-        self.assertLessEqual(first_size.height(), preview.height() - 24)
-
-        preview.resize(220, 520)
-        self.app.processEvents()
-        preview._fit_sheet()
-        second_size = preview.pixmap().size()
-        second_region = preview._hit_regions[0][0]
-        self.assertLessEqual(second_size.width(), preview.width() - 24)
-        self.assertLessEqual(second_size.height(), preview.height() - 24)
-        self.assertNotEqual(first_size, second_size)
-        self.assertNotEqual(first_region, second_region)
+        canvas.resize(600, 320)
+        canvas.set_result(LayoutResult(preset, (sheet,)), "test", 0)
+        for size in ((600, 320), (220, 520)):
+            canvas.resize(*size)
+            canvas._fit()
+            page = canvas.mapFromScene(canvas.pages[0].sceneBoundingRect()).boundingRect()
+            self.assertTrue(canvas.viewport().rect().contains(page))
+        anchor = canvas.viewport().rect().center() + QPoint(20, 20)
+        original = canvas.mapToScene(anchor)
+        scale = canvas.transform().m11()
+        canvas._zoom(anchor, 2)
+        self.assertAlmostEqual(canvas.transform().m11(), scale * 2)
+        self.assertLess((canvas.mapToScene(anchor) - original).manhattanLength() * scale, 3)
+        canvas.close()
 
     def test_mug_layout_print_edits_have_group_history(self):
         with TemporaryDirectory() as directory:
@@ -367,56 +363,162 @@ class WorkspaceSmokeTests(unittest.TestCase):
                 page.group_list.setCurrentRow(0)
                 self.assertEqual(len(page.current_group().undo_stack), first_history_size)
 
-    def test_mug_layout_tiles_hover_open_and_back(self):
+    def test_mug_canvas_moves_print_between_sheets_and_undoes(self):
+        page = self.window.pages.widget(4)
         with TemporaryDirectory() as directory:
+            paths = [Path(directory) / f"{i}.png" for i in range(2)]
+            for path in paths:
+                Image.new("RGBA", (80, 40), (240, 80, 30, 255)).save(path)
+            with patch.object(page, "schedule_layout") as repack:
+                page.add_paths([directory])
+                group = page.current_group()
+                a, b = (PrintItem(path, Path(path).name, content_bbox=(1200, 500, 1300, 600)) for path in group.paths)
+                first = Placement(a, 0, 160, 0)
+                other = Placement(b, 0, 2300, 0)
+                group.result = LayoutResult(page.current_preset(), (LayoutSheet((first,)), LayoutSheet((other,))))
+                page._update_preview()
+                page.set_preview_mode("tiles")
+                viewport = page.canvas.viewport()
+                start = page.canvas.mapFromScene(page.canvas.prints[a.path].pos())
+                target = page.canvas.mapFromScene(page.canvas.pages[1].pos() + page.canvas.prints[a.path].pos())
+                QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=start)
+                QTest.mouseMove(viewport, target)
+                QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=target)
+                self.assertEqual(len(group.result.sheets), 1)
+                self.assertEqual(group.result.print_count, 2)
+                page.rotation_buttons[1].click()
+                rotated = next(p for p in group.result.sheets[0].placements if p.item.path == a.path)
+                self.assertEqual(rotated.rotation, 90)
+                with patch("rex_workspace.app.QApplication.focusWidget", return_value=None):
+                    page.undo_print_edit()
+                    page.undo_print_edit()
+                    self.assertEqual(len(group.result.sheets), 2)
+                    page.redo_print_edit()
+                    page.redo_print_edit()
+                    self.assertTrue(group.manually_edited)
+                self.assertEqual(repack.call_count, 1)
+                self.assertFalse(page.rotation_buttons[0].icon().isNull())
+                self.assertIn("90°", page.rotation_buttons[0].toolTip())
+                page.canvas._select(page.canvas.prints[a.path])
+                page.rotation_buttons[0].click()
+                self.assertEqual(page.canvas.prints[a.path].placement.rotation, 0)
+
+    def test_mug_canvas_snaps_independently_to_sheet_center_and_draws_guides(self):
+        canvas = MugLayoutCanvas()
+        canvas.resize(700, 540)
+        canvas.show()
+        preset = CanvasPreset("test", "Test", 30, 30)
+        item = PrintItem("print.png", "print.png", content_bbox=(1100, 500, 1400, 600))
+        original = Placement(item, 0, 0, 0)
+        result = LayoutResult(preset, (LayoutSheet((original,)),))
+        canvas.set_result(result, "test", 0)
+        center = canvas.pages[0].rect().center()
+        for _ in range(2):
+            unit = 1 / canvas.transform().m11()
+            for dx, dy, axes in ((4, 32, (True, False)), (32, 4, (False, True)), (-4, 4, (True, True)),
+                                 (12, 12, (False, False))):
+                point = center + QPointF(dx * unit, dy * unit)
+                pose, error, snapped = canvas._drop_at_center(original, 0, point)
+                self.assertFalse(error)
+                self.assertEqual(snapped, axes)
+                self.assertEqual(pose.center, (center.x() if axes[0] else point.x(),
+                                               center.y() if axes[1] else point.y()))
+            canvas._zoom(canvas.viewport().rect().center(), 1.5)
+        canvas.focus_sheet(0, "single")
+        viewport = canvas.viewport()
+        start = canvas.mapFromScene(canvas.prints[item.path].pos())
+        target = canvas.mapFromScene(center) + QPoint(4, 4)
+        QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(viewport, target)
+        self.assertEqual(canvas.snap_guides, (0, True, True))
+        outputs = []
+        canvas.pose_requested.connect(lambda _source, _target, pose: outputs.append(pose))
+        QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=target)
+        self.assertIsNone(canvas.snap_guides)
+        self.assertEqual(outputs[0].center, (center.x(), center.y()))
+        canvas.close()
+
+    def test_mug_canvas_skips_center_snap_if_it_would_overlap(self):
+        canvas = MugLayoutCanvas()
+        canvas.resize(700, 540)
+        preset = CanvasPreset("test", "Test", 42, 42)
+        item = PrintItem("moving.png", "moving.png", content_bbox=(1000, 400, 1500, 700))
+        moving = Placement(item, 0, 0, 0)
+        center_x = preset.width_px / 2
+        blocker = Placement(
+            PrintItem("fixed.png", "fixed.png", content_bbox=item.content_bbox),
+            center_x + moving.frame_size[0] / 2 - 10, 0, 0,
+        )
+        result = LayoutResult(preset, (LayoutSheet((moving, blocker)),))
+        canvas.set_result(result, "test", 0)
+        point = QPointF(center_x - 4 / canvas.transform().m11(), moving.center[1])
+        placement, error, axes = canvas._drop_at_center(moving, 0, point)
+        self.assertFalse(error)
+        self.assertEqual(axes, (False, False))
+        self.assertEqual(placement.center[0], point.x())
+        canvas.close()
+
+    def test_mug_canvas_repack_requires_confirmation_for_manual_positions(self):
+        page = self.window.pages.widget(4)
+        with TemporaryDirectory() as directory, patch.object(page, "schedule_layout") as repack:
             root = Path(directory)
-            paths = []
-            for index in range(3):
-                path = root / f"print-{index}.png"
-                image = Image.new("RGBA", (2551, 1146), (0, 0, 0, 0))
-                image.paste((240, 80 + index * 30, 30, 255), (297, 105, 2253, 1041))
-                image.save(path)
-                paths.append(str(path.resolve()))
-            page = self.window.pages.widget(4)
-            page.schedule_layout = lambda _group_key="": None
-            page.add_paths([str(root)])
+            existing, added = root / "existing.png", root / "added.png"
+            Image.new("RGBA", (80, 40)).save(existing)
+            page.add_paths([directory])
             group = page.current_group()
-            group.forced_solo_paths.add(paths[1])
-            group.result = pack_prints(
-                analyze_prints(group.paths), page.current_preset(), page.current_margins(),
-                gap_mm=page.current_gap_mm(), forced_solo_paths=group.forced_solo_paths,
-            )
-            page.preview_tiles.resize(620, 420)
+            group.manually_edited = True
+            gap = page.current_gap_mm()
+            Image.new("RGBA", (80, 40)).save(added)
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Cancel):
+                page.canvas_settings.gap.setValue(gap + 1)
+                self.assertEqual(page.current_gap_mm(), gap)
+                self.assertEqual(page.add_paths([directory]), 0)
+                self.assertEqual(group.paths, [str(existing.resolve())])
+                self.assertEqual(repack.call_count, 1)
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                page.canvas_settings.gap.setValue(gap + 1)
+                self.assertEqual(page.current_gap_mm(), gap + 1)
+                self.assertEqual(page.add_paths([directory]), 1)
+                self.assertEqual(repack.call_count, 3)
 
-            page.set_preview_mode("tiles")
-            self.assertEqual(page.preview_stack.currentWidget(), page.preview_tiles)
-            self.assertEqual(len(page.preview_tiles._tiles), 2)
-            self.assertEqual(page.single_view_button.text(), "")
-            self.assertEqual(page.tiles_view_button.text(), "")
-            self.assertFalse(page.single_view_button.icon().isNull())
-            self.assertFalse(page.tiles_view_button.icon().isNull())
-            self.assertEqual(page.single_view_button.toolTip(), "По одной")
-            self.assertEqual(page.tiles_view_button.toolTip(), "Плитки")
+    def test_mug_canvas_preview_cache_has_byte_limit_and_rejects_stale_results(self):
+        canvas = MugLayoutCanvas()
+        canvas.token = ("active", 2)
+        canvas.CACHE_LIMIT = 800
+        image = QImage(10, 10, QImage.Format.Format_RGBA8888)
+        for index in range(3):
+            canvas._preview_ready(canvas.token, (str(index), None, 256), image)
+        canvas._preview_ready(("active", 1), ("old", None, 256), image)
+        self.assertEqual(canvas.cache_bytes, 800)
+        self.assertEqual(list(canvas.cache), [("1", None, 256), ("2", None, 256)])
+        canvas.close()
 
-            page.preview_tiles._tile_hovered(0, True)
-            self.assertFalse(page.preview_tiles._hover_preview.isHidden())
-            page.preview_tiles._tile_hovered(0, False)
-            self.assertTrue(page.preview_tiles._hover_preview.isHidden())
-            page.preview_tiles.sheet_clicked.emit(1)
-            self.assertEqual(page.preview_stack.currentWidget(), page.preview_image)
-            self.assertFalse(page.back_to_tiles_button.isHidden())
-            page.back_to_tiles()
-            self.assertEqual(page.preview_stack.currentWidget(), page.preview_tiles)
-            self.assertTrue(page.back_to_tiles_button.isHidden())
-
-            page.set_preview_mode("single")
-            cached_count = len(group.preview_cache)
-            page.set_preview_mode("tiles")
-            self.assertEqual(len(group.preview_cache), cached_count)
-
-            group.preview_index = 0
-            page.next_shortcut.activated.emit()
-            self.assertEqual(group.preview_index, 1)
+    def test_mug_canvas_large_overview_reuses_scene_and_queues_only_visible_prints(self):
+        canvas = MugLayoutCanvas()
+        canvas.resize(750, 550)
+        canvas.show()
+        preset = CanvasPreset("test", "Test", 21, 29.7)
+        sheets = tuple(
+            LayoutSheet((Placement(PrintItem(f"{i}.png", str(i), content_bbox=(400, 300, 600, 700)), 0, 0, 0),))
+            for i in range(120)
+        )
+        result = LayoutResult(preset, sheets)
+        canvas.set_result(result, ("batch", 1), 0)
+        canvas.focus_sheet(0, "tiles")
+        self.assertTrue(canvas.viewport().rect().contains(canvas.mapFromScene(canvas.page_bounds).boundingRect()))
+        first = canvas.prints["0.png"]
+        canvas.focus_sheet(0, "single")
+        canvas._zoom(canvas.viewport().rect().center(), 2)
+        with patch.object(canvas.pool, "start") as start:
+            canvas._queue_visible()
+            self.assertEqual(start.call_count, 1)
+            self.assertEqual({key[0] for key in canvas.pending}, {"0.png"})
+        canvas._zoom(canvas.viewport().rect().center(), 2)
+        original = canvas.mapToScene(canvas.viewport().rect().center())
+        canvas._pan(QPoint(-30, -30))
+        self.assertNotEqual(canvas.mapToScene(canvas.viewport().rect().center()), original)
+        self.assertIs(canvas.prints["0.png"], first)
+        canvas.close()
 
     def test_sidebar_stays_compact(self):
         sidebar = self.window.sidebar
@@ -491,18 +593,15 @@ class WorkspaceSmokeTests(unittest.TestCase):
 
     def test_missing_route_blocks_batch_confirmation(self):
         supplies = self.window.pages.widget(0)
-        delivery = workspace_data.DeliveryPdf("test.pdf", "/tmp/test.pdf", "WB", "Store", (), [], status="Требует проверки", route="Маршрут")
-        supplies.items.append(delivery)
-        supplies.rebuild_queue()
+        parsed = ParsedDelivery("/tmp/test.pdf", "WB", "Store", (), "Готово")
+        job = self.window.workflow.create_job(parsed)
+        supplies.refresh_workflow_jobs()
+        supplies.delete_destination(0)
         self.assertFalse(supplies.confirm_button.isEnabled())
-        missing = 0
-        supplies.select_delivery(missing)
         destination = workspace_data.RouteDestination("Локально", "Копировать", "/tmp/Поставки/Проверка", "Ручная правка", True)
-        try:
-            supplies.add_destination(destination)
-            self.assertTrue(supplies.confirm_button.isEnabled())
-        finally:
-            delivery.destinations.clear()
+        supplies.add_destination(destination)
+        self.assertTrue(supplies.confirm_button.isEnabled())
+        self.assertEqual(self.window.workflow_repository.get_job(job.job_id).destinations[0]["path"], destination.path)
 
     def test_supplies_page_has_only_distribution_actions(self):
         supplies = self.window.pages.widget(0)
@@ -510,6 +609,16 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertIn("Проверить и отправить", button_texts)
         self.assertNotIn("＋  Новая поставка", button_texts)
         self.assertNotIn("Распределить найденные принты", button_texts)
+
+    def test_route_import_sends_pdf_straight_to_articles(self):
+        supplies = self.window.pages.widget(0)
+        articles = self.window.articles_page
+        with patch.object(articles, "add_pdf_paths") as add:
+            self.window.open_pdf_import(["/tmp/Поставка.pdf"])
+        add.assert_called_once_with(["/tmp/Поставка.pdf"])
+        self.assertEqual(supplies.load_button.text(), "Загрузить")
+        self.assertTrue(articles.load_button.isHidden())
+        self.assertEqual(self.window.workflow_repository.jobs(), [])
 
     def test_delivery_review_requires_confirmation(self):
         dialog = DeliveryReviewDialog(DEMO_DELIVERIES, self.window)
@@ -527,14 +636,25 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertNotIn("Слова выбранной папки", labels)
         self.assertEqual(final_page.destination_list.count(), 0)
 
-    def test_settings_are_local_only(self):
+    def test_sidebar_settings_exposes_api_alongside_tool_settings(self):
         settings = self.window.pages.widget(6)
+        self.window.sidebar.buttons[6].click()
+        self.assertIs(self.window.pages.currentWidget(), settings)
         tabs = settings.findChild(QTabWidget)
         self.assertIsNotNone(tabs)
-        self.assertEqual(tabs.count(), 3)
         self.assertEqual([tabs.tabText(index) for index in range(tabs.count())], [
-            "Общее", "RexArticles", "RexResizer",
+            "Общее", "RexArticles", "RexResizer", "API", "Направления",
         ])
+        self.assertEqual(settings.articles_settings.tabs.indexOf(settings.api_settings), -1)
+        tabs.setCurrentWidget(settings.api_settings)
+        api_key = settings.api_settings.findChild(QLineEdit)
+        self.assertEqual(api_key.echoMode(), QLineEdit.EchoMode.Password)
+        save_key = next(button for button in settings.api_settings.findChildren(QPushButton)
+                        if button.text() == "Сохранить ключ")
+        with patch("rex_workspace.articles.gui.settings_window.save_api_key") as save:
+            api_key.setText("trg_test")
+            save_key.click()
+        save.assert_called_once_with("trg_test")
         self.assertIsNone(settings.findChild(QLineEdit, "yandexToken"))
         self.assertIsNone(self.window.sidebar.findChild(QLabel, "cloudTitle"))
 
@@ -550,15 +670,48 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertIsNotNone(working_path)
         self.assertTrue(working_path.text().endswith("/Найденные_принты_все"))
         self.assertIsNotNone(choose)
-        self.assertNotIn("Магазины", [settings.tabs.tabText(index) for index in range(settings.tabs.count())])
+
+    def test_supply_import_fits_inside_articles_at_minimum_size(self):
+        self.window.resize(*tokens.WINDOW_MINIMUM)
+        self.window.show()
+        self.window.sidebar.buttons[1].click()
+        articles = self.window.articles_page
+        with patch("rex_workspace.articles.gui.dialogs.load_supplies_dialog.LoadSuppliesDialog._load_trigu"):
+            articles.load_button.click()
+            self.app.processEvents()
+        screen = articles.supply_pages.currentWidget()
+        self.assertFalse(screen.isWindow())
+        self.assertEqual(self.window.size().toTuple(), tokens.WINDOW_MINIMUM)
+        refresh = next(button for button in screen.findChildren(QPushButton) if button.text() == "Обновить")
+        self.assertTrue(screen.rect().contains(refresh.mapTo(screen, refresh.rect().bottomRight())))
+        self.assertFalse(articles.tree_view.isVisible())
+        back_position = screen.back_button.mapTo(self.window, QPoint())
+        self.assertEqual(
+            screen.back_button.mapTo(screen, QPoint()),
+            QPoint(tokens.SECTION_GAP, tokens.SECTION_GAP),
+        )
+        screen.back_button.click()
+        self.assertTrue(articles.tree_view.isVisible())
+
+        self.window.sidebar.buttons[2].click()
+        resizer = self.window.resizer_page
+        history_path = Path(self.state_directory.name) / "resizer-history.db"
+        with patch("rex_workspace.resizer.database.DB_PATH", history_path):
+            resizer.database_button.click()
+        self.app.processEvents()
+        database = resizer.views.currentWidget()
+        self.assertEqual(database.back_button.mapTo(self.window, QPoint()), back_position)
+        database.back_button.click()
+        self.assertTrue(resizer.table.isVisible())
 
     def test_rexarticles_keeps_original_work_layout(self):
         articles = self.window.pages.widget(1)
         self.assertIn("Загрузить", articles.load_action.text())
         self.assertIn("Запустить", articles.run_action.text())
         self.assertIn("Очистить", articles.clear_action.text())
-        self.assertIn("Настройки", articles.settings_action.text())
-        self.assertTrue(articles.path_button.isHidden())
+        self.assertFalse(hasattr(articles, "settings_action"))
+        self.assertFalse(articles.path_button.isHidden())
+        self.assertEqual(articles.path_button.text(), "Папка результатов")
         self.assertEqual(articles.tree_model.columnCount(), 6)
         self.assertEqual(
             articles.tree_model.HEADERS,
@@ -571,397 +724,6 @@ class WorkspaceSmokeTests(unittest.TestCase):
         ])
         self.assertEqual(describe_articles_next_step(final), ("Финальная обработка", "Финальная обработка"))
 
-    def test_rexresizer_uses_articles_toolbar_without_output_path(self):
-        resizer = self.window.pages.widget(2)
-        buttons = resizer.findChildren(QPushButton)
-        texts = [widget.text() for widget in buttons]
-        self.assertTrue(any("База принтов" in text for text in texts))
-        self.assertTrue(any("Загрузить файлы" in text for text in texts))
-        self.assertTrue(any("Обработать пачку" in text for text in texts))
-        self.assertTrue(any("Обработать все" in text for text in texts))
-        self.assertTrue(all(widget.objectName() == "articlesToolButton" for widget in buttons[:3]))
-        self.assertNotIn("Выбрать папку", texts)
-        self.assertFalse(any("Перетащите изображения" in widget.text() for widget in resizer.findChildren(QLabel)))
-        self.assertFalse(any("Настройки" in text for text in texts))
-        self.assertEqual(resizer.table.columnCount(), 9)
-        self.assertTrue(resizer.table.alternatingRowColors())
-
-    def test_rexresizer_folder_panel_is_resizable_and_only_file_column_absorbs_width(self):
-        self.window.resize(1400, 800)
-        self.window.pages.setCurrentIndex(2)
-        self.window.show()
-        self.app.processEvents()
-        resizer = self.window.pages.widget(2)
-        self.assertIsInstance(resizer.body_splitter, QSplitter)
-        self.assertAlmostEqual(resizer.body_splitter.sizes()[0], 247, delta=2)
-        before = [resizer.table.columnWidth(column) for column in range(resizer.table.columnCount())]
-        available = sum(resizer.body_splitter.sizes())
-        resizer.body_splitter.setSizes([327, available - 327])
-        self.app.processEvents()
-        after = [resizer.table.columnWidth(column) for column in range(resizer.table.columnCount())]
-        self.assertGreater(resizer.body_splitter.sizes()[0], 247)
-        self.assertLess(after[1], before[1])
-        self.assertEqual(after[:1] + after[2:], before[:1] + before[2:])
-    def test_rexresizer_folder_selection_filters_rows_and_preserves_values(self):
-        resizer = self.window.pages.widget(2)
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            first_folder = root / "Папка 2"
-            second_folder = root / "Папка 10"
-            first_folder.mkdir()
-            second_folder.mkdir()
-            first = first_folder / "first [M].png"
-            second = second_folder / "second [L].png"
-            loose = root / "loose [XL].png"
-            for path in (first, second, loose):
-                Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(path)
-            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
-                resizer.add_paths([str(first_folder), str(second_folder), str(loose)])
-
-            self.assertEqual(resizer.folder_list.count(), 4)
-            folder_scopes = [
-                resizer.folder_list.item(index).data(Qt.ItemDataRole.UserRole)
-                for index in range(1, 3)
-            ]
-            self.assertEqual(folder_scopes, [
-                ("folder", str(first_folder.resolve())),
-                ("folder", str(second_folder.resolve())),
-            ])
-            first_item = self._resizer_scope_item(resizer, ("folder", str(first_folder.resolve())))
-            all_item = self._resizer_scope_item(resizer, resizer.ALL_SCOPE)
-            single_item = self._resizer_scope_item(resizer, resizer.SINGLE_SCOPE)
-            resizer.folder_list.setCurrentItem(first_item)
-            self.assertEqual(resizer.table.rowCount(), 1)
-            self.assertEqual(resizer.table.item(0, 1).text(), first.name)
-            resizer.files[0]["width"] = "17"
-            resizer.folder_list.setCurrentItem(single_item)
-            self.assertEqual(resizer.table.item(0, 1).text(), loose.name)
-            resizer.folder_list.setCurrentItem(first_item)
-            self.assertEqual(resizer.table.cellWidget(0, 6).text(), "17")
-            resizer.folder_list.setCurrentItem(all_item)
-            self.assertEqual(resizer.table.rowCount(), 3)
-            self.assertFalse(resizer.process_action.isEnabled())
-
-    def test_rexresizer_batch_and_all_processing_use_expected_groups(self):
-        resizer = self.window.pages.widget(2)
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            first_folder = root / "first"
-            second_folder = root / "second"
-            first_folder.mkdir()
-            second_folder.mkdir()
-            first = first_folder / "first.png"
-            second = second_folder / "second.png"
-            loose = root / "loose.png"
-            for path in (first, second, loose):
-                Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(path)
-            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
-                resizer.add_paths([str(first_folder), str(second_folder), str(loose)])
-            for data in resizer.files:
-                data["width"] = "10"
-
-            first_item = self._resizer_scope_item(resizer, ("folder", str(first_folder.resolve())))
-            second_item = self._resizer_scope_item(resizer, ("folder", str(second_folder.resolve())))
-            resizer.folder_list.setCurrentItem(first_item)
-            captured = []
-            with patch.object(resizer.resize_service, "process", side_effect=lambda tasks: captured.append(tasks)):
-                resizer.process()
-            self.assertEqual([Path(task["path"]).name for task in captured[-1]], [first.name])
-            resizer._batch_finished()
-
-            second_item = self._resizer_scope_item(resizer, ("folder", str(second_folder.resolve())))
-            second_item.setCheckState(Qt.CheckState.Unchecked)
-            with patch.object(resizer.resize_service, "process", side_effect=lambda tasks: captured.append(tasks)):
-                resizer.process_all()
-            self.assertEqual({Path(task["path"]).name for task in captured[-1]}, {first.name, loose.name})
-            resizer._batch_finished()
-
-    def test_rexresizer_processed_folder_requires_explicit_reprocessing(self):
-        resizer = self.window.pages.widget(2)
-        with TemporaryDirectory() as directory:
-            folder = Path(directory) / "processed"
-            folder.mkdir()
-            source = folder / "ready.png"
-            Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(source)
-            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
-                resizer.add_paths([str(folder)])
-            data = resizer.files[0]
-            data["width"] = "10"
-            output = resizer._output_for(data)
-            output.parent.mkdir()
-            Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(output)
-            resizer._refresh_folders()
-            folder_item = self._resizer_scope_item(resizer, ("folder", str(folder.resolve())))
-            self.assertEqual(folder_item.checkState(), Qt.CheckState.Unchecked)
-            self.assertEqual(resizer._eligible_all_files(), [])
-            folder_item.setCheckState(Qt.CheckState.Checked)
-            self.assertEqual(resizer._eligible_all_files(), [data])
-
-    def test_rexresizer_global_values_and_row_removal_are_scope_local(self):
-        resizer = self.window.pages.widget(2)
-        config = self._range_config()
-        config["stores"]["Другой"] = {"types": ["Новый тип"], "placements": ["Грудь"], "presets": {}}
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            first_folder = root / "first"
-            second_folder = root / "second"
-            first_folder.mkdir()
-            second_folder.mkdir()
-            first = first_folder / "first.png"
-            second = second_folder / "second.png"
-            for path in (first, second):
-                Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(path)
-            with patch("rex_workspace.app.load_resizer_config", return_value=config), patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
-                resizer.add_paths([str(first_folder), str(second_folder)])
-                first_item = self._resizer_scope_item(resizer, ("folder", str(first_folder.resolve())))
-                resizer.folder_list.setCurrentItem(first_item)
-                resizer.global_store.setCurrentText("Другой")
-                resizer.global_type.setCurrentText("Новый тип")
-            first_data = next(data for data in resizer.files if Path(data["path"]).name == first.name)
-            second_data = next(data for data in resizer.files if Path(data["path"]).name == second.name)
-            self.assertEqual((first_data["store"], first_data["type"]), ("Другой", "Новый тип"))
-            self.assertNotEqual(second_data["store"], "Другой")
-            resizer.remove_file(first_data)
-            self.assertTrue(first.exists())
-            self.assertNotIn(first_data, resizer.files)
-
-    def test_rexresizer_async_result_tracks_file_across_folder_switch(self):
-        resizer = self.window.pages.widget(2)
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            first_folder = root / "first"
-            second_folder = root / "second"
-            first_folder.mkdir()
-            second_folder.mkdir()
-            first = first_folder / "first.png"
-            second = second_folder / "second.png"
-            for path in (first, second):
-                Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(path)
-            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
-                resizer.add_paths([str(first_folder), str(second_folder)])
-            first_data = next(data for data in resizer.files if Path(data["path"]).name == first.name)
-            first_data["width"] = "10"
-            resizer.folder_list.setCurrentItem(self._resizer_scope_item(resizer, ("folder", str(first_folder.resolve()))))
-            with patch.object(resizer.resize_service, "process"):
-                resizer.process()
-            resizer.folder_list.setCurrentItem(self._resizer_scope_item(resizer, ("folder", str(second_folder.resolve()))))
-            with patch("rex_workspace.app.save_history"):
-                resizer._item_finished(0, True, "")
-            self.assertEqual(first_data["status"], "Готово")
-            self.assertEqual(resizer.table.item(0, 1).text(), second.name)
-            resizer._batch_finished()
-
-    def test_rexresizer_choice_columns_fit_longest_available_value(self):
-        resizer = self.window.pages.widget(2)
-        config = self._range_config()
-        store = "Никита озон"
-        image_type = "Особый тип принта с длинным названием"
-        placement = "Очень длинное расположение принта"
-        config["stores"][store] = {"types": [image_type], "placements": [placement], "presets": {}}
-        with TemporaryDirectory() as directory:
-            source = Path(directory) / "adaptive.png"
-            Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(source)
-            with patch("rex_workspace.app.load_resizer_config", return_value=config), patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
-                resizer.add_paths([str(source)])
-                resizer.files[0].update(store=store, type=image_type, placement=placement)
-                resizer._render()
-            resizer.show()
-            self.app.processEvents()
-            for column, value in ((3, store), (4, image_type), (5, placement)):
-                combo = resizer.table.cellWidget(0, column)
-                self.assertEqual(resizer.table.horizontalHeader().sectionResizeMode(column), QHeaderView.ResizeMode.ResizeToContents)
-                self.assertEqual(combo.currentText(), value)
-                self.assertGreaterEqual(combo.width(), combo.sizeHint().width())
-
-    def test_rexresizer_toolbar_wraps_groups_and_fits_action_text(self):
-        resizer = self.window.pages.widget(2)
-        self.window.pages.setCurrentIndex(2)
-        self.window.resize(*tokens.WINDOW_MINIMUM)
-        self.window.show()
-        self.app.processEvents()
-        actions = (resizer.process_action, resizer.process_all_action, resizer.continue_action)
-        leading_resizer_action = resizer.toolbar.leading.itemAt(0).widget()
-        leading_y = leading_resizer_action.mapTo(resizer.toolbar, leading_resizer_action.rect().center()).y()
-        trailing_y = actions[0].mapTo(resizer.toolbar, actions[0].rect().center()).y()
-        groups_width = resizer.toolbar.leading.sizeHint().width() + resizer.toolbar.trailing.sizeHint().width()
-        if resizer.toolbar.width() < groups_width + 2 * tokens.TOOLBAR_INSET + tokens.ACTION_GAP:
-            self.assertLess(leading_y, trailing_y)
-        else:
-            self.assertEqual(leading_y, trailing_y)
-        for action in actions:
-            self.assertGreaterEqual(action.height(), tokens.ACTION_HEIGHT)
-            self.assertGreaterEqual(action.width(), action.sizeHint().width())
-            self.assertTrue(resizer.toolbar.rect().contains(action.mapTo(resizer.toolbar, action.rect().bottomRight())))
-        self.assertEqual(resizer.process_all_action.property("uiRole"), "primary")
-        self.assertGreaterEqual(resizer.table.columnWidth(1), tokens.RESIZER_FILE_MINIMUM)
-        self.assertEqual(len({action.geometry().center().y() for action in actions}), 1)
-
-        self.window.resize(*tokens.WINDOW_DEFAULT)
-        self.app.processEvents()
-        self.assertEqual(
-            actions[0].mapTo(resizer.toolbar, actions[0].rect().center()).y(),
-            leading_resizer_action.mapTo(resizer.toolbar, leading_resizer_action.rect().center()).y(),
-        )
-
-    def test_rexresizer_rows_have_preview_and_setting_dropdowns(self):
-        resizer = self.window.pages.widget(2)
-        with TemporaryDirectory() as directory:
-            source = Path(directory) / "new-print [XL Спина].png"
-            Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(source)
-            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
-                resizer.add_paths([str(source)])
-            self.assertEqual(resizer.table.cellWidget(0, 0).objectName(), "thumbnailButton")
-            self.assertIsInstance(resizer.table.cellWidget(0, 3), QComboBox)
-            self.assertIsInstance(resizer.table.cellWidget(0, 4), QComboBox)
-            self.assertIsInstance(resizer.table.cellWidget(0, 5), QComboBox)
-            self.assertIsInstance(resizer.table.cellWidget(0, 2), QLineEdit)
-            self.assertIsInstance(resizer.table.cellWidget(0, 6), QLineEdit)
-            self.assertIsInstance(resizer.table.cellWidget(0, 7), QLineEdit)
-            self.assertEqual(resizer.table.cellWidget(0, 8).text(), "×")
-            resizer.show()
-            self.app.processEvents()
-            for column in (3, 4, 5):
-                combo = resizer.table.cellWidget(0, column)
-                self.assertTrue(combo.property("resizerMainCell"))
-                self.assertGreaterEqual(combo.width(), combo.sizeHint().width())
-            for column in (2, 6, 7):
-                self.assertTrue(resizer.table.cellWidget(0, column).property("resizerMainCell"))
-
-    def test_rexresizer_parameter_editors_have_uniform_six_pixel_gaps(self):
-        resizer = self.window.pages.widget(2)
-        self.window.pages.setCurrentIndex(2)
-        with TemporaryDirectory() as directory:
-            source = Path(directory) / "spacing.png"
-            Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(source)
-            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
-                resizer.add_paths([str(source)])
-            self.window.resize(1600, 800)
-            self.window.show()
-            self.app.processEvents()
-
-            image = resizer.table.viewport().grab().toImage()
-            editor_colours = {tokens.SURFACE_ALT.lower(), tokens.CONTROL_BORDER.lower()}
-
-            def painted_span(column):
-                editor = resizer.table.cellWidget(0, column)
-                geometry = editor.geometry()
-                y = geometry.center().y()
-                painted = [
-                    x for x in range(geometry.left(), geometry.right() + 1)
-                    if image.pixelColor(x, y).name() in editor_colours
-                ]
-                self.assertTrue(painted, f"Редактор столбца {column} не отрисован")
-                return min(painted), max(painted)
-
-            spans = [painted_span(column) for column in range(2, 8)]
-            gaps = [right_span[0] - left_span[1] - 1 for left_span, right_span in zip(spans, spans[1:])]
-            for gap in gaps:
-                self.assertAlmostEqual(gap, tokens.RESIZER_EDITOR_GAP, delta=1, msg=f"Неодинаковые отступы: {gaps}; границы: {spans}")
-
-    def test_rexresizer_parameter_change_keeps_existing_row_widgets(self):
-        resizer = self.window.pages.widget(2)
-        with TemporaryDirectory() as directory:
-            source = Path(directory) / "new-print [XL Спина].png"
-            Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(source)
-            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
-                resizer.add_paths([str(source)])
-            preview = resizer.table.cellWidget(0, 0)
-            placement = resizer.table.cellWidget(0, 5)
-            placement.setCurrentText("Грудь")
-            self.app.processEvents()
-            self.assertIs(resizer.table.cellWidget(0, 0), preview)
-            self.assertIs(resizer.table.cellWidget(0, 5), placement)
-            self.assertEqual(resizer.files[0]["placement"], "Грудь")
-
-    def test_rexresizer_parameter_switch_batches_table_repaint(self):
-        resizer = self.window.pages.widget(2)
-        with TemporaryDirectory() as directory:
-            source = Path(directory) / "switch.png"
-            Image.new("RGBA", (40, 30), (255, 0, 0, 255)).save(source)
-            with patch("rex_workspace.rexresizer_engine.history_entry", return_value=None):
-                resizer.add_paths([str(source)])
-            config = self._range_config()
-            resizer.files[0]["store"] = "Настя"
-            with patch("rex_workspace.app.load_resizer_config", return_value=config):
-                resizer._render()
-                placement = resizer.table.cellWidget(0, 5)
-                update_states = []
-                resize_columns = resizer._resize_choice_columns
-
-                def record_resize(current_config=None):
-                    update_states.append(resizer.table.updatesEnabled())
-                    resize_columns(current_config)
-
-                with patch.object(resizer, "_resize_choice_columns", side_effect=record_resize):
-                    changed_value = "" if placement.currentText() else "Грудь"
-                    resizer._combo_changed(0, "placement", changed_value)
-
-            self.assertEqual(update_states, [False])
-            self.assertTrue(resizer.table.updatesEnabled())
-
-    def test_rexresizer_preview_shows_all_database_information(self):
-        data = {"name": "ART.png", "path": "/missing.png", "base": "ART"}
-        rows = [{"size": "XL", "width": 28, "height": 36, "store": "Store", "type": "Обычные", "placement": "Грудь"}]
-        with patch("rex_workspace.app.print_sizes", return_value=rows):
-            dialog = ResizerPreviewDialog(data, self.window)
-            table = dialog.findChild(QTableWidget, "previewDatabaseTable")
-            self.assertIsNotNone(table)
-            self.assertEqual(table.columnCount(), 6)
-            self.assertEqual(table.item(0, 3).text(), "Store")
-            dialog.close()
-
-    def test_rexresizer_settings_hide_result_organization(self):
-        settings = self.window.pages.widget(6)
-        settings.tabs.setCurrentIndex(2)
-        rex_page = settings.tabs.currentWidget()
-        groups = [group.title() for group in rex_page.findChildren(QGroupBox)]
-        self.assertNotIn("Организация результатов", groups)
-        texts = [widget.text() for widget in rex_page.findChildren(QPushButton)]
-        self.assertIn("Диапазоны размеров", texts)
-        preset_tables = [table for table in rex_page.findChildren(QTableWidget) if table.columnCount() == 5]
-        self.assertTrue(preset_tables)
-        self.assertEqual(preset_tables[0].horizontalHeaderItem(3).text(), "Δ ширины")
-
-    def test_rexresizer_preset_target_can_be_range_or_custom_size(self):
-        config = self._range_config()
-        store = config["stores"]["Настя"]
-        store["range_presets"] = {"Обычные": {"Грудь": {"r2": [28, 36]}}}
-        store["presets"] = {"Обычные": {"Грудь": {"7XL особый": [31, 39]}}}
-        with (
-            patch("rex_workspace.app.load_resizer_config", return_value=config),
-            patch("rex_workspace.app.resizer_store_types", return_value=store["types"]),
-            patch("rex_workspace.app.resizer_store_placements", return_value=store["placements"]),
-            patch("rex_workspace.app.resizer_store_ranges", return_value=store["size_ranges"]),
-        ):
-            widget = RexResizerSettingsWidget(self.window)
-            self.assertEqual(widget.sizes.rowCount(), 2)
-            range_selector = widget.sizes.cellWidget(0, 0)
-            custom_selector = widget.sizes.cellWidget(1, 0)
-            self.assertIsInstance(range_selector, QComboBox)
-            self.assertTrue(range_selector.isEditable())
-            self.assertEqual(range_selector.currentText(), "XL-4XL")
-            self.assertEqual(custom_selector.currentText(), "7XL особый")
-            self.assertGreater(range_selector.count(), 3)
-            with (
-                patch("rex_workspace.app.save_range_presets") as save_ranges,
-                patch("rex_workspace.app.save_resizer_preset") as save_sizes,
-                patch("rex_workspace.app.QMessageBox.information"),
-            ):
-                widget.save_sizes()
-            save_ranges.assert_called_once_with("Настя", "Обычные", "Грудь", {"r2": [28.0, 36.0]})
-            save_sizes.assert_called_once_with("Настя", "Обычные", "Грудь", {"7XL особый": [31.0, 39.0]})
-            widget.close()
-
-    def test_rexresizer_unselected_ranges_are_not_inserted_or_applied(self):
-        config = self._range_config()
-        config["stores"]["Настя"]["range_presets"] = {}
-        config["stores"]["Настя"]["presets"] = {
-            "Обычные": {"Грудь": {size: [25, 33] for size in ("XS", "S", "M", "L")}}
-        }
-        deltas = range_deltas("Настя", "Обычные", "Грудь", config)
-        self.assertTrue(all(item["width"] is None and item["height"] is None for item in deltas))
-
-    def test_rexarticles_settings_keeps_original_sections(self):
         settings = self.window.pages.widget(6)
         settings.tabs.setCurrentIndex(1)
         rex_page = settings.tabs.currentWidget()
@@ -1245,60 +1007,6 @@ class WorkspaceSmokeTests(unittest.TestCase):
                 self.assertEqual(result.size, (300, 150))
                 self.assertEqual(result.mode, "RGBA")
                 self.assertAlmostEqual(result.info["dpi"][0], 300, delta=1)
-
-    def test_rexresizer_database_uses_article_sidebar_and_size_details(self):
-        size_rows = [{
-            "size": "XL", "width": 28, "height": 36,
-            "store": "Store with a long name", "type": "Надписи/аниме принты", "placement": "Большой принт на спине",
-        }]
-        with patch("rex_workspace.app.print_names", return_value=["ART-001", "ART-002"]), patch("rex_workspace.app.print_sizes", return_value=size_rows), patch("rex_workspace.app.print_preview", return_value=None):
-            dialog = PrintDatabaseDialog(self.window)
-            self.assertEqual(dialog.names.objectName(), "printArticleList")
-            self.assertEqual(dialog.sizes.objectName(), "printSizesTable")
-            self.assertEqual(dialog.sizes.columnCount(), 6)
-            self.assertTrue(dialog.sizes.alternatingRowColors())
-            self.assertFalse(dialog.sizes.showGrid())
-            self.assertTrue(all(dialog.sizes.horizontalHeader().sectionResizeMode(column) == QHeaderView.ResizeMode.Stretch for column in (0, 1, 2)))
-            self.assertTrue(all(dialog.sizes.horizontalHeader().sectionResizeMode(column) == QHeaderView.ResizeMode.ResizeToContents for column in (3, 4, 5)))
-            dialog.show()
-            self.app.processEvents()
-            self.assertGreaterEqual(dialog.sizes.horizontalHeader().length(), dialog.sizes.viewport().width())
-            self.assertEqual(dialog.names.count(), 2)
-            dialog.names.setCurrentRow(0)
-            self.app.processEvents()
-            self.assertEqual(dialog.names.item(0).text(), "ART-001")
-            self.assertEqual(dialog.title.text(), "ART-001")
-            self.assertEqual(dialog.sizes.item(0, 0).text(), "XL")
-            size_editor = dialog.sizes.cellWidget(0, 0).findChild(QLineEdit)
-            self.assertIsInstance(size_editor, QLineEdit)
-            self.assertEqual(size_editor.focusPolicy(), Qt.FocusPolicy.StrongFocus)
-            self.assertEqual(dialog.sizes.rowHeight(0), 36)
-            self.assertIsInstance(dialog.sizes.cellWidget(0, 3).findChild(QComboBox), QComboBox)
-            for column, value in ((3, size_rows[0]["store"]), (4, size_rows[0]["type"]), (5, size_rows[0]["placement"])):
-                container = dialog.sizes.cellWidget(0, column)
-                editor = container.findChild(QComboBox)
-                self.assertEqual(editor.currentText(), value)
-                self.assertGreaterEqual(editor.width(), editor.sizeHint().width())
-                self.assertGreater(editor.geometry().top(), 0)
-                self.assertLess(editor.geometry().bottom(), container.rect().bottom())
-            store_container = dialog.sizes.cellWidget(0, 3)
-            type_container = dialog.sizes.cellWidget(0, 4)
-            store_editor = store_container.findChild(QComboBox)
-            type_editor = type_container.findChild(QComboBox)
-            store_right = store_container.geometry().left() + store_editor.geometry().right()
-            type_left = type_container.geometry().left() + type_editor.geometry().left()
-            self.assertGreater(type_left - store_right - 1, 0)
-            self.assertLessEqual(type_left - store_right - 1, 6)
-            self.assertNotIn("Источник", [dialog.sizes.horizontalHeaderItem(index).text() for index in range(dialog.sizes.columnCount())])
-            self.assertEqual(dialog.preview.objectName(), "printDatabasePreview")
-            updated_row = {**size_rows[0], "width": 29, "reference_type": ""}
-            with patch("rex_workspace.app.update_print_size", return_value=updated_row) as update:
-                width = dialog.sizes.cellWidget(0, 1).findChild(QLineEdit)
-                width.setText("29")
-                width.editingFinished.emit()
-            update.assert_called_once()
-            self.assertEqual(dialog.rows[0]["width"], 29)
-            dialog.close()
 
     def test_rexresizer_preview_is_compact_and_replaces_same_store_article(self):
         with TemporaryDirectory() as directory:

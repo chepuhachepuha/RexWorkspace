@@ -10,9 +10,12 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtCore import QTimer
+from PySide6.QtTest import QTest
 
 from rex_workspace.articles.core.cancellation import CancellationToken, OperationCancelled
 from rex_workspace.articles.gui.main_window import (
+    ArticleCorrectionDialog,
     MainWindow,
     SearchWorker,
     _delivery_output_folder_name,
@@ -186,6 +189,26 @@ class ArticleCorrectionTests(unittest.TestCase):
 
     def tearDown(self):
         article_corrections.invalidate_cache()
+
+    def test_dialog_focuses_and_selects_article_on_each_open(self):
+        dialog = ArticleCorrectionDialog("DETECTED", "ART-123")
+        try:
+            for expected, replacement in (("ART-123", "NEW-456"), ("NEW-456", "OTHER")):
+                initial = {}
+
+                def type_article():
+                    initial["focused"] = dialog.article_input.hasFocus()
+                    initial["selection"] = dialog.article_input.selectedText()
+                    QTest.keyClicks(dialog.focusWidget(), replacement)
+                    dialog.accept()
+
+                QTimer.singleShot(20, type_article)
+                dialog.exec()
+                self.assertTrue(initial["focused"])
+                self.assertEqual(initial["selection"], expected)
+                self.assertEqual(dialog.factual_article(), replacement)
+        finally:
+            dialog.close()
 
     @staticmethod
     def _pdf_with_tables(tables):
@@ -631,7 +654,9 @@ class MatcherExtensionFilterTests(unittest.TestCase):
         decomposed = unicodedata.normalize("NFD", composed)
         with tempfile.TemporaryDirectory() as directory:
             database = str(Path(directory) / "indexes.sqlite3")
-            with patch.object(indexer_module, "_get_db_path", return_value=database):
+            with patch.object(indexer_module, "INDEX_DIR", directory), patch.object(
+                indexer_module, "_get_db_path", return_value=database
+            ):
                 with indexer_module._open_connection() as connection:
                     connection.execute(
                         """

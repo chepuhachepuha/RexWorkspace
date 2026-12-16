@@ -6,6 +6,10 @@ from PySide6.QtGui import QFont, QFontDatabase, QColor
 from rex_workspace.articles.core.text_normalization import normalize_article
 
 
+SEARCH_ERROR_STATUS = "Ошибка поиска"
+SEARCH_WARNING_STATUS = "Готово с предупреждением"
+
+
 class SupplyItem:
     """Базовый класс для элемента дерева."""
 
@@ -60,6 +64,10 @@ class SupplyDeliveryItem(SupplyItem):
         self.sizes = []
         self.locations = []
         self.output_folder = None
+        self.processing_path = "Финальная обработка"
+        self.trigu_number = ""
+        self.trigu_shop = ""
+        self.trigu_marketplace = ""
 
     def update_counts(self):
         self.article_count = self.child_count()
@@ -72,12 +80,16 @@ class SupplyDeliveryItem(SupplyItem):
         pdf_name = os.path.basename(self.pdf_path)
         store_info = f"{self.display_store_name} ({self.supply_type})"
         progress = f"{self.found_count}/{self.article_count}" if self.article_count > 0 else "0/0"
+        if self.status == SEARCH_ERROR_STATUS:
+            progress = f"{progress} · Ошибка"
+        elif self.status == SEARCH_WARNING_STATUS:
+            progress = f"{progress} · Внимание"
 
         return [
             pdf_name,       # Поставка / Артикул
             store_info,     # Магазин / Размер
             self.folder,    # Папка
-            "Финальная обработка",
+            self.processing_path,
             progress,       # Прогресс
             ""              # Действия
         ]
@@ -88,7 +100,7 @@ class SupplyArticleItem(SupplyItem):
 
     def __init__(
         self, article, size, location, status, parent, detected_article=None,
-        photo_url="",
+        photo_url="", category="",
     ):
         super().__init__(parent)
         self.article = article
@@ -98,6 +110,7 @@ class SupplyArticleItem(SupplyItem):
         self.status = status
         self.copied_file = None
         self.photo_url = str(photo_url or "").strip()
+        self.category = str(category or "").strip()
 
     def get_display_data(self):
         return [
@@ -164,12 +177,14 @@ class SupplyTreeModel(QAbstractItemModel):
         elif role == Qt.ItemDataRole.ForegroundRole:
             if column == 4:  # Колонка "Прогресс"
                 if isinstance(item, SupplyDeliveryItem):
-                    # Parent: красный если есть ненайденные
+                    if item.status == SEARCH_ERROR_STATUS:
+                        return QColor(t.DANGER)
+                    if item.status == SEARCH_WARNING_STATUS:
+                        return QColor(t.WARNING)
                     if item.article_count > 0 and item.found_count < item.article_count:
                         return QColor(self.COLOR_NOT_FOUND)
                 elif isinstance(item, SupplyArticleItem):
-                    # Child: красный если статус "Не найден"
-                    if item.status == "Не найден":
+                    if item.status == "Не найден" or item.status.startswith("Ошибка"):
                         return QColor(self.COLOR_NOT_FOUND)
 
         elif role == Qt.ItemDataRole.SizeHintRole:
@@ -179,6 +194,8 @@ class SupplyTreeModel(QAbstractItemModel):
             if isinstance(item, (SupplyDeliveryItem, SupplyArticleItem)):
                 if column == 5:
                     return "Действия строки. Нажмите Shift+F10."
+                if column == 4 and isinstance(item, SupplyDeliveryItem):
+                    return f"{item.found_count}/{item.article_count}. {item.status}"
                 return item.get_display_data()[column].strip()
 
         elif role == Qt.ItemDataRole.TextAlignmentRole:
@@ -255,7 +272,7 @@ class SupplyTreeModel(QAbstractItemModel):
 
     def add_articles(
         self, delivery_item, articles, sizes, locations, article_transform=None,
-        photo_urls=None,
+        photo_urls=None, categories=None,
     ):
         """Добавляет артикулы к поставке."""
         delivery_index = self.createIndex(delivery_item.row(), 0, delivery_item)
@@ -267,13 +284,15 @@ class SupplyTreeModel(QAbstractItemModel):
         factual_articles = []
         photo_urls = list(photo_urls or [])[:count]
         photo_urls.extend([""] * (count - len(photo_urls)))
-        for article, size, location, photo_url in zip(
-            articles, sizes, locations, photo_urls,
+        categories = list(categories or [])[:count]
+        categories.extend([""] * (count - len(categories)))
+        for article, size, location, photo_url, category in zip(
+            articles, sizes, locations, photo_urls, categories,
         ):
             factual_article = article_transform(article) if article_transform else article
             article_item = SupplyArticleItem(
                 factual_article, size, location, "Ожидание", delivery_item,
-                detected_article=article, photo_url=photo_url,
+                detected_article=article, photo_url=photo_url, category=category,
             )
             delivery_item.append_child(article_item)
             factual_articles.append(factual_article)

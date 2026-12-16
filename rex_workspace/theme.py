@@ -4,10 +4,10 @@ from functools import lru_cache
 from math import ceil
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFontDatabase, QIcon, QPalette, QTextOption
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QBoxLayout, QDialog, QDialogButtonBox, QHBoxLayout, QProxyStyle, QPushButton, QScrollArea, QSizePolicy, QStyle, QTextEdit, QWidget
+from PySide6.QtWidgets import QApplication, QBoxLayout, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QProxyStyle, QPushButton, QScrollArea, QSizePolicy, QStyle, QTextEdit, QWidget
 
 from . import design_tokens as t
 
@@ -53,6 +53,20 @@ def equip_icon(button, asset, name, *, icon_only=False):
         button.setToolTip(name)
     button.setAccessibleName(name)
     return button
+
+
+def add_subpage_header(layout, title, on_back):
+    header = QHBoxLayout()
+    header.setSpacing(t.ITEM_GAP)
+    back = equip_icon(QPushButton("Назад"), "chevron-left", "Назад")
+    set_ui(back, role="ghost")
+    back.clicked.connect(on_back)
+    header.addWidget(back)
+    heading = QLabel(title)
+    heading.setObjectName("pageTitle")
+    header.addWidget(heading, 1)
+    layout.addLayout(header)
+    return back
 
 
 @lru_cache
@@ -165,6 +179,33 @@ class ActionBar(QWidget):
         super().resizeEvent(event)
 
 
+class KeyboardFocusFill(QObject):
+    """Mark focus reached via traversal without changing mouse focus styling."""
+
+    def eventFilter(self, widget, event):
+        event_type = event.type()
+        if event_type == QEvent.Type.MouseButtonPress:
+            self._set_fill(QApplication.focusWidget(), False)
+        elif event_type == QEvent.Type.FocusOut:
+            self._set_fill(widget, False)
+        elif event_type == QEvent.Type.FocusIn and event.reason() in (
+            Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason,
+            Qt.FocusReason.ShortcutFocusReason,
+        ):
+            self._set_fill(widget, True)
+        return False
+
+    @staticmethod
+    def _set_fill(widget, visible):
+        if not isinstance(widget, QWidget) or bool(widget.property("keyboardFocus")) == visible:
+            return
+        widget.setProperty("keyboardFocus", visible)
+        style = widget.style()
+        style.unpolish(widget)
+        style.polish(widget)
+        widget.update()
+
+
 class WorkspaceStyle(QProxyStyle):
     """Qt defaults for layouts and standard dialog actions."""
 
@@ -207,9 +248,10 @@ def apply_theme(app):
         base_style = app.style().objectName()
         app.setStyle(WorkspaceStyle(base_style))
         app.setProperty("workspaceStyle", True)
+        app.installEventFilter(KeyboardFocusFill(app))
     palette = app.palette()
     for role, color in {
-        "Window": t.WINDOW, "Base": t.WINDOW, "AlternateBase": t.SURFACE,
+        "Window": t.WINDOW, "Base": t.INSET_SURFACE, "AlternateBase": t.SURFACE,
         "Button": t.SURFACE_ALT, "WindowText": t.TEXT, "Text": t.TEXT,
         "ButtonText": t.TEXT, "Highlight": t.SELECTED, "HighlightedText": t.TEXT,
         "PlaceholderText": t.MUTED, "ToolTipBase": t.SURFACE_ALT,
@@ -264,7 +306,7 @@ def _stylesheet():
     }}
     QFrame#routeStageBlock, QFrame#softPanel {{ background: {t.SURFACE_ALT}; }}
     QGroupBox {{
-        border: {b}px solid {t.DIVIDER}; border-radius: {panel}px;
+        background: {t.SURFACE}; border: {b}px solid transparent; border-radius: {panel}px;
         margin-top: {t.PANEL_INSET}px; padding-top: {t.ITEM_GAP}px; font-weight: {t.WEIGHT_STRONG};
     }}
     QGroupBox::title {{ subcontrol-origin: margin; left: {t.PANEL_INSET}px; padding: 0 {t.LABEL_GAP}px; }}
@@ -275,14 +317,13 @@ def _stylesheet():
     }}
     QPushButton, QToolButton {{ min-width: {t.ACTION_MIN_WIDTH - 2 * (x + b)}px; }}
     QPushButton[sidebarItem="true"] {{ text-align: left; }}
-    QPushButton[sidebarItem="true"][selected="true"] {{ background: {t.SELECTED}; border-bottom-color: {t.ACCENT}; }}
+    QPushButton[sidebarItem="true"][selected="true"] {{ background: {t.SELECTED}; }}
     QPushButton:hover, QToolButton:hover {{ background: {t.HOVER}; }}
     QPushButton:pressed, QToolButton:pressed {{ background: {t.PRESSED}; }}
     QPushButton:checked, QToolButton:checked {{ background: {t.SELECTED}; }}
     QAbstractButton[uiRole="primary"] {{ background: {t.ACCENT}; color: {t.ON_ACCENT}; }}
     QAbstractButton[uiRole="primary"]:hover {{ background: {t.ACCENT_HOVER}; }}
     QAbstractButton[uiRole="primary"]:pressed {{ background: {t.ACCENT_ACTIVE}; }}
-    QAbstractButton[uiRole="secondary"] {{ border-color: {t.DIVIDER}; }}
     QAbstractButton[uiRole="tertiary"], QAbstractButton[uiRole="ghost"],
     QPushButton#navButton, QPushButton[uiRole="icon"] {{ background: transparent; }}
     QAbstractButton[uiRole="tertiary"] {{ color: {t.ACCENT}; }}
@@ -303,7 +344,7 @@ def _stylesheet():
         min-width: {t.DENSE_TARGET - 2 * b}px; min-height: {t.DENSE_TARGET - 2 * b}px; padding: 0;
     }}
     QPushButton[uiRole="icon"]:checked {{ background: {t.SELECTED}; }}
-    QPushButton#navButton:checked {{ background: {t.SELECTED}; border-color: {t.ACCENT}; }}
+    QPushButton#navButton:checked {{ background: {t.SELECTED}; }}
     QPushButton#deliveryQueueRow, QPushButton#supplyCard, QPushButton#subtypeHeader, QPushButton#storeHeader {{
         min-width: 0; text-align: left;
     }}
@@ -312,14 +353,14 @@ def _stylesheet():
         color: {t.DISABLED_TEXT}; background: {t.SURFACE}; border-color: transparent;
     }}
     QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateTimeEdit, QTextEdit, QPlainTextEdit {{
-        background: {t.WINDOW}; color: {t.TEXT}; border: {f}px solid {t.CONTROL_BORDER};
+        background: {t.SURFACE_ALT}; color: {t.TEXT}; border: {f}px solid transparent;
         border-radius: {control}px; padding: {field_padding}px {t.ITEM_GAP}px;
         min-height: {field_content}px; selection-background-color: {t.SELECTED}; selection-color: {t.TEXT};
     }}
     QComboBox QLineEdit {{ border: 0; padding: 0; background: transparent; }}
     QTextEdit[uiRole="wrappedText"] {{ padding: 0; min-height: 0; background: transparent; border-color: transparent; }}
     QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
-    QDateTimeEdit:disabled, QTextEdit:disabled, QPlainTextEdit:disabled {{ color: {t.DISABLED_TEXT}; border-color: {t.DIVIDER}; }}
+    QDateTimeEdit:disabled, QTextEdit:disabled, QPlainTextEdit:disabled {{ color: {t.DISABLED_TEXT}; background: {t.SURFACE}; }}
     QComboBox {{ padding-right: {t.LARGE_GAP}px; }}
     QComboBox::drop-down {{ border: 0; width: {t.LARGE_GAP}px; }}
     QComboBox::down-arrow {{ image: url("{ASSETS / 'tree-chevron-down.svg'}"); width: {t.ICON_SIZE}px; height: {t.ICON_SIZE}px; }}
@@ -345,40 +386,41 @@ def _stylesheet():
     QCheckBox:disabled, QRadioButton:disabled {{ color: {t.DISABLED_TEXT}; }}
     QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; border: 0; }}
     QScrollArea#routeDestinationBlocks {{
-        background: {t.WINDOW}; border: {b}px solid {t.DIVIDER}; border-radius: {control}px;
+        background: {t.INSET_SURFACE}; border: {b}px solid transparent; border-radius: {control}px;
     }}
     QAbstractItemView {{
-        background: {t.WINDOW}; alternate-background-color: {t.SURFACE}; color: {t.TEXT};
-        border: {f}px solid {t.DIVIDER}; border-radius: {control}px;
-        selection-background-color: {t.SELECTED}; selection-color: {t.TEXT}; gridline-color: {t.DIVIDER};
+        background: {t.INSET_SURFACE}; alternate-background-color: {t.SURFACE}; color: {t.TEXT};
+        border: {f}px solid transparent; border-radius: {control}px;
+        selection-background-color: {t.SELECTED}; selection-color: {t.TEXT};
     }}
+    QTableView {{ qproperty-showGrid: false; qproperty-alternatingRowColors: true; }}
     QAbstractItemView::item {{ padding: {t.LABEL_GAP}px {t.ITEM_GAP}px; min-height: {t.ROW_HEIGHT - 2 * t.LABEL_GAP}px; }}
     QAbstractItemView::item:selected {{ background: {t.SELECTED}; color: {t.TEXT}; }}
     QAbstractItemView::item:hover:!selected {{ background: {t.HOVER}; }}
     QHeaderView {{ background: {t.WINDOW}; }}
     QHeaderView::section {{
-        background: {t.SURFACE}; color: {t.MUTED}; border: 0;
-        border-bottom: {b}px solid {t.DIVIDER}; padding: {t.LABEL_GAP}px {t.ITEM_GAP}px;
+        background: {t.SURFACE_ALT}; color: {t.MUTED}; border: 0;
+        border-bottom: {b}px solid transparent; padding: {t.LABEL_GAP}px {t.ITEM_GAP}px;
         font-weight: {t.WEIGHT_STRONG}; min-height: {t.ROW_HEIGHT - 2 * t.LABEL_GAP}px;
     }}
     QTabBar {{ background: {t.WINDOW}; }}
     QTabWidget::tab-bar {{ alignment: left; }}
-    QTabWidget::pane {{ border: {b}px solid {t.DIVIDER}; border-radius: {panel}px; background: {t.SURFACE}; }}
+    QTabWidget::pane {{ border: {b}px solid transparent; border-radius: {panel}px; background: {t.SURFACE}; }}
     QTabBar::tab {{
         background: {t.WINDOW}; color: {t.MUTED}; border: {f}px solid transparent;
         border-radius: {control}px; padding: {y}px {x}px; margin-right: {t.LABEL_GAP}px;
         min-height: {t.ACTION_HEIGHT - 2 * (y + f)}px;
     }}
-    QTabBar::tab:selected {{ background: {t.SELECTED}; color: {t.TEXT}; border-bottom-color: {t.ACCENT}; }}
+    QTabBar::tab:selected {{ background: {t.SELECTED}; color: {t.TEXT}; }}
     QTabBar::tab:hover:!selected {{ background: {t.HOVER}; color: {t.TEXT}; }}
     QTabBar::tab:disabled {{ color: {t.DISABLED_TEXT}; }}
-    QMenu, QToolTip {{ background: {t.SURFACE_ALT}; color: {t.TEXT}; border: {b}px solid {t.CONTROL_BORDER}; padding: {t.LABEL_GAP}px; }}
+    QMenu, QToolTip {{ background: {t.SURFACE_ALT}; color: {t.TEXT}; border: {b}px solid transparent; padding: {t.LABEL_GAP}px; }}
     QMenu::item {{ padding: {t.LABEL_GAP}px {t.PANEL_INSET}px; min-height: {t.ROW_HEIGHT - 2 * t.LABEL_GAP}px; }}
     QMenu::item:selected {{ background: {t.SELECTED}; color: {t.TEXT}; }}
     QMenu::item:disabled {{ color: {t.DISABLED_TEXT}; }}
     QMenu::separator {{ background: {t.DIVIDER}; height: {b}px; margin: {t.LABEL_GAP}px; }}
     QProgressBar {{
-        background: {t.SURFACE_ALT}; color: {t.ON_ACCENT}; border: {b}px solid {t.DIVIDER};
+        background: {t.SURFACE_ALT}; color: {t.ON_ACCENT}; border: {b}px solid transparent;
         border-radius: {small}px; min-height: {t.PROGRESS_HEIGHT}px; text-align: center;
     }}
     QProgressBar::chunk {{ background: {t.ACCENT}; border-radius: {small}px; }}
@@ -387,7 +429,7 @@ def _stylesheet():
     QScrollBar:vertical {{ width: {t.PANEL_INSET}px; }}
     QScrollBar:horizontal {{ height: {t.PANEL_INSET}px; }}
     QScrollBar {{ background: {t.WINDOW}; }}
-    QScrollBar::handle {{ background: {t.CONTROL_BORDER}; border-radius: {control}px; min-width: {t.ROW_HEIGHT}px; min-height: {t.ROW_HEIGHT}px; }}
+    QScrollBar::handle {{ background: {t.CONTROL_MARK}; border-radius: {control}px; min-width: {t.ROW_HEIGHT}px; min-height: {t.ROW_HEIGHT}px; }}
     QScrollBar::handle:hover {{ background: {t.MUTED}; }}
     QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
     QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
@@ -395,7 +437,7 @@ def _stylesheet():
     QToolBar {{ border: 0; spacing: {t.ACTION_GAP}px; background: {t.WINDOW}; }}
     QLabel#imagePreview, QLabel#mugLayoutPreview, QLabel#mugLayoutTile,
     QWidget#mugLayoutTiles, QLabel#printDatabasePreview, QLabel#mugLayoutHoverPreview {{
-        background: {t.WINDOW}; color: {t.MUTED}; border: {b}px solid {t.DIVIDER}; border-radius: {panel}px;
+        background: {t.INSET_SURFACE}; color: {t.MUTED}; border: {b}px solid transparent; border-radius: {panel}px;
     }}
     QLabel#mugLayoutTile:hover {{ background: {t.HOVER}; }}
     QLabel#mugLayoutTile[active="true"] {{ background: {t.SELECTED}; }}
@@ -407,7 +449,7 @@ def _stylesheet():
     QSplitter#resizerBodySplitter::handle {{ width: {t.RESIZER_SPLITTER_HANDLE}px; background: transparent; }}
     QSplitter#resizerBodySplitter::handle:hover {{ background: {t.DIVIDER}; border-radius: {small}px; }}
     QComboBox#resizerCellCombo, QComboBox#resizerPresetTarget, QLineEdit#resizerCellInput {{
-        background: {t.SURFACE_ALT}; border: {b}px solid {t.CONTROL_BORDER}; border-radius: {control}px;
+        background: {t.SURFACE_ALT}; border: {b}px solid transparent; border-radius: {control}px;
         min-height: {t.DENSE_TARGET - 2 * b}px; max-height: {t.DENSE_TARGET - 2 * b}px; padding: 0 {t.ITEM_GAP}px;
     }}
     QComboBox#resizerCellCombo, QComboBox#resizerPresetTarget {{ padding-right: {t.PAGE_INSET}px; }}
@@ -428,7 +470,24 @@ def _stylesheet():
             ("danger", t.DANGER, t.DANGER_SURFACE), ("info", t.INFO, t.INFO_SURFACE),
         )
     )
-    return standard + dense + tones
+    keyboard = f"""
+    QLineEdit[keyboardFocus="true"], QTextEdit[keyboardFocus="true"], QPlainTextEdit[keyboardFocus="true"],
+    QTextEdit[uiRole="wrappedText"][keyboardFocus="true"], QComboBox[keyboardFocus="true"],
+    QComboBox#resizerCellCombo[keyboardFocus="true"], QComboBox#resizerPresetTarget[keyboardFocus="true"],
+    QLineEdit#resizerCellInput[keyboardFocus="true"], QAbstractSpinBox[keyboardFocus="true"],
+    QCheckBox[keyboardFocus="true"], QRadioButton[keyboardFocus="true"],
+    QPushButton[keyboardFocus="true"], QToolButton[keyboardFocus="true"],
+    QAbstractButton[uiRole][keyboardFocus="true"], QPushButton[uiRole="icon"][keyboardFocus="true"],
+    QPushButton[sidebarItem="true"][selected="true"][keyboardFocus="true"],
+    QPushButton#navButton[keyboardFocus="true"], QPushButton#navButton[keyboardFocus="true"]:checked,
+    QTabBar[keyboardFocus="true"]::tab:selected {{
+        background: {t.KEYBOARD_FOCUS};
+    }}
+    QAbstractButton[uiRole="primary"][keyboardFocus="true"] {{ background: {t.ACCENT_HOVER}; }}
+    QAbstractItemView[keyboardFocus="true"] {{ background: {t.SURFACE_ALT}; }}
+    QAbstractItemView[keyboardFocus="true"]::item:focus {{ background: {t.KEYBOARD_FOCUS}; }}
+    """
+    return standard + dense + tones + keyboard
 
 
 APP_STYLE = _stylesheet()

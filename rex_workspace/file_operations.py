@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import errno
 import filecmp
 import hashlib
+import os
 import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from .workflow import PlannedAction, WorkflowRepository
+from .articles.core.logger import operation
 
 
 class RouteConflictError(RuntimeError):
@@ -53,45 +57,53 @@ class LocalRouteExecutor:
         return digest.hexdigest()
 
     def execute(self, job_id: str, operations) -> list[OperationResult]:
-        values = [
-            (Path(source), action, self.destination_directory(action))
-            for source, action in operations
-        ]
-        move_sources = [str(source.resolve()) for source, action, _directory in values if action.action == "Переместить"]
-        if len(move_sources) != len(set(move_sources)):
-            raise ValueError("Для одного источника допускается только одно перемещение")
-        ordered = sorted(values, key=lambda item: item[1].action == "Переместить")
-        results = []
-        for source, action, directory in ordered:
-            destination = directory if source.is_dir() else directory / source.name
-            operation_key = self._operation_key(job_id, source, destination, action)
-            previous = self.repository.operation(operation_key)
-            if previous and previous["status"] == "completed":
-                saved_destination = Path(previous["destination_path"])
-                expected = str(previous.get("result_signature", ""))
-                if saved_destination.exists() and expected and self._signature(saved_destination) == expected:
-                    results.append(OperationResult(action.action, str(source), str(saved_destination)))
-                    continue
-                raise RouteConflictError(f"Журналированное назначение изменено или отсутствует: {saved_destination}")
-            try:
-                self._execute_one(source, destination, action.action)
-            except Exception as error:
+        with operation("FILES", "Копирование или перемещение результатов", job_id=job_id) as diagnostic:
+            values = [
+                (Path(source), action, self.destination_directory(action))
+                for source, action in operations
+            ]
+            move_sources = [str(source.resolve()) for source, action, _directory in values if action.action == "Переместить"]
+            if len(move_sources) != len(set(move_sources)):
+                raise ValueError("Для одного источника допускается только одно перемещение")
+            ordered = sorted(values, key=lambda item: item[1].action == "Переместить")
+            diagnostic.update(operations=len(ordered), moves=len(move_sources), copies=len(ordered) - len(move_sources))
+            reused = 0
+            results = []
+            for source, action, directory in ordered:
+                destination = directory if source.is_dir() else directory / source.name
+                operation_key = self._operation_key(job_id, source, destination, action)
+                previous = self.repository.operation(operation_key)
+                if previous and previous["status"] == "completed":
+                    saved_destination = Path(previous["destination_path"])
+                    expected = str(previous.get("result_signature", ""))
+                    same_source = source.exists() and expected and self._signature(source) == expected
+                    if (saved_destination.exists() and expected and self._signature(saved_destination) == expected
+                            and (same_source or action.action == "Переместить")):
+                        results.append(OperationResult(action.action, str(source), str(saved_destination)))
+                        reused += 1
+                        continue
+                    if saved_destination.exists() or not same_source or action.action != "Копировать":
+                        raise RouteConflictError(f"Источник или ранее сохранённое назначение изменились: {saved_destination}")
+                try:
+                    self._execute_one(source, destination, action.action)
+                except Exception as error:
+                    self.repository.save_operation(
+                        operation_key, job_id, str(source), str(destination), action.action, "error", str(error)
+                    )
+                    raise
                 self.repository.save_operation(
-                    operation_key, job_id, str(source), str(destination), action.action, "error", str(error)
+                    operation_key, job_id, str(source), str(destination), action.action, "completed",
+                    result_signature=self._signature(destination),
                 )
-                raise
-            self.repository.save_operation(
-                operation_key, job_id, str(source), str(destination), action.action, "completed",
-                result_signature=self._signature(destination),
-            )
-            results.append(OperationResult(action.action, str(source), str(destination)))
-        return results
+                results.append(OperationResult(action.action, str(source), str(destination)))
+            diagnostic["reused"] = reused
+            return results
 
     @staticmethod
     def _execute_one(source: Path, destination: Path, action: str) -> None:
         if not source.exists():
             raise FileNotFoundError(source)
-        if destination.exists():
+        if destination.exists() or destination.is_symlink():
             if source.is_file() and destination.is_file() and filecmp.cmp(source, destination, shallow=False):
                 if action == "Переместить":
                     source.unlink()
@@ -100,7 +112,25 @@ class LocalRouteExecutor:
         destination.parent.mkdir(parents=True, exist_ok=True)
         if action == "Переместить":
             shutil.move(str(source), str(destination))
-        elif source.is_dir():
-            shutil.copytree(source, destination)
         else:
-            shutil.copy2(source, destination)
+            LocalRouteExecutor._copy(source, destination)
+
+    @staticmethod
+    def _copy(source: Path, destination: Path) -> None:
+        with tempfile.TemporaryDirectory(prefix=".rex-copy-", dir=destination.parent) as directory:
+            staged = Path(directory) / destination.name
+            if source.is_dir():
+                shutil.copytree(source, staged)
+            else:
+                shutil.copy2(source, staged)
+                try:
+                    os.link(staged, destination)
+                    return
+                except FileExistsError as error:
+                    raise RouteConflictError(f"Назначение уже существует: {destination}") from error
+                except OSError as error:
+                    if error.errno not in {errno.EPERM, errno.ENOTSUP, errno.ENOSYS}:
+                        raise
+            if destination.exists() or destination.is_symlink():
+                raise RouteConflictError(f"Назначение уже существует: {destination}")
+            staged.rename(destination)

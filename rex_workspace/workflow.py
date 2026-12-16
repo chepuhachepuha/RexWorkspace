@@ -11,7 +11,9 @@ from enum import Enum
 from pathlib import Path
 
 
-APP_DIR = Path.home() / "Library" / "Application Support" / "Rex Workspace"
+from .app_paths import APP_DIR
+
+
 DATABASE_FILE = APP_DIR / "workflow.db"
 
 
@@ -21,6 +23,8 @@ class WorkflowStage(str, Enum):
     MUG_LAYOUT_REVIEW = "mug_layout_review"
     RESIZER_REVIEW = "resizer_review"
     MANUAL_WAIT = "manual_wait"
+    MANUAL_SEND = "manual_send"
+    ROUTING = "routing"
     FINAL_REVIEW = "final_review"
     COMPLETED = "completed"
     ERROR = "error"
@@ -65,6 +69,29 @@ class WorkflowArtifact:
 
 
 @dataclass
+class DirectionRun:
+    key: str
+    name: str
+    categories: list[str]
+    position_count: int
+    stages: list[str]
+    root: str
+    final_path: str
+    manual_inbox: str = ""
+    manual_outbox: str = ""
+    stage_index: int = 0
+    files: list[str] = field(default_factory=list)
+    tool_outputs: dict[str, str] = field(default_factory=dict)
+    error: str = ""
+    file_categories: dict[str, str] = field(default_factory=dict)
+    file_photos: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def stage(self) -> WorkflowStage:
+        return WorkflowStage(self.stages[self.stage_index]) if self.stage_index < len(self.stages) else WorkflowStage.COMPLETED
+
+
+@dataclass
 class WorkflowJob:
     job_id: str
     source_path: str
@@ -81,6 +108,8 @@ class WorkflowJob:
     artifacts: list[WorkflowArtifact] = field(default_factory=list)
     search_results: list[dict] = field(default_factory=list)
     articles_state: dict = field(default_factory=dict)
+    direction_runs: list[DirectionRun] = field(default_factory=list)
+    destination_folder_name: str = ""
     print_folder: str = ""
     resize_folder: str = ""
     mug_layout_folder: str = ""
@@ -138,6 +167,7 @@ class WorkflowJob:
             data["stage"] = WorkflowStage(legacy_stage)
         data["articles"] = tuple(tuple(item) for item in data.get("articles", ()))
         data["artifacts"] = [WorkflowArtifact(**item) for item in data.get("artifacts", ())]
+        data["direction_runs"] = [DirectionRun(**item) for item in data.get("direction_runs", ())]
         return cls(**data)
 
 
@@ -169,6 +199,7 @@ class WorkflowRepository:
                 )"""
             )
             columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_operations)")}
+            connection.execute("CREATE TABLE IF NOT EXISTS folder_word_corrections (word TEXT PRIMARY KEY, spelling TEXT NOT NULL)")
             if "result_signature" not in columns:
                 connection.execute(
                     "ALTER TABLE workflow_operations ADD COLUMN result_signature TEXT NOT NULL DEFAULT ''"
@@ -179,10 +210,20 @@ class WorkflowRepository:
         connection.row_factory = sqlite3.Row
         return connection
 
-    def save_job(self, job: WorkflowJob) -> None:
+    def folder_word_corrections(self) -> dict[str, str]:
+        with self._connect() as connection:
+            return dict(connection.execute("SELECT word, spelling FROM folder_word_corrections"))
+
+    def save_job(self, job: WorkflowJob, *, word_corrections: dict[str, str] | None = None) -> None:
         job.updated_at = datetime.now(timezone.utc).isoformat()
         payload = json.dumps(job.to_dict(), ensure_ascii=False)
         with self._connect() as connection:
+            if word_corrections:
+                connection.executemany(
+                    "INSERT INTO folder_word_corrections VALUES (?, ?) "
+                    "ON CONFLICT(word) DO UPDATE SET spelling=excluded.spelling",
+                    word_corrections.items(),
+                )
             connection.execute(
                 """INSERT INTO workflow_jobs(job_id, stage, created_at, updated_at, payload)
                    VALUES(?,?,?,?,?)
@@ -216,6 +257,13 @@ class WorkflowRepository:
 
     def active_jobs(self) -> list[WorkflowJob]:
         return self.jobs(*[stage for stage in WorkflowStage if stage != WorkflowStage.COMPLETED])
+
+    def print_source_folders(self) -> set[Path]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT DISTINCT json_extract(payload, '$.print_folder') FROM workflow_jobs"
+            )
+            return {Path(row[0]).resolve() for row in rows if row[0]}
 
     def completed_jobs(self) -> list[WorkflowJob]:
         return [

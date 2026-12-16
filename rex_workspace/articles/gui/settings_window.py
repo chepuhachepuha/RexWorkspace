@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QFileDialog, QMessageBox, QGroupBox,
     QInputDialog, QSplitter, QTextEdit, QApplication, QProgressBar, QComboBox,
     QTabWidget, QTimeEdit, QTableWidget, QTableWidgetItem, QDialogButtonBox,
-    QHeaderView, QListWidget
+    QHeaderView, QListWidget, QListWidgetItem
 )
 from PySide6.QtCore import Qt, QTime, QTimer, QObject, QRunnable, QThreadPool, Signal, Slot
 
@@ -36,7 +36,8 @@ from rex_workspace.articles.indexer import (
 )
 from rex_workspace.articles.core.trigu_api import (
     TriguApiError, TriguClient, load_api_key, load_category_order,
-    load_marketplace_order, save_api_key, save_trigu_preferences
+    load_marketplace_order, save_api_key, save_trigu_preferences,
+    load_excluded_shops, load_known_shops, save_excluded_shops
 )
 from rex_workspace.articles.core.trigu_product_images import (
     load_product_image_preferences, save_product_image_preferences,
@@ -661,10 +662,7 @@ class SettingsWindow(QDialog):
         self.stores_scroll_area.setWidget(self.stores_container)
         left_layout.addWidget(self.stores_scroll_area, stretch=1)
 
-        separator = QFrame()
-        separator.setFrameShape(QFrame.HLine)
-        separator.setFrameShadow(QFrame.Sunken)
-        left_layout.addWidget(separator)
+        left_layout.addSpacing(t.LABEL_GAP)
 
         self.update_all_indexes_button = QPushButton("Обновить все индексы")
         set_ui(self.update_all_indexes_button, role="secondary")
@@ -761,7 +759,8 @@ class SettingsWindow(QDialog):
         self.tabs.addTab(stores_tab, "Магазины")
         self.tabs.addTab(scroll_content(self._create_ozon_sizes_tab()), "Словарь размеров Ozon")
         self.tabs.addTab(scroll_content(self._create_personalization_tab()), "Персонализация")
-        self.tabs.addTab(scroll_content(self._create_api_tab()), "API")
+        self.api_tab = scroll_content(self._create_api_tab())
+        self.tabs.addTab(self.api_tab, "API")
 
         self.refresh_store_buttons()
 
@@ -1270,6 +1269,22 @@ class SettingsWindow(QDialog):
         self.trigu_status = QLabel("Ключ сохранён" if load_api_key() else "Не подключено")
         layout.addWidget(self.trigu_status)
 
+        excluded_group = QGroupBox("Исключённые магазины")
+        excluded_group.setProperty("settingsCard", True)
+        excluded_layout = QVBoxLayout(excluded_group)
+        excluded_layout.setContentsMargins(t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET)
+        excluded_layout.setSpacing(t.ITEM_GAP)
+        excluded_hint = QLabel("Отметьте магазины, поставки которых нужно скрыть в окне «Загрузить». Список пополняется после загрузки Trigu.")
+        excluded_hint.setWordWrap(True)
+        excluded_layout.addWidget(excluded_hint)
+        self.trigu_excluded_shops = QListWidget()
+        self.trigu_excluded_shops.setMinimumHeight(t.ROW_HEIGHT * 3)
+        self.trigu_excluded_shops.setMaximumHeight(t.ROW_HEIGHT * 5)
+        excluded_layout.addWidget(self.trigu_excluded_shops)
+        self._refresh_excluded_shops()
+        self.trigu_excluded_shops.itemChanged.connect(self._save_excluded_shops)
+        layout.addWidget(excluded_group)
+
         images_group = QGroupBox("Фото товаров Trigu")
         images_group.setProperty("settingsCard", True)
         images_layout = QVBoxLayout(images_group)
@@ -1402,7 +1417,7 @@ class SettingsWindow(QDialog):
         )
 
     def _update_trigu_image_stores_button(self):
-        count = len(self.trigu_image_stores.intersection(self.stores))
+        count = len(self.trigu_image_stores.intersection(load_stores()))
         self.trigu_image_stores_button.setText(
             "Выбрать магазины…" if not count else f"Выбрать магазины… ({count})"
         )
@@ -1422,13 +1437,48 @@ class SettingsWindow(QDialog):
         self._update_trigu_image_stores_button()
 
     def _edit_trigu_image_stores(self):
+        display_names = self._load_app_config().get("store_display_names", {}) or {}
         dialog = TriguProductImageStoresDialog(
-            self.stores, self._display_store_name, self.trigu_image_stores, self,
+            load_stores(), lambda name: str(display_names.get(name, "")).strip() or name,
+            self.trigu_image_stores, self.api_tab,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         self.trigu_image_stores = dialog.selected_store_names()
         self._save_trigu_image_preferences()
+
+    def _refresh_excluded_shops(self):
+        excluded = load_excluded_shops()
+        shops = load_known_shops() | excluded
+        self.trigu_excluded_shops.blockSignals(True)
+        self.trigu_excluded_shops.clear()
+        for shop in sorted(shops, key=str.casefold):
+            item = QListWidgetItem(shop)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if shop in excluded else Qt.CheckState.Unchecked)
+            self.trigu_excluded_shops.addItem(item)
+        self.trigu_excluded_shops.blockSignals(False)
+
+    def _save_excluded_shops(self, *_):
+        shops = [self.trigu_excluded_shops.item(i).text()
+                 for i in range(self.trigu_excluded_shops.count())
+                 if self.trigu_excluded_shops.item(i).checkState() == Qt.CheckState.Checked]
+        try:
+            save_excluded_shops(shops)
+        except OSError as error:
+            QMessageBox.warning(self, "Trigu", f"Не удалось сохранить исключения: {error}")
+            self._refresh_excluded_shops()
+
+    def refresh_api_settings(self):
+        self._refresh_excluded_shops()
+        selected = self.trigu_category_order.currentItem()
+        category = selected.text() if selected else None
+        categories = load_category_order()
+        self.trigu_category_order.clear()
+        self.trigu_category_order.addItems(categories)
+        if category in categories:
+            self.trigu_category_order.setCurrentRow(categories.index(category))
+        self._update_trigu_image_stores_button()
 
     def _move_trigu_category(self, offset):
         row = self.trigu_category_order.currentRow()
@@ -1698,10 +1748,8 @@ class SettingsWindow(QDialog):
         additional_layout.addWidget(additional_button, 1)
         group_layout.addLayout(additional_layout)
 
-        # Разделитель
-        separator = QFrame()
-        separator.setFrameShape(QFrame.HLine)
-        separator.setFrameShadow(QFrame.Sunken)
+        separator = QWidget()
+        separator.setFixedHeight(t.LABEL_GAP)
         group_layout.addWidget(separator)
 
         # Настройки уточнения — ОДИН чекбокс

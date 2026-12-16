@@ -8,8 +8,11 @@ import shutil
 from pathlib import Path
 
 
-APP_DIR = Path.home() / "Library" / "Application Support" / "Rex Workspace" / "RexArticles"
-LEGACY_DIR = Path.home() / "Library" / "Application Support" / "RexArticles"
+from .app_paths import articles_data_dir, user_data_dir
+
+
+APP_DIR = articles_data_dir()
+LEGACY_DIR = user_data_dir("RexArticles")
 SETTINGS_FILE = APP_DIR / "stores.json"
 OVERRIDES_FILE = APP_DIR / "manual_overrides.json"
 CONFIG_FILE = APP_DIR / "config.json"

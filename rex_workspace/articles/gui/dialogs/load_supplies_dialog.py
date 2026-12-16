@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import re
+from time import perf_counter
 
 from rex_workspace import design_tokens as t
-from rex_workspace.theme import dialog_actions, inset, set_ui
+from rex_workspace.theme import add_subpage_header, dialog_actions, inset, set_ui
 
 from PySide6.QtCore import QEvent, QObject, QRunnable, QThreadPool, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QKeySequence, QShortcut, QStandardItem, QStandardItemModel
@@ -15,9 +16,10 @@ from PySide6.QtWidgets import (
     QLineEdit, QStyle, QStyleOptionButton, QFrame, QListView,
 )
 
+from rex_workspace.articles.core.logger import elapsed_ms, log_event, operation
 from rex_workspace.articles.core.trigu_api import (
     TriguApiError, TriguClient, load_marketplace_order,
-    load_processed_supply_numbers,
+    load_processed_supply_numbers, load_excluded_shops, remember_supply_shops,
 )
 
 
@@ -75,13 +77,14 @@ class _CategoryFilterCombo(QComboBox):
 
     selection_changed = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, empty_text="Все категории"):
         super().__init__(parent)
+        self.empty_text = empty_text
         self.setModel(QStandardItemModel(self))
         self.setEditable(True)
         self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.lineEdit().setReadOnly(True)
-        self.lineEdit().setPlaceholderText("Все категории")
+        self.lineEdit().setPlaceholderText(empty_text)
         self.lineEdit().installEventFilter(self)
         self._category_popup = QFrame(self, Qt.WindowType.Popup)
         popup_layout = QVBoxLayout(self._category_popup)
@@ -212,21 +215,24 @@ class _CategoryFilterCombo(QComboBox):
                 return True
         return super().eventFilter(watched, event)
 
-    def _update_summary(self):
-        selected = [
+    def checked_values(self):
+        return [
             self.model().item(row).text()
             for row in range(self.model().rowCount())
             if self.model().item(row).checkState() == Qt.CheckState.Checked
         ]
+
+    def _update_summary(self):
+        selected = self.checked_values()
         if not selected:
-            text = "Все категории"
+            text = self.empty_text
         elif len(selected) == 1:
             text = selected[0]
         else:
             text = f"Выбрано: {len(selected)}"
         self.lineEdit().setText(text)
         self.lineEdit().setCursorPosition(0)
-        self.setToolTip(", ".join(selected) if selected else "Все категории")
+        self.setToolTip(", ".join(selected) if selected else self.empty_text)
 
 
 class _SupplyLoadSignals(QObject):
@@ -238,24 +244,32 @@ class _SupplyLoadWorker(QRunnable):
     def __init__(self):
         super().__init__()
         self.signals = _SupplyLoadSignals()
+        self.queued_at = perf_counter()
 
     @Slot()
     def run(self):
-        try:
-            self.signals.completed.emit(
-                TriguClient().list_active_supplies(include_categories=True)
-            )
-        except TriguApiError as error:
-            self.signals.failed.emit(str(error))
+        with operation("TRIGU", "Загрузка списка поставок", queued_at=self.queued_at) as diagnostic:
+            try:
+                supplies = TriguClient().list_active_supplies(include_categories=True)
+            except TriguApiError as error:
+                diagnostic.update(status="error", error_type=type(error).__name__)
+                self.signals.failed.emit(str(error))
+            else:
+                diagnostic["supplies"] = len(supplies)
+                self.signals.completed.emit(supplies)
 
 class LoadSuppliesDialog(QDialog):
     supplies_loaded = Signal()
 
-    def __init__(self, parent=None, *, auto_load=True):
+    def __init__(self, parent=None, *, auto_load=True, embedded=False):
         super().__init__(parent)
+        self._embedded = embedded
+        if embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
         self.setWindowTitle("Загрузить поставки")
-        self.resize(1200, 680)
-        self.setMinimumSize(1000, 600)
+        if not embedded:
+            self.resize(1200, 680)
+            self.setMinimumSize(1000, 600)
         self.selected_supplies = []
         self.local_files = []
         self._supplies = []
@@ -269,7 +283,10 @@ class LoadSuppliesDialog(QDialog):
         self._load_worker = None
 
         layout = QVBoxLayout(self)
-        inset(layout, t.DIALOG_INSET)
+        inset(layout, t.SECTION_GAP if embedded else t.DIALOG_INSET)
+        layout.setSpacing(t.ITEM_GAP)
+        if embedded:
+            self.back_button = add_subpage_header(layout, "Загрузить поставки", self.reject)
         tabs = QTabWidget()
         layout.addWidget(tabs)
 
@@ -355,7 +372,7 @@ class LoadSuppliesDialog(QDialog):
         selected_panel = QWidget()
         selected_panel.setMinimumWidth(280)
         selected_layout = QVBoxLayout(selected_panel)
-        selected_layout.setContentsMargins(12, 0, 0, 0)
+        selected_layout.setContentsMargins(t.PANEL_INSET, 0, 0, 0)
         selected_title = set_ui(QLabel("Выбрано"), role="sectionTitle")
         selected_layout.addWidget(selected_title)
         self.selected_list = QListWidget()
@@ -383,7 +400,7 @@ class LoadSuppliesDialog(QDialog):
 
         local_tab = QWidget()
         local_layout = QVBoxLayout(local_tab)
-        local_layout.addWidget(QLabel("Выберите PDF-файлы поставок для прежнего локального сценария."))
+        local_layout.addWidget(QLabel("Выберите PDF-файлы поставок."))
         local_button = QPushButton("Выбрать PDF-файлы")
         local_button.clicked.connect(self._choose_local_files)
         local_layout.addWidget(local_button)
@@ -393,8 +410,13 @@ class LoadSuppliesDialog(QDialog):
         local_layout.addStretch()
         tabs.addTab(local_tab, "Локально")
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        actions = QDialogButtonBox.StandardButton.Ok
+        if not embedded:
+            actions |= QDialogButtonBox.StandardButton.Cancel
+        buttons = QDialogButtonBox(actions)
         dialog_actions(buttons)
+        if embedded:
+            buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Загрузить")
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -413,24 +435,39 @@ class LoadSuppliesDialog(QDialog):
         self._load_pool.start(worker)
 
     def _on_supplies_loaded(self, supplies):
-        self._load_worker = None
-        self._supplies = supplies
-        available_numbers = {item.number for item in self._supplies}
-        self._selected_numbers.intersection_update(available_numbers)
-        self._populate_filters()
-        self._resize_columns_to_all_contents()
-        self._apply_filters()
-        self.supplies_loaded.emit()
+        with operation("UI", "Обновление таблицы поставок Trigu", supplies=len(supplies)) as diagnostic:
+            self._load_worker = None
+            self._supplies = supplies
+            try:
+                remember_supply_shops(supplies)
+            except OSError as error:
+                print(f"[TRIGU] Не удалось сохранить список магазинов: {error}")
+            available_numbers = {item.number for item in self._supplies}
+            self._selected_numbers.intersection_update(available_numbers)
+            self._populate_filters()
+            self._resize_columns_to_all_contents()
+            self._apply_filters()
+            diagnostic["visible"] = self.table.rowCount()
+            self.supplies_loaded.emit()
+
+    @property
+    def available_supplies(self):
+        return tuple(self._supplies)
 
     def _on_supplies_load_failed(self, error):
         self._load_worker = None
+        log_event("UI", "Показана ошибка загрузки поставок Trigu", level="WARNING", embedded=self._embedded)
         self.trigu_status.setText(error)
+        if self._embedded:
+            self.trigu_status.setText(f"{error}\nПараметры подключения доступны в «Настройки → API».")
+            return
         answer = QMessageBox.question(
             self, "Trigu API", f"{error}\n\nОткрыть настройки API?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if answer == QMessageBox.StandardButton.Yes and hasattr(self.parent(), "open_settings"):
-            self.parent().open_settings()
+            self.reject()
+            self.parent().open_settings(api=True)
 
     def _populate_filters(self):
         self.shop_filter.blockSignals(True)
@@ -507,7 +544,15 @@ class LoadSuppliesDialog(QDialog):
             header.resizeSection(column, max(minimum, min(width, maximum)))
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_filters()
+
     def _apply_filters(self):
+        started = perf_counter()
+        excluded = {name.casefold() for name in load_excluded_shops()}
+        allowed_numbers = {s.number for s in self._supplies if s.shop.casefold() not in excluded}
+        self._selected_numbers.intersection_update(allowed_numbers)
         shop = self.shop_filter.currentText()
         status = self.status_filter.currentData() or ""
         categories = self.category_filter.selected_categories()
@@ -515,7 +560,8 @@ class LoadSuppliesDialog(QDialog):
         name_query = self.name_search.text()
         items = self._sort_supplies([
             item for item in self._supplies
-            if (shop == "Все" or item.shop == shop)
+            if item.shop.casefold() not in excluded
+            and (shop == "Все" or item.shop == shop)
             and (not status or str(item.status or "").casefold() == status)
             and (not categories or any(
                 str(value).casefold() in categories for value in item.categories
@@ -554,10 +600,15 @@ class LoadSuppliesDialog(QDialog):
         self._sync_header_checkbox()
         self._refresh_selected_list()
         self.trigu_status.setText(f"Показано активных поставок: {len(items)}")
+        duration = elapsed_ms(started)
+        if duration >= 100:
+            log_event("UI", "Медленное обновление фильтров Trigu", level="WARNING", duration_ms=duration,
+                      visible=len(items), total=len(self._supplies), name_filter=bool(name_query))
 
     def _on_sort_changed(self, column, order):
         self._sort_column = column
         self._sort_order = order
+        log_event("UI", "Сортировка поставок Trigu", column=column, order=order.name)
         self._apply_filters()
 
     def _sort_supplies(self, supplies):
@@ -598,6 +649,8 @@ class LoadSuppliesDialog(QDialog):
             self._selected_numbers.add(number)
         else:
             self._selected_numbers.discard(number)
+        log_event("UI", "Изменён выбор поставки Trigu", selected=number in self._selected_numbers,
+                  selected_count=len(self._selected_numbers), supply=number)
         self._sync_header_checkbox()
         self._refresh_selected_list()
 
@@ -627,6 +680,8 @@ class LoadSuppliesDialog(QDialog):
             self._selected_numbers.difference_update(visible)
         else:
             self._selected_numbers.update(visible)
+        log_event("UI", "Групповой выбор поставок Trigu", visible=len(visible),
+                  selected=visible.issubset(self._selected_numbers), selected_count=len(self._selected_numbers))
         self._updating_table = True
         self._restore_checkbox_states()
         self._updating_table = False
@@ -671,15 +726,19 @@ class LoadSuppliesDialog(QDialog):
 
     def _choose_local_files(self):
         files, _ = QFileDialog.getOpenFileNames(self, "Выберите PDF-файлы поставок", "", "PDF files (*.pdf)")
+        log_event("UI", "Выбор PDF в импорте", files=len(files), outcome="accepted" if files else "cancelled")
         if files:
             self.local_files = files
             self.local_status.setText("Выбрано файлов: " + str(len(files)))
 
     def _accept(self):
+        self._apply_filters()
         self.selected_supplies = self._sort_supplies([
             item for item in self._supplies
             if item.number in self._selected_numbers
         ])
+        log_event("UI", "Подтверждение импорта", trigu=len(self.selected_supplies), pdf=len(self.local_files),
+                  outcome="accepted" if self.selected_supplies or self.local_files else "empty_selection")
         if not self.selected_supplies and not self.local_files:
             QMessageBox.information(self, "Нет выбора", "Выберите поставки Trigu или PDF-файлы.")
             return

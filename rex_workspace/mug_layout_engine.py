@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageOps
 
 
 DPI = 300
@@ -77,20 +78,35 @@ class PrintItem:
     source_size: tuple[int, int] = (0, 0)
     content_bbox: tuple[int, int, int, int] | None = None
     error: str = ""
+    alpha_outline: tuple[tuple[int, int], ...] = ()
+    source_stamp: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
 class Placement:
     item: PrintItem
-    x: int
-    y: int
+    x: int | float
+    y: int | float
     rotation: int
 
     @property
     def frame_size(self) -> tuple[int, int]:
-        if self.rotation == 90:
-            return PRINT_HEIGHT_PX, PRINT_WIDTH_PX
-        return PRINT_WIDTH_PX, PRINT_HEIGHT_PX
+        return _frame_size(self.rotation)
+
+    @property
+    def center(self) -> tuple[float, float]:
+        width, height = self.frame_size
+        return self.x + width / 2, self.y + height / 2
+
+    def with_pose(self, center: tuple[float, float], rotation: int) -> Placement:
+        if rotation % 45:
+            raise ValueError("Угол поворота должен быть кратен 45°")
+        width, height = _frame_size(rotation)
+        return replace(self, x=center[0] - width / 2, y=center[1] - height / 2, rotation=rotation % 360)
+
+    @property
+    def frame_polygon(self) -> tuple[tuple[float, float], ...]:
+        return _placed_polygon(self, (0, 0, PRINT_WIDTH_PX, PRINT_HEIGHT_PX))
 
     @property
     def frame_rect(self) -> tuple[int, int, int, int]:
@@ -99,9 +115,22 @@ class Placement:
 
     @property
     def visible_bbox(self) -> tuple[int, int, int, int]:
-        bbox = oriented_bbox(self.item.content_bbox, self.rotation)
+        bbox = self.item.content_bbox
         assert bbox is not None
-        return self.x + bbox[0], self.y + bbox[1], self.x + bbox[2], self.y + bbox[3]
+        if self.rotation in (0, 90) and isinstance(self.x, int) and isinstance(self.y, int):
+            left, top, right, bottom = oriented_bbox(bbox, self.rotation)
+            return self.x + left, self.y + top, self.x + right, self.y + bottom
+        # Include the radius of the bilinear filter used for fractional poses.
+        padding = 0.5 if self.rotation % 90 or self.x % 1 or self.y % 1 else 0
+        left, top, right, bottom = bbox
+        if self.item.alpha_outline:
+            points = _transform_points(self.item.alpha_outline, self.rotation, self.center)
+        else:
+            points = _placed_polygon(self, (left, top, right, bottom))
+        padding *= sum(abs(value) for value in _rotation_components(self.rotation))
+        xs, ys = zip(*points)
+        return (math.floor(min(xs) - padding), math.floor(min(ys) - padding),
+                math.ceil(max(xs) + padding), math.ceil(max(ys) + padding))
 
 
 @dataclass(frozen=True)
@@ -122,18 +151,19 @@ class LayoutResult:
         return sum(len(sheet.placements) for sheet in self.sheets)
 
 
-def normalize_image(path: str | Path) -> Image.Image:
+def normalize_image(path: str | Path, *, frame_size=(PRINT_WIDTH_PX, PRINT_HEIGHT_PX)) -> Image.Image:
     """Return an EXIF-aware RGBA image centered in the fixed physical frame."""
     with Image.open(path) as opened:
         image = ImageOps.exif_transpose(opened).convert("RGBA")
     if image.width <= 0 or image.height <= 0:
         raise ValueError("Изображение имеет нулевой размер")
-    scale = min(PRINT_WIDTH_PX / image.width, PRINT_HEIGHT_PX / image.height)
+    width, height = frame_size
+    scale = min(width / image.width, height / image.height)
     size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
     if size != image.size:
         image = image.resize(size, Image.Resampling.LANCZOS)
-    frame = Image.new("RGBA", (PRINT_WIDTH_PX, PRINT_HEIGHT_PX), (0, 0, 0, 0))
-    frame.alpha_composite(image, ((PRINT_WIDTH_PX - image.width) // 2, (PRINT_HEIGHT_PX - image.height) // 2))
+    frame = Image.new("RGBA", frame_size, (0, 0, 0, 0))
+    frame.alpha_composite(image, ((width - image.width) // 2, (height - image.height) // 2))
     return frame
 
 
@@ -146,10 +176,14 @@ def analyze_print(path: str | Path) -> PrintItem:
             transposed = ImageOps.exif_transpose(opened)
             source_size = transposed.size
         normalized = normalize_image(source)
-        bbox = normalized.getchannel("A").getbbox()
+        alpha = normalized.getchannel("A")
+        bbox = alpha.getbbox()
         if bbox is None:
             return PrintItem(str(source), source.name, source_size, error="Изображение полностью прозрачное")
-        return PrintItem(str(source.resolve()), source.name, source_size, tuple(bbox))
+        stat = source.stat()
+        return PrintItem(str(source.resolve()), source.name, source_size, tuple(bbox),
+                         alpha_outline=_alpha_extrema(alpha, bbox),
+                         source_stamp=(stat.st_mtime_ns, stat.st_size))
     except (OSError, ValueError) as error:
         return PrintItem(str(source), source.name, error=f"Не удалось прочитать: {error}")
 
@@ -167,11 +201,107 @@ def oriented_bbox(
     left, top, right, bottom = bbox
     if rotation == 90:
         return PRINT_HEIGHT_PX - bottom, left, PRINT_HEIGHT_PX - top, right
-    return left, top, right, bottom
+    if rotation == 0:
+        return left, top, right, bottom
+    width, height = _frame_size(rotation)
+    points = _rotated_points(bbox, rotation, (width / 2, height / 2))
+    xs, ys = zip(*points)
+    return math.floor(min(xs)), math.floor(min(ys)), math.ceil(max(xs)), math.ceil(max(ys))
 
 
 def _frame_size(rotation: int) -> tuple[int, int]:
-    return (PRINT_HEIGHT_PX, PRINT_WIDTH_PX) if rotation == 90 else (PRINT_WIDTH_PX, PRINT_HEIGHT_PX)
+    if rotation % 90 == 0:
+        return (PRINT_HEIGHT_PX, PRINT_WIDTH_PX) if rotation % 180 else (PRINT_WIDTH_PX, PRINT_HEIGHT_PX)
+    length = math.ceil((PRINT_WIDTH_PX + PRINT_HEIGHT_PX) / math.sqrt(2))
+    return length, length
+
+
+def _rotation_components(rotation: int) -> tuple[float, float]:
+    angle = math.radians(rotation % 360)
+    return round(math.cos(angle), 15), round(math.sin(angle), 15)
+
+
+def _rotated_points(rect, rotation: int, center: tuple[float, float]):
+    left, top, right, bottom = rect
+    return _transform_points(((left, top), (right, top), (right, bottom), (left, bottom)), rotation, center)
+
+
+def _transform_points(points, rotation, center):
+    cos, sin = _rotation_components(rotation)
+    cx, cy = center
+    dx, dy = PRINT_WIDTH_PX / 2, PRINT_HEIGHT_PX / 2
+    return tuple(
+        (cx + cos * (x - dx) - sin * (y - dy), cy + sin * (x - dx) + cos * (y - dy))
+        for x, y in points
+    )
+
+
+def _alpha_extrema(alpha, bbox):
+    """Keep the corners defining alpha bounds at multiples of 45 degrees."""
+    left, top, right, bottom = bbox
+    if alpha.crop(bbox).getextrema()[0] > 0:
+        return ((left, top), (right, top), (right, bottom), (left, bottom))
+    axes = ((1, 1), (1, -1), (-1, 1), (-1, -1), (1, 0), (-1, 0), (0, 1), (0, -1))
+    extrema = [(float("-inf"), None)] * len(axes)
+    for y in range(top, bottom):
+        row = alpha.crop((left, y, right, y + 1)).getbbox()
+        if row is None:
+            continue
+        for i, (nx, ny) in enumerate(axes):
+            x = left + (row[2] if nx > 0 else row[0])
+            edge_y = y + (ny > 0)
+            score = nx * x + ny * edge_y
+            if score > extrema[i][0]:
+                extrema[i] = (score, (x, edge_y))
+    return tuple(point for _, point in extrema if point is not None)
+
+
+def _placed_polygon(placement: Placement, rect):
+    return _rotated_points(rect, placement.rotation, placement.center)
+
+
+def _frames_intersect(first: Placement, second: Placement) -> bool:
+    a, b = first.frame_polygon, second.frame_polygon
+    for rotation in (first.rotation, second.rotation):
+        cos, sin = _rotation_components(rotation)
+        for nx, ny in ((cos, sin), (-sin, cos)):
+            pa = [x * nx + y * ny for x, y in a]
+            pb = [x * nx + y * ny for x, y in b]
+            if min(max(pa), max(pb)) - max(min(pa), min(pb)) <= 1e-7:
+                return False
+    return True
+
+
+def manual_placement_error(result: LayoutResult, sheet_index: int, placement: Placement) -> str:
+    left, top, right, bottom = result.margins.content_rect(result.preset)
+    x1, y1, x2, y2 = placement.visible_bbox
+    if x1 < left or y1 < top or x2 > right or y2 > bottom:
+        return "Видимая область выходит за поля листа"
+    if any(other.item.path != placement.item.path and _frames_intersect(placement, other)
+           for other in result.sheets[sheet_index].placements):
+        return "Жёсткие рамки пересекаются"
+    return ""
+
+
+def move_placement(result: LayoutResult, source: int, target: int, placement: Placement) -> LayoutResult:
+    if not (0 <= source < len(result.sheets) and 0 <= target < len(result.sheets)):
+        raise ValueError("Лист раскладки больше недоступен")
+    if not any(item.item == placement.item for item in result.sheets[source].placements):
+        raise ValueError("Принт отсутствует на исходном листе")
+    error = manual_placement_error(result, target, placement)
+    if error:
+        raise ValueError(error)
+    sheets = list(result.sheets)
+    if source == target:
+        sheets[source] = LayoutSheet(tuple(
+            placement if item.item.path == placement.item.path else item for item in sheets[source].placements
+        ))
+    else:
+        sheets[target] = LayoutSheet(sheets[target].placements + (placement,))
+        sheets[source] = LayoutSheet(tuple(
+            item for item in sheets[source].placements if item.item.path != placement.item.path
+        ))
+    return replace(result, sheets=tuple(sheet for sheet in sheets if sheet.placements))
 
 
 def _overlap(first: Placement, second: Placement, gap: int) -> bool:
@@ -488,37 +618,27 @@ def render_sheet(sheet: LayoutSheet, preset: CanvasPreset) -> Image.Image:
     canvas = Image.new("RGBA", (preset.width_px, preset.height_px), (0, 0, 0, 0))
     for placement in sheet.placements:
         image = normalize_image(placement.item.path)
-        if placement.rotation == 90:
-            image = image.transpose(Image.Transpose.ROTATE_270)
-        _paste_clipped(canvas, image, placement.x, placement.y)
-    return canvas
-
-
-def render_sheet_preview(
-    sheet: LayoutSheet,
-    preset: CanvasPreset,
-    margins: CanvasMargins = CanvasMargins(),
-    max_size: tuple[int, int] = (920, 680),
-) -> Image.Image:
-    scale = min(max_size[0] / preset.width_px, max_size[1] / preset.height_px, 1.0)
-    preview_size = (max(1, round(preset.width_px * scale)), max(1, round(preset.height_px * scale)))
-    canvas = Image.new("RGBA", preview_size, (246, 247, 249, 255))
-    draw = ImageDraw.Draw(canvas)
-    safe = margins.content_rect(preset)
-    draw.rectangle(tuple(round(value * scale) for value in safe), outline="#7b8491", width=2)
-    colours = ("#ef5350", "#00c853", "#42a5f5", "#ab47bc", "#ff9800")
-    for index, placement in enumerate(sheet.placements):
-        image = normalize_image(placement.item.path)
-        if placement.rotation == 90:
-            image = image.transpose(Image.Transpose.ROTATE_270)
-        scaled = image.resize((max(1, round(image.width * scale)), max(1, round(image.height * scale))), Image.Resampling.LANCZOS)
-        x, y = round(placement.x * scale), round(placement.y * scale)
-        _paste_clipped(canvas, scaled, x, y)
-        left, top, right, bottom = placement.frame_rect
-        colour = colours[index % len(colours)]
-        draw.rectangle((round(left * scale), round(top * scale), round(right * scale) - 1, round(bottom * scale) - 1), outline=colour, width=2)
-        visible = placement.visible_bbox
-        draw.rectangle(tuple(round(value * scale) for value in visible), outline="#20252d", width=1)
+        if placement.rotation % 90 == 0 and placement.x % 1 == placement.y % 1 == 0:
+            turns = {
+                90: Image.Transpose.ROTATE_270,
+                180: Image.Transpose.ROTATE_180,
+                270: Image.Transpose.ROTATE_90,
+            }
+            if placement.rotation:
+                image = image.transpose(turns[placement.rotation])
+            _paste_clipped(canvas, image, int(placement.x), int(placement.y))
+            continue
+        xs, ys = zip(*placement.frame_polygon)
+        left, top = math.floor(min(xs)), math.floor(min(ys))
+        size = math.ceil(max(xs)) - left, math.ceil(max(ys)) - top
+        cx, cy = placement.center
+        cos, sin = _rotation_components(placement.rotation)
+        inverse = (
+            cos, sin, PRINT_WIDTH_PX / 2 + cos * (left - cx) + sin * (top - cy),
+            -sin, cos, PRINT_HEIGHT_PX / 2 - sin * (left - cx) + cos * (top - cy),
+        )
+        image = image.transform(size, Image.Transform.AFFINE, inverse, Image.Resampling.BILINEAR)
+        _paste_clipped(canvas, image, left, top)
     return canvas
 
 

@@ -6,12 +6,14 @@ import os
 import ssl
 from dataclasses import dataclass
 from datetime import datetime
+from time import perf_counter
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from rex_workspace.articles.core.paths import get_data_path, get_settings_dir, resource_path
 from rex_workspace.articles.core.json_storage import atomic_write_json
+from rex_workspace.articles.core.logger import elapsed_ms, operation
 
 
 API_URL = "https://wbpar.ru/users/api/v1/supplies.php"
@@ -218,6 +220,29 @@ def register_categories(values) -> list[str]:
     return current
 
 
+def load_excluded_shops() -> set[str]:
+    return set(_read_config().get("trigu_excluded_shops", []))
+
+
+def load_known_shops() -> set[str]:
+    return set(_read_config().get("trigu_known_shops", []))
+
+
+def save_excluded_shops(shops) -> None:
+    config = _read_config()
+    config["trigu_excluded_shops"] = sorted(set(shops), key=str.casefold)
+    atomic_write_json(get_data_path("config.json"), config)
+
+
+def remember_supply_shops(supplies) -> None:
+    shops = {s.shop for s in supplies if s.shop}
+    if shops == load_known_shops():
+        return
+    config = _read_config()
+    config["trigu_known_shops"] = sorted(shops, key=str.casefold)
+    atomic_write_json(get_data_path("config.json"), config)
+
+
 def save_api_key(value: str) -> None:
     key = value.strip()
     if not key:
@@ -253,31 +278,47 @@ class TriguClient:
         self.ssl_context = ssl_context or _build_ssl_context()
 
     def _request(self, parameters: dict) -> dict:
-        if not self.api_key:
-            raise TriguApiError("Ключ Trigu не задан")
-        request = Request(
-            f"{API_URL}?{urlencode(parameters)}",
-            headers={"Authorization": f"Bearer {self.api_key}", "Accept": "application/json"},
-        )
-        try:
-            with urlopen(
-                request, timeout=self.timeout, context=self.ssl_context
-            ) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except HTTPError as error:
+        with operation("TRIGU", "Запрос списка или состава поставок", error_detail=False,
+                       request="items" if "supply" in parameters else "supply" if "number" in parameters else "list",
+                       page=parameters.get("page"), marketplace=parameters.get("marketplace"), limit=parameters.get("limit")) as diagnostic:
+            if not self.api_key:
+                diagnostic["reason"] = "missing_api_key"
+                raise TriguApiError("Ключ Trigu не задан")
+            request = Request(
+                f"{API_URL}?{urlencode(parameters)}",
+                headers={"Authorization": f"Bearer {self.api_key}", "Accept": "application/json"},
+            )
+            started = perf_counter()
             try:
-                body = json.loads(error.read().decode("utf-8"))
-                message = body.get("error", {}).get("message", "")
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                message = ""
-            if error.code == 429:
-                retry_after = error.headers.get("Retry-After", "")
-                raise TriguApiError(
-                    f"Превышен лимит запросов Trigu. Повторите через {retry_after or 'некоторое время'}"
-                ) from error
-            raise TriguApiError(message or f"Trigu вернул HTTP {error.code}") from error
-        except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise TriguApiError(f"Не удалось получить данные Trigu: {error}") from error
+                with urlopen(
+                    request, timeout=self.timeout, context=self.ssl_context
+                ) as response:
+                    diagnostic["headers_ms"] = elapsed_ms(started)
+                    status = getattr(response, "status", None)
+                    if isinstance(status, int):
+                        diagnostic["http_status"] = status
+                    payload = response.read()
+                    diagnostic["bytes_received"] = len(payload)
+                    result = json.loads(payload.decode("utf-8"))
+                    if isinstance(result, dict) and isinstance(result.get("data"), list):
+                        diagnostic["rows"] = len(result["data"])
+                    return result
+            except HTTPError as error:
+                diagnostic["http_status"] = error.code
+                try:
+                    body = json.loads(error.read().decode("utf-8"))
+                    message = body.get("error", {}).get("message", "")
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    message = ""
+                if error.code == 429:
+                    retry_after = error.headers.get("Retry-After", "")
+                    raise TriguApiError(
+                        f"Превышен лимит запросов Trigu. Повторите через {retry_after or 'некоторое время'}"
+                    ) from error
+                raise TriguApiError(message or f"Trigu вернул HTTP {error.code}") from error
+            except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+                diagnostic["cause"] = type(getattr(error, "reason", error)).__name__
+                raise TriguApiError(f"Не удалось получить данные Trigu: {error}") from error
 
     def list_active_supplies(self, *, include_categories: bool = False) -> list[TriguSupply]:
         """List active supplies, optionally including their product categories."""

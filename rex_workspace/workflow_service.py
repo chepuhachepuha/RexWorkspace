@@ -1,17 +1,33 @@
-"""Coordinator for the fixed PDF -> RexArticles -> final-review workflow."""
+"""Coordinate delivery routing through explicit review stages."""
 
 from __future__ import annotations
 
 import re
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 
+from .directions import DEFAULT_DIRECTION, READY_FOLDER, condition_values, final_directory, working_directory
+from .articles.core.logger import log_event, operation
 from .file_operations import LocalRouteExecutor
+from .folder_names import learn_words, suggested_name
+from .mug_layout_engine import SUPPORTED_EXTENSIONS as MUG_EXTENSIONS
 from .rexarticles_engine import DeliverySearchResult, collect_found_prints
 from .rexarticles_settings import SETTINGS_FILE as REX_STORES_FILE, load_stores, save_stores
-from .workflow import ExecutionPlan, PlannedAction, WorkflowArtifact, WorkflowJob, WorkflowRepository, WorkflowStage
+from .resizer.image_core import IMAGE_EXTENSIONS as RESIZER_EXTENSIONS
+from .workflow import DirectionRun, ExecutionPlan, PlannedAction, WorkflowArtifact, WorkflowJob, WorkflowRepository, WorkflowStage
 from .workspace_settings import WorkspaceSettings
+
+
+ROUTE_STAGE_LABELS = {
+    WorkflowStage.RESIZER_REVIEW: "RexResizer",
+    WorkflowStage.MUG_LAYOUT_REVIEW: "Автораскладка кружек",
+    WorkflowStage.MANUAL_SEND: "Передача в ручную раскладку",
+    WorkflowStage.MANUAL_WAIT: "Ожидает ручную раскладку",
+    WorkflowStage.FINAL_REVIEW: "Финальная обработка",
+    WorkflowStage.COMPLETED: "Завершено",
+}
 
 
 def _safe_name(value: str) -> str:
@@ -56,7 +72,11 @@ class WorkflowCoordinator:
         job = WorkflowJob.create(parsed.source_path, parsed.marketplace, parsed.store, articles)
         plan = ExecutionPlan(
             pdf_actions=[PlannedAction("pdf", "pdf", "Локально", "Копировать", str(self.settings.working_root / "Поставки"), "pdf-destination")],
-            final_actions=[PlannedAction("final", "prints", "Локально", "Копировать", str(self.settings.working_root / "Готовые"), "final-destination")],
+            final_actions=[PlannedAction(
+                "final", "prints", "Локально", "Копировать",
+                str(self.settings.working_root / READY_FOLDER / DEFAULT_DIRECTION.final_folder),
+                "final-destination",
+            )],
         )
         job.parse_status = str(parsed.status)
         job.parse_error = str(parsed.error)
@@ -82,28 +102,30 @@ class WorkflowCoordinator:
         return job
 
     def confirm_pdf(self, job_id: str) -> WorkflowJob:
-        job = self._job(job_id)
-        if job.stage != WorkflowStage.PDF_REVIEW:
-            raise ValueError("Поставка уже не находится на этапе проверки PDF")
-        if job.parse_status != "Готово" or job.status == "Требует проверки":
-            raise ValueError("Поставка требует проверки перед отправкой PDF")
-        plan = ExecutionPlan.from_dict(job.execution_plan)
-        if not plan.pdf_actions:
-            raise ValueError("Для PDF не выбрано назначение")
-        try:
-            results = LocalRouteExecutor(self.repository).execute(job.job_id, [(Path(job.source_path), action) for action in plan.pdf_actions])
-        except Exception as error:
-            self._persist_error(job, error)
-            raise
-        moved = next((item for item in reversed(results) if item.action == "Переместить"), None)
-        if moved:
-            job.source_path = moved.destination_path
-        job.stage = WorkflowStage.ARTICLES_REVIEW
-        job.status = "Ожидает проверки"
-        job.error = ""
-        job.confirmations["pdf"] = datetime.now(timezone.utc).isoformat()
-        self.repository.save_job(job)
-        return job
+        with operation("WORKFLOW", "Подтверждение PDF", job_id=job_id) as diagnostic:
+            job = self._job(job_id)
+            if job.stage != WorkflowStage.PDF_REVIEW:
+                raise ValueError("Поставка уже не находится на этапе проверки PDF")
+            if job.parse_status != "Готово" or job.status == "Требует проверки":
+                raise ValueError("Поставка требует проверки перед отправкой PDF")
+            plan = ExecutionPlan.from_dict(job.execution_plan)
+            if not plan.pdf_actions:
+                raise ValueError("Для PDF не выбрано назначение")
+            try:
+                results = LocalRouteExecutor(self.repository).execute(job.job_id, [(Path(job.source_path), action) for action in plan.pdf_actions])
+            except Exception as error:
+                self._persist_error(job, error)
+                raise
+            moved = next((item for item in reversed(results) if item.action == "Переместить"), None)
+            if moved:
+                job.source_path = moved.destination_path
+            job.stage = WorkflowStage.ARTICLES_REVIEW
+            job.status = "Ожидает проверки"
+            job.error = ""
+            job.confirmations["pdf"] = datetime.now(timezone.utc).isoformat()
+            self.repository.save_job(job)
+            diagnostic["next_stage"] = job.stage.value
+            return job
 
     def complete_articles(self, job_id: str, result: DeliverySearchResult) -> WorkflowJob:
         job = self._job(job_id)
@@ -126,47 +148,366 @@ class WorkflowCoordinator:
         return job
 
     def accept_articles_folder(self, job_id: str, folder: str) -> WorkflowJob:
-        """Register an already assembled Articles result for final review."""
+        """Freeze the reviewed routing and register the exact Articles files."""
+        with operation("WORKFLOW", "Передача результатов Articles", job_id=job_id) as diagnostic:
+            job = self._job(job_id)
+            if job.stage != WorkflowStage.ARTICLES_REVIEW:
+                raise ValueError("Поставка не находится на этапе RexArticles")
+            positions = job.articles_state.get("positions", [])
+            if not positions or any(
+                value.get("status") != "Найден" or not value.get("copied_file")
+                or not Path(value["copied_file"]).is_file() for value in positions
+            ):
+                raise ValueError("Не все принты успешно скопированы")
+            if not folder:
+                raise ValueError("Папка найденных принтов отсутствует")
+            root = Path(folder).resolve()
+            if not root.is_dir() or any(Path(value["copied_file"]).resolve().parent != root for value in positions):
+                raise ValueError("Проверьте папку найденных принтов")
+            job.destination_folder_name = self.destination_folder_name(job)
+            runs = self.direction_preview(job)
+            if not runs or any(run.error for run in runs):
+                raise ValueError(next((run.error for run in runs if run.error), "Маршрут поставки не рассчитан"))
+            job.print_folder = str(folder)
+            job.artifacts = [value for value in job.artifacts if value.kind != "prints"]
+            job.artifacts.append(WorkflowArtifact("prints", str(folder), "articles"))
+            if any(rule.enabled for rule in self.settings.directions):
+                for run in runs:
+                    fingerprint = "\n".join(f"{path}\0{self._snapshot_file(Path(path))}" for path in run.files)
+                    revision = sha256(fingerprint.encode()).hexdigest()[:16]
+                    directory = self.tool_directory(job, run, WorkflowStage.ARTICLES_REVIEW) / revision
+                    destinations = self._deliver_files(job, run, str(directory), WorkflowStage.ARTICLES_REVIEW)
+                    run.file_categories = {
+                        destination: run.file_categories[source]
+                        for source, destination in zip(run.files, destinations, strict=True)
+                        if source in run.file_categories
+                    }
+                    run.file_photos = {
+                        destination: run.file_photos[source]
+                        for source, destination in zip(run.files, destinations, strict=True)
+                        if source in run.file_photos
+                    }
+                    run.files = destinations
+                job.direction_runs = runs
+                job.stage = WorkflowStage.ROUTING
+            else:
+                plan = ExecutionPlan.from_dict(job.execution_plan)
+                plan.final_actions = [PlannedAction(
+                    "final", "prints", "Локально", "Копировать", runs[0].final_path, "final-destination",
+                )]
+                job.execution_plan = plan.to_dict()
+                job.stage = WorkflowStage.FINAL_REVIEW
+            job.status = "Ожидает проверки"
+            job.error = ""
+            job.confirmations["articles"] = datetime.now(timezone.utc).isoformat()
+            self.repository.save_job(job)
+            diagnostic.update(next_stage=job.stage.value, directions=len(runs), positions=len(positions))
+            return job
+
+    def destination_folder_name(self, job: WorkflowJob) -> str:
+        if job.destination_folder_name:
+            return job.destination_folder_name
+        if job.direction_runs:
+            return Path(job.direction_runs[0].final_path).name
+        if job.stage in {WorkflowStage.FINAL_REVIEW, WorkflowStage.COMPLETED}:
+            actions = ExecutionPlan.from_dict(job.execution_plan).final_actions
+            if actions:
+                return Path(actions[0].path).name
+        return suggested_name(
+            job.file_name, pdf=not job.articles_state.get("trigu_number"),
+            corrections=self.repository.folder_word_corrections(),
+        )
+
+    def rename_destination_folder(self, job_id: str, name: str) -> None:
         job = self._job(job_id)
-        if job.stage != WorkflowStage.ARTICLES_REVIEW:
-            raise ValueError("Поставка не находится на этапе RexArticles")
-        positions = job.articles_state.get("positions", [])
-        if not positions or any(
-            value.get("status") != "Найден" or not value.get("copied_file")
-            or not Path(value["copied_file"]).is_file() for value in positions
+        if job.stage not in {WorkflowStage.PDF_REVIEW, WorkflowStage.ARTICLES_REVIEW}:
+            raise ValueError("Маршрут поставки уже подтверждён")
+        name = " ".join(name.split()).strip()
+        if (not name or name.startswith(".") or name.endswith(".") or len(name.encode()) > 150
+                or not re.fullmatch(r'[ -~]+', name) or re.search(r'[\\/:*?"<>|]', name)):
+            raise ValueError("Укажите имя папки латиницей, до 150 символов и без недопустимых знаков")
+        corrections = learn_words(
+            job.file_name, name, pdf=not job.articles_state.get("trigu_number"),
+            corrections=self.repository.folder_word_corrections(),
+        )
+        job.destination_folder_name = name
+        self.repository.save_job(job, word_corrections=corrections)
+
+    def _reserved_destinations(self, job_id: str) -> set[str]:
+        paths = set()
+        for job in self.repository.jobs(WorkflowStage.ROUTING, WorkflowStage.FINAL_REVIEW):
+            if job.job_id == job_id:
+                continue
+            for run in job.direction_runs:
+                paths.update(path for path in (run.final_path, run.manual_inbox, run.manual_outbox) if path)
+            if job.stage == WorkflowStage.FINAL_REVIEW:
+                paths.update(action.path for action in ExecutionPlan.from_dict(job.execution_plan).final_actions)
+        return {str(Path(path).resolve()).casefold() for path in paths}
+
+    def direction_preview(self, job: WorkflowJob) -> list[DirectionRun]:
+        if job.direction_runs:
+            return job.direction_runs
+        root = self.settings.working_root.resolve()
+        positions = job.articles_state.get("positions") or [{} for _ in job.articles]
+        shop = job.articles_state.get("trigu_shop") or job.store
+        marketplace = job.articles_state.get("trigu_marketplace") or job.marketplace
+        groups = {}
+        final_review = job.stage == WorkflowStage.FINAL_REVIEW
+        rules = (() if final_review else tuple(rule for rule in self.settings.directions if rule.enabled)) + (DEFAULT_DIRECTION,)
+        rules = sorted(rules, key=lambda rule: not condition_values(rule.category))
+        for position in positions:
+            category = position.get("category") or ""
+            rule = next(rule for rule in rules if rule.matches(category, shop, marketplace))
+            groups.setdefault(rule.key, []).append(position)
+        runs = []
+        folder_name = self.destination_folder_name(job)
+        reserved = self._reserved_destinations(job.job_id) if groups and not final_review else set()
+        used = set()
+        for rule in rules:
+            if rule.key not in groups:
+                continue
+            group = groups[rule.key]
+            stages = []
+            if rule.resize:
+                stages.append(WorkflowStage.RESIZER_REVIEW)
+            if rule.layout == "mug":
+                stages.append(WorkflowStage.MUG_LAYOUT_REVIEW)
+            if rule.layout == "manual":
+                stages.extend((WorkflowStage.MANUAL_SEND, WorkflowStage.MANUAL_WAIT))
+            stages.append(WorkflowStage.FINAL_REVIEW)
+            run = DirectionRun(
+                rule.key, rule.name,
+                sorted({item.get("category") or "Категория не указана" for item in group}, key=str.casefold),
+                len(group), [stage.value for stage in stages], str(root), "",
+                files=[item["copied_file"] for item in group if item.get("copied_file")],
+                file_categories={
+                    item["copied_file"]: item["category"]
+                    for item in group if item.get("copied_file") and item.get("category")
+                },
+                file_photos={
+                    item["copied_file"]: item["photo_url"]
+                    for item in group
+                    if rule.resize and item.get("copied_file") and item.get("photo_url")
+                },
+            )
+            try:
+                if final_review:
+                    plan = ExecutionPlan.from_dict(job.execution_plan)
+                    run.final_path = next((action.path for action in plan.final_actions if action.artifact_kind == "prints"), "")
+                else:
+                    effective_rule = replace(rule, final_folder=rule.final_folder_for(shop, marketplace), shop_destinations=())
+                    effective_rule.validate(root)
+                    bases = {"final_path": final_directory(root, effective_rule.final_folder)}
+                    if rule.layout == "manual":
+                        bases.update(
+                            manual_inbox=working_directory(root, rule.manual_inbox),
+                            manual_outbox=working_directory(root, rule.manual_outbox),
+                        )
+                    candidate = folder_name
+                    suffix = 1
+                    while True:
+                        paths = {field: base / candidate for field, base in bases.items()}
+                        keys = {str(path.resolve()).casefold() for path in paths.values()}
+                        occupied = keys & reserved or any(path.exists() or path.is_symlink() for path in paths.values())
+                        if not occupied and not keys & used:
+                            break
+                        suffix += 1
+                        identifier = f" [{job.job_id[:8]}]" if occupied else ""
+                        counter = f" ({suffix})" if not occupied or suffix > 2 else ""
+                        candidate = folder_name + identifier + counter
+                    used.update(keys)
+                    for field, path in paths.items():
+                        setattr(run, field, str(path))
+                for stage, supported in (
+                    (WorkflowStage.RESIZER_REVIEW, RESIZER_EXTENSIONS), (WorkflowStage.MUG_LAYOUT_REVIEW, MUG_EXTENSIONS),
+                ):
+                    if stage not in stages:
+                        continue
+                    unsupported = [Path(path).name for path in run.files if Path(path).suffix.casefold() not in supported]
+                    if unsupported:
+                        raise ValueError(f"{ROUTE_STAGE_LABELS[stage]} не поддерживает: {', '.join(unsupported)}")
+            except (OSError, ValueError) as error:
+                run.error = str(error)
+            runs.append(run)
+        return runs
+
+    def directions_for(self, *stages: WorkflowStage) -> list[tuple[WorkflowJob, DirectionRun]]:
+        return [
+            (job, run)
+            for job in self.jobs_for(WorkflowStage.ROUTING)
+            for run in job.direction_runs
+            if run.stage in stages
+        ]
+
+    def tool_directory(self, job: WorkflowJob, run: DirectionRun, stage: WorkflowStage) -> Path:
+        path = Path(run.root) / ".rex-workflow" / job.job_id / run.key / stage.value
+        return self._checked_path(run, path)
+
+    @staticmethod
+    def _checked_path(run: DirectionRun, path: str | Path) -> Path:
+        target = Path(path)
+        root = Path(run.root)
+        if not target.is_absolute() or target.resolve() == root or not target.resolve().is_relative_to(root):
+            raise ValueError(f"Папка находится за пределами рабочего каталога: {target}")
+        return target
+
+    def _direction(self, job_id: str, key: str, stage: WorkflowStage) -> tuple[WorkflowJob, DirectionRun]:
+        job = self._job(job_id)
+        for run in job.direction_runs:
+            if run.key == key and run.stage == stage:
+                return job, run
+        raise ValueError("Направление уже перешло на другой этап")
+
+    @staticmethod
+    def _snapshot_file(path: Path) -> str:
+        stat = path.stat()
+        return f"{stat.st_size}:{stat.st_mtime_ns}"
+
+    def outputs_ready(self, run: DirectionRun) -> bool:
+        try:
+            return bool(run.tool_outputs) and all(
+                self._checked_path(run, path).is_file()
+                and self._snapshot_file(Path(path)) == signature
+                for path, signature in run.tool_outputs.items()
+            )
+        except (OSError, ValueError):
+            return False
+
+    def clear_tool_outputs(self, job_id: str, key: str, stage: WorkflowStage) -> None:
+        job, run = self._direction(job_id, key, stage)
+        if run.tool_outputs or run.error:
+            run.tool_outputs.clear()
+            run.error = ""
+            self.repository.save_job(job)
+
+    def record_tool_outputs(self, job_id: str, key: str, stage: WorkflowStage, files) -> None:
+        job, run = self._direction(job_id, key, stage)
+        directory = self.tool_directory(job, run, stage).resolve()
+        paths = {self._checked_path(run, path).resolve() for path in files}
+        if not paths or (stage == WorkflowStage.RESIZER_REVIEW and len(paths) != len(run.files)) or any(
+            not path.is_file() or not path.is_relative_to(directory) for path in paths
         ):
-            raise ValueError("Не все принты успешно скопированы")
-        job.print_folder = str(folder)
-        job.artifacts = [value for value in job.artifacts if value.kind != "prints"]
-        job.artifacts.append(WorkflowArtifact("prints", str(folder), "articles"))
-        job.stage = WorkflowStage.FINAL_REVIEW
-        job.status = "Ожидает проверки"
-        job.error = ""
-        job.confirmations["articles"] = datetime.now(timezone.utc).isoformat()
+            raise ValueError("Проверьте файлы результата: обработка завершена не полностью")
+        run.tool_outputs = {str(path): self._snapshot_file(path) for path in sorted(paths)}
+        run.error = ""
         self.repository.save_job(job)
-        return job
+
+    def record_tool_error(self, job_id: str, key: str, stage: WorkflowStage, error: Exception) -> None:
+        job, run = self._direction(job_id, key, stage)
+        run.tool_outputs.clear()
+        self._direction_error(job, run, error)
+
+    def confirm_tool(self, job_id: str, key: str, stage: WorkflowStage) -> None:
+        with operation("WORKFLOW", "Подтверждение результата обработки", job_id=job_id, direction=key, stage=getattr(stage, "value", stage)):
+            job, run = self._direction(job_id, key, stage)
+            if not self.outputs_ready(run):
+                raise ValueError("Обработайте и проверьте все файлы направления")
+            run.files = list(run.tool_outputs)
+            if stage == WorkflowStage.RESIZER_REVIEW:
+                run.file_photos.clear()
+            self._advance(job, run)
+
+    def manual_results(self, run: DirectionRun) -> list[str]:
+        directory = self._checked_path(run, run.manual_outbox)
+        resolved = directory.resolve()
+        return [
+            str(path) for path in sorted(directory.rglob("*"))
+            if path.is_file() and not path.is_symlink()
+            and path.resolve().is_relative_to(resolved)
+            and not any(part.startswith(".") for part in path.relative_to(directory).parts)
+        ]
+
+    def confirm_manual(self, job_id: str, key: str, stage: WorkflowStage, reviewed_files=()) -> None:
+        with operation("WORKFLOW", "Подтверждение ручной обработки", job_id=job_id, direction=key, stage=getattr(stage, "value", stage)):
+            job, run = self._direction(job_id, key, stage)
+            try:
+                if stage == WorkflowStage.MANUAL_SEND:
+                    self._checked_path(run, run.manual_outbox).mkdir(parents=True, exist_ok=True)
+                    self._deliver_files(job, run, run.manual_inbox)
+                elif stage == WorkflowStage.MANUAL_WAIT:
+                    files = self.manual_results(run)
+                    if not files or list(reviewed_files) != files:
+                        raise ValueError(f"Проверьте список готовых файлов: {run.manual_outbox}")
+                    run.files = files
+                else:
+                    raise ValueError("Направление не ожидает ручную раскладку")
+            except Exception as error:
+                self._direction_error(job, run, error)
+                raise
+            self._advance(job, run)
+
+    def confirm_direction_final(self, job_id: str, key: str) -> None:
+        with operation("WORKFLOW", "Финальная отправка направления", job_id=job_id, direction=key):
+            job, run = self._direction(job_id, key, WorkflowStage.FINAL_REVIEW)
+            try:
+                self._deliver_files(job, run, run.final_path)
+            except Exception as error:
+                self._direction_error(job, run, error)
+                raise
+            self._advance(job, run)
+
+    def _deliver_files(
+        self, job: WorkflowJob, run: DirectionRun, path: str, stage: WorkflowStage | None = None,
+    ) -> list[str]:
+        directory = self._checked_path(run, path)
+        if not run.files:
+            raise ValueError("Нет файлов для отправки")
+        stage = stage or run.stage
+        manual_root = Path(run.manual_outbox) if run.manual_outbox and stage == WorkflowStage.FINAL_REVIEW else None
+        operations = []
+        for source in map(Path, run.files):
+            if not source.is_file():
+                raise FileNotFoundError(f"Файл результата отсутствует: {source}")
+            relative = source.parent.relative_to(manual_root) if manual_root and source.is_relative_to(manual_root) else Path()
+            target = self._checked_path(run, directory / relative)
+            self._checked_path(run, target / source.name)
+            operations.append((source, PlannedAction(
+                stage.value, "prints", "Локально", "Копировать", str(target), run.key,
+            )))
+        return [result.destination_path for result in LocalRouteExecutor(self.repository).execute(job.job_id, operations)]
+
+    def _advance(self, job: WorkflowJob, run: DirectionRun) -> None:
+        previous_stage = run.stage.value
+        job.confirmations[f"{run.key}:{previous_stage}"] = datetime.now(timezone.utc).isoformat()
+        run.stage_index += 1
+        run.tool_outputs.clear()
+        run.error = ""
+        if all(item.stage == WorkflowStage.COMPLETED for item in job.direction_runs):
+            job.stage = WorkflowStage.COMPLETED
+            job.status = "Завершено"
+        self.repository.save_job(job)
+        log_event("WORKFLOW", "Этап направления подтверждён", job_id=job.job_id, direction=run.key,
+                  previous_stage=previous_stage, next_stage=run.stage.value, files=len(run.files))
+
+    def _direction_error(self, job: WorkflowJob, run: DirectionRun, error: Exception) -> None:
+        run.error = str(error)
+        self.repository.save_job(job)
+        log_event("WORKFLOW", "Ошибка направления", level="ERROR", job_id=job.job_id, direction=run.key,
+                  stage=run.stage.value, error=error)
 
     def confirm_final(self, job_id: str) -> WorkflowJob:
-        job = self._job(job_id)
-        if job.stage != WorkflowStage.FINAL_REVIEW:
-            raise ValueError("Поставка не готова к финальной обработке")
-        plan = ExecutionPlan.from_dict(job.execution_plan)
-        operations = [(Path(job.print_folder), action) for action in plan.final_actions if action.artifact_kind == "prints"] if job.print_folder else []
-        if not operations:
-            error = ValueError("Для итоговых результатов не выбрано назначение")
-            self._persist_error(job, error)
-            raise error
-        try:
-            LocalRouteExecutor(self.repository).execute(job.job_id, operations)
-        except Exception as error:
-            self._persist_error(job, error)
-            raise
-        job.stage = WorkflowStage.COMPLETED
-        job.status = "Завершено"
-        job.error = ""
-        job.confirmations["final"] = datetime.now(timezone.utc).isoformat()
-        self.repository.save_job(job)
-        return job
+        with operation("WORKFLOW", "Финальная отправка поставки", job_id=job_id) as diagnostic:
+            job = self._job(job_id)
+            if job.stage != WorkflowStage.FINAL_REVIEW:
+                raise ValueError("Поставка не готова к финальной обработке")
+            plan = ExecutionPlan.from_dict(job.execution_plan)
+            operations = [(Path(job.print_folder), action) for action in plan.final_actions if action.artifact_kind == "prints"] if job.print_folder else []
+            if not operations:
+                error = ValueError("Для итоговых результатов не выбрано назначение")
+                self._persist_error(job, error)
+                raise error
+            try:
+                LocalRouteExecutor(self.repository).execute(job.job_id, operations)
+            except Exception as error:
+                self._persist_error(job, error)
+                raise
+            job.stage = WorkflowStage.COMPLETED
+            job.status = "Завершено"
+            job.error = ""
+            job.confirmations["final"] = datetime.now(timezone.utc).isoformat()
+            self.repository.save_job(job)
+            diagnostic["next_stage"] = job.stage.value
+            return job
 
     def _delivery_root(self, job: WorkflowJob) -> Path:
         if job.print_folder:

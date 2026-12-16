@@ -8,14 +8,17 @@ import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from .app_paths import APP_DIR
+from .directions import Direction, ShopDestination
 
-APP_DIR = Path.home() / "Library" / "Application Support" / "Rex Workspace"
+
 SETTINGS_FILE = APP_DIR / "workspace.json"
 
 
 @dataclass(frozen=True)
 class WorkspaceSettings:
     working_parent: str = str(Path.home() / "Documents")
+    directions: tuple[Direction, ...] = ()
 
     @property
     def working_root(self) -> Path:
@@ -31,8 +34,23 @@ def load_workspace_settings(path: Path = SETTINGS_FILE) -> WorkspaceSettings:
     if not isinstance(value, dict):
         return WorkspaceSettings()
     defaults = WorkspaceSettings()
+    directions = []
+    raw_directions = value.get("directions", [])
+    for item in raw_directions if isinstance(raw_directions, list) else ():
+        if isinstance(item, dict):
+            try:
+                fields = dict(item)
+                fields.pop("except_shops", None)
+                fields.pop("except_marketplaces", None)
+                fields["shop_destinations"] = tuple(
+                    ShopDestination(**branch) for branch in fields.get("shop_destinations", ())
+                )
+                directions.append(Direction(**fields))
+            except TypeError:
+                continue
     return WorkspaceSettings(
         working_parent=str(value.get("working_parent") or defaults.working_parent),
+        directions=tuple(directions),
     )
 
 

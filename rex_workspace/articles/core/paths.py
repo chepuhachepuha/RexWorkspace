@@ -4,6 +4,8 @@ import os
 import shutil
 import sys
 
+from rex_workspace.app_paths import articles_data_dir
+
 
 APP_NAME = "RexArticles"
 SETTINGS_FILES = (
@@ -25,17 +27,9 @@ def get_settings_dir() -> str:
 
 def get_runtime_data_dir() -> str:
     """Keep all embedded Articles state in the Workspace data directory."""
-    configured = os.environ.get("REX_WORKSPACE_ARTICLES_DIR")
-    if configured:
-        data_dir = configured
-    elif sys.platform == "darwin":
-        data_dir = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "Rex Workspace", "RexArticles")
-    elif sys.platform.startswith("win"):
-        data_dir = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Rex Workspace", "RexArticles")
-    else:
-        data_dir = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "Rex Workspace", "RexArticles")
-    os.makedirs(data_dir, exist_ok=True)
-    return data_dir
+    data_dir = articles_data_dir()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    return str(data_dir)
 
 
 def get_data_dir() -> str:

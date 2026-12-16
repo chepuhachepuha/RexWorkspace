@@ -187,11 +187,7 @@ class NewStoreDialog(QDialog):
         else:
             self.existing_info_label = None
 
-        # Разделитель
-        line = QFrame()
-        line.setFrameShape(QFrame.HLine)
-        line.setFrameShadow(QFrame.Sunken)
-        layout.addWidget(line)
+        layout.addSpacing(t.LABEL_GAP)
 
         # Кнопки
         button_layout = QHBoxLayout()

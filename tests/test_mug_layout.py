@@ -14,10 +14,15 @@ from rex_workspace.mug_layout_engine import (
     PRINT_WIDTH_PX,
     CanvasMargins,
     CanvasPreset,
+    LayoutResult,
+    LayoutSheet,
+    Placement,
     PrintItem,
     analyze_print,
     export_layout,
+    manual_placement_error,
     mm_to_px,
+    move_placement,
     normalize_image,
     pack_prints,
     validate_output_basename,
@@ -31,6 +36,41 @@ from rex_workspace.mug_layout_settings import (
 
 
 class MugLayoutEngineTests(unittest.TestCase):
+    def test_manual_rotation_keeps_center_and_exports_alpha_within_bounds(self):
+        preset = BUILTIN_PRESETS[0]
+        path = self.root / "sparse.png"
+        image = Image.new("RGBA", (PRINT_WIDTH_PX, PRINT_HEIGHT_PX))
+        image.paste((255, 20, 30, 255), (200, 100, 250, 155))
+        image.paste((255, 20, 30, 255), (1500, 840, 1600, 900))
+        image.save(path)
+        pose = Placement(analyze_print(path), 0, 1000, 0)
+        center = pose.center
+        margins = CanvasMargins(0.3, 0.6, 0.9, 0.5)
+        result = LayoutResult(preset, (LayoutSheet((pose,)),), margins=margins)
+        for angle in range(45, 361, 45):
+            pose = pose.with_pose(pose.center, angle)
+            self.assertEqual(pose.center, center)
+            self.assertFalse(manual_placement_error(result, 0, pose))
+            result = move_placement(result, 0, 0, pose)
+            if angle == 45:
+                with Image.open(export_layout(result, self.root / "manual")[0]) as output:
+                    alpha = output.getchannel("A").getbbox()
+                    self.assertEqual(output.size, (preset.width_px, preset.height_px))
+                    self.assertAlmostEqual(output.info["dpi"][0], DPI, delta=.1)
+                    self.assertTrue(all(abs(a - b) <= 2 for a, b in zip(alpha, pose.visible_bbox)))
+        self.assertEqual(pose.rotation, 0)
+
+    def test_manual_collision_uses_rotated_frames_and_allows_touching(self):
+        preset = CanvasPreset("test", "Test", 40, 40)
+        item = PrintItem("a", "a", content_bbox=(1100, 500, 1400, 600))
+        first = Placement(item, 0, 0, 0)
+        other = Placement(replace(item, path="b"), 0, PRINT_HEIGHT_PX, 0)
+        result = LayoutResult(preset, (LayoutSheet((first, other)),))
+        self.assertFalse(manual_placement_error(result, 0, first))
+        rotated = first.with_pose(first.center, 45)
+        self.assertIn("пересекаются", manual_placement_error(result, 0, rotated))
+        self.assertIn("поля", manual_placement_error(result, 0, first.with_pose((0, 5), 45)))
+
     def setUp(self):
         self.directory = TemporaryDirectory()
         self.root = Path(self.directory.name)

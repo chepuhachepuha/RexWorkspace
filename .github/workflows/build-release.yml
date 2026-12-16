@@ -1,0 +1,67 @@
+name: Проверка и сборка Rex Workspace
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+
+jobs:
+  verify:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+        env:
+          QT_QPA_PLATFORM: offscreen
+      - run: python main.py --smoke-test
+
+  exe:
+    name: Windows x64 EXE
+    needs: verify
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+      - run: python -m pip install -r requirements.txt "pyinstaller>=6.12,<7"
+      - name: Build standalone executable
+        run: >-
+          python -m PyInstaller --noconfirm --onefile --windowed --noupx
+          --name RexWorkspace
+          --add-data "rex_workspace/assets:rex_workspace/assets"
+          --add-data "rex_workspace/articles/config_matcher.yaml:rex_workspace/articles"
+          --add-data "rex_workspace/articles/app_version.txt:rex_workspace/articles"
+          main.py
+      - name: Start the packaged application with the Windows Qt backend
+        shell: pwsh
+        run: |
+          $process = Start-Process -FilePath (Resolve-Path dist/RexWorkspace.exe) -ArgumentList '--smoke-test' -PassThru
+          if (-not $process.WaitForExit(90000)) {
+            taskkill /PID $process.Id /T /F
+            throw "Rex Workspace did not finish its startup check"
+          }
+          if ($process.ExitCode -ne 0) {
+            throw "Rex Workspace exited with code $($process.ExitCode)"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RexWorkspace-Windows-x64
+          path: dist/RexWorkspace.exe
+          if-no-files-found: error

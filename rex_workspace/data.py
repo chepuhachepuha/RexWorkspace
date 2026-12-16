@@ -49,6 +49,7 @@ class DeliveryPdf:
     route: str = "Фиксированный маршрут"
     destinations: list[RouteDestination] = field(default_factory=list)
     workflow_id: str = ""
+    workflow_stage: str = "pdf_review"
 
 
 @dataclass
@@ -65,6 +66,9 @@ class FinalRouteReview:
     workflow_id: str = ""
     artifact_kind: str = ""
     source_node: str = ""
+    stage: str = ""
+    file_paths: tuple[str, ...] = ()
+    review_summary: str = ""
 
 
 @dataclass(frozen=True)

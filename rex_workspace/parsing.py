@@ -7,6 +7,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 from typing import Callable
 
 import fitz
@@ -39,6 +40,7 @@ def _normalise_store(value: str) -> str:
 from .articles.supply_detector import detect_supply_type
 from .articles.parser import parse_wb_supply
 from .articles.ozon_parser import parse_ozon_supply
+from .articles.core.logger import log_event, operation
 from .articles.core.pdf_cache import invalidate_cache as invalidate_pdf_cache
 from .articles import supply_detector as original_detector
 
@@ -93,14 +95,18 @@ class _ParseWorker(QRunnable):
         self.path = path
         self.parser = parser
         self.signals = _WorkerSignals()
+        self.queued_at = perf_counter()
 
     @Slot()
     def run(self) -> None:
-        try:
-            result = self.parser(self.path)
-        except Exception as error:
-            result = ParsedDelivery(self.path, "UNKNOWN", "Не определён", (), "Требует проверки", str(error))
-        self.signals.finished.emit(self.path, result)
+        with operation("PDF", "Разбор импортированного PDF", file=Path(self.path).name, queued_at=self.queued_at) as diagnostic:
+            try:
+                result = self.parser(self.path)
+            except Exception as error:
+                result = ParsedDelivery(self.path, "UNKNOWN", "Не определён", (), "Требует проверки", str(error))
+            diagnostic.update(positions=len(result.articles), marketplace=result.marketplace,
+                              status="error" if result.error else "ok", error=result.error)
+            self.signals.finished.emit(self.path, result)
 
 
 class PdfIngestionService(QObject):
@@ -122,21 +128,24 @@ class PdfIngestionService(QObject):
         return stat.st_mtime_ns, stat.st_size
 
     def enqueue(self, paths, target: str) -> int:
-        accepted = 0
+        accepted = cached_count = pending_count = skipped = 0
         for raw_path in paths:
             path = str(Path(raw_path).resolve())
             try:
                 fingerprint = self._fingerprint(path)
             except OSError:
+                skipped += 1
                 continue
             cached = self._cache.get(path)
             if cached and cached[0] == fingerprint:
                 self.result_ready.emit(path, target, cached[1])
+                cached_count += 1
                 accepted += 1
                 continue
             if path in self._pending:
                 if target not in self._pending[path]:
                     self._pending[path].append(target)
+                pending_count += 1
                 accepted += 1
                 continue
             self._pending[path] = [target]
@@ -146,6 +155,8 @@ class PdfIngestionService(QObject):
             worker.signals.finished.connect(self._finished)
             self._pool.start(worker)
             accepted += 1
+        log_event("PDF", "Постановка PDF в очередь", target=target, accepted=accepted, skipped=skipped,
+                  cached=cached_count, pending=pending_count, queued=accepted - cached_count - pending_count)
         return accepted
 
     @Slot(str, object)

@@ -1,0 +1,435 @@
+import math
+
+from PySide6.QtWidgets import (QVBoxLayout, QHBoxLayout, QPushButton,
+                             QComboBox, QHeaderView, QTableWidget, QTableWidgetItem,
+                             QLineEdit, QLabel, QSplitter, QWidget, QScrollArea,
+                             QMessageBox, QInputDialog, QTabWidget, QCheckBox,
+                             QGroupBox, QFileDialog)
+from PySide6.QtCore import Qt
+from . import config_manager
+from .. import design_tokens as t
+from ..theme import equip_icon, inset, set_ui
+
+class ResizerSettingsWidget(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.current_store = None
+        self._loading_personalization = False
+        self.init_ui()
+        self.refresh_store_buttons()
+
+    def init_ui(self):
+        main_split = QSplitter(Qt.Orientation.Horizontal)
+
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        self.lbl_stores = QLabel("Пресеты магазинов")
+        self.lbl_stores.setObjectName("sectionTitle")
+        self.scroll_stores = QScrollArea()
+        self.scroll_stores.setWidgetResizable(True)
+        self.scroll_content = QWidget()
+        self.stores_layout = QVBoxLayout(self.scroll_content)
+        self.stores_layout.addStretch()
+        self.scroll_stores.setWidget(self.scroll_content)
+
+        btn_add_store = QPushButton("➕ Добавить магазин")
+        btn_add_store.clicked.connect(self.add_store_dialog)
+        left_layout.addWidget(self.lbl_stores)
+        left_layout.addWidget(self.scroll_stores)
+        left_layout.addWidget(btn_add_store)
+
+        self.right_panel = QWidget()
+        right_layout = QVBoxLayout(self.right_panel)
+        self.lbl_info = QLabel("Выберите пресет магазина")
+        right_layout.addWidget(self.lbl_info)
+
+        self.cfg_container = QWidget()
+        cfg_layout = QVBoxLayout(self.cfg_container)
+
+        self.btn_del_store = QPushButton("🗑 Удалить текущий магазин")
+        set_ui(self.btn_del_store, role="destructive")
+        self.btn_del_store.clicked.connect(self.remove_store_dialog)
+        cfg_layout.addWidget(self.btn_del_store)
+
+        # === ТИП ===
+        row_type = QHBoxLayout()
+        row_type.addWidget(QLabel("Тип:"))
+        self.cmb_type = QComboBox()
+        row_type.addWidget(self.cmb_type, 1)
+        self.btn_del_type = QPushButton("🗑")
+        equip_icon(self.btn_del_type, "trash", "Удалить выбранный тип", icon_only=True)
+        set_ui(self.btn_del_type, role="icon")
+        self.btn_del_type.setToolTip("Удалить выбранный тип")
+        self.btn_del_type.clicked.connect(self.remove_type)
+        row_type.addWidget(self.btn_del_type)
+        self.btn_add_type = QPushButton("➕")
+        equip_icon(self.btn_add_type, "add", "Добавить тип", icon_only=True)
+        set_ui(self.btn_add_type, role="icon")
+        self.btn_add_type.setToolTip("Добавить тип")
+        self.btn_add_type.clicked.connect(lambda: self.quick_add("type", self.cmb_type))
+        row_type.addWidget(self.btn_add_type)
+        cfg_layout.addLayout(row_type)
+
+        # === РАСПОЛОЖЕНИЕ (теперь привязано к магазину) ===
+        row_place = QHBoxLayout()
+        row_place.addWidget(QLabel("Расположение:"))
+        self.cmb_place = QComboBox()
+        row_place.addWidget(self.cmb_place, 1)
+        self.btn_del_place = QPushButton("🗑")
+        equip_icon(self.btn_del_place, "trash", "Удалить выбранное расположение", icon_only=True)
+        set_ui(self.btn_del_place, role="icon")
+        self.btn_del_place.setToolTip("Удалить выбранное расположение")
+        self.btn_del_place.clicked.connect(self.remove_placement)
+        row_place.addWidget(self.btn_del_place)
+        self.btn_add_place = QPushButton("➕")
+        equip_icon(self.btn_add_place, "add", "Добавить расположение", icon_only=True)
+        set_ui(self.btn_add_place, role="icon")
+        self.btn_add_place.setToolTip("Добавить расположение")
+        self.btn_add_place.clicked.connect(lambda: self.quick_add("placement", self.cmb_place))
+        row_place.addWidget(self.btn_add_place)
+        cfg_layout.addLayout(row_place)
+
+        self.tbl_sizes = QTableWidget(0, 3)
+        self.tbl_sizes.setHorizontalHeaderLabels(("Размер", "Ширина (см)", "Высота (см)"))
+        self.tbl_sizes.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        cfg_layout.addWidget(self.tbl_sizes, 1)
+
+        table_actions = QHBoxLayout()
+        table_actions.setSpacing(t.ACTION_GAP)
+        add_size = set_ui(QPushButton("Добавить размер"), role="secondary")
+        add_size.clicked.connect(self.add_size_row)
+        delete_size = set_ui(QPushButton("Убрать выбранные"), role="secondary")
+        delete_size.clicked.connect(self.delete_selected_row)
+        self.btn_save = set_ui(QPushButton("Сохранить размеры"), role="primary")
+        self.btn_save.clicked.connect(self.save_current_preset)
+        table_actions.addWidget(add_size)
+        table_actions.addWidget(delete_size)
+        table_actions.addStretch()
+        table_actions.addWidget(self.btn_save)
+        cfg_layout.addLayout(table_actions)
+        self.cmb_type.currentTextChanged.connect(self.load_sizes_table)
+        self.cmb_place.currentTextChanged.connect(self.load_sizes_table)
+
+        self.cfg_container.setVisible(False)
+        right_layout.addWidget(self.cfg_container)
+
+        main_split.addWidget(left_panel)
+        main_split.addWidget(self.right_panel)
+        main_split.setStretchFactor(0, 1)
+        main_split.setStretchFactor(1, 2)
+
+        stores_tab = QWidget()
+        stores_layout = QVBoxLayout(stores_tab)
+        stores_layout.setContentsMargins(0, 0, 0, 0)
+        stores_layout.addWidget(main_split)
+
+        personalization_tab = QWidget()
+        personalization_layout = QVBoxLayout(personalization_tab)
+        inset(personalization_layout, t.SECTION_GAP)
+        group = QGroupBox("Организация результатов обработки")
+        group_layout = QVBoxLayout(group)
+        output_caption = QLabel("Папка вывода")
+        self.txt_output_folder = QLineEdit()
+        self.txt_output_folder.setReadOnly(True)
+        self.txt_output_folder.setPlaceholderText("По правилам обработки")
+        output_caption.setBuddy(self.txt_output_folder)
+        group_layout.addWidget(output_caption)
+        output_row = QHBoxLayout()
+        output_row.addWidget(self.txt_output_folder, 1)
+        self.btn_output_folder = QPushButton("Выбрать папку…")
+        self.btn_output_folder.clicked.connect(self._select_output_folder)
+        output_row.addWidget(self.btn_output_folder)
+        self.btn_reset_output = QPushButton("Сбросить")
+        set_ui(self.btn_reset_output, role="ghost")
+        self.btn_reset_output.clicked.connect(self._reset_output_folder)
+        output_row.addWidget(self.btn_reset_output)
+        group_layout.addLayout(output_row)
+        output_hint = QLabel("Выбранная папка применяется ко всем результатам обработки.")
+        output_hint.setWordWrap(True)
+        output_hint.setObjectName("muted")
+        group_layout.addWidget(output_hint)
+        group_layout.addSpacing(t.PANEL_INSET)
+        self.chk_root_output = QCheckBox('Создавать в корне папку "!Измененные размеры"')
+        self.chk_root_output.setToolTip('Результаты: !Измененные размеры/<имя исходной папки>')
+        group_layout.addWidget(self.chk_root_output)
+        root_hint = QLabel('Результаты: «!Измененные размеры/<имя исходной папки>».')
+        root_hint.setWordWrap(True)
+        root_hint.setObjectName("muted")
+        group_layout.addWidget(root_hint)
+        group_layout.addSpacing(12)
+        self.chk_read_store = QCheckBox('Считывать [МАГАЗИН] в названии папки')
+        group_layout.addWidget(self.chk_read_store)
+        store_hint = QLabel("Метка магазина указывается в последней паре квадратных скобок в имени папки.")
+        store_hint.setWordWrap(True)
+        store_hint.setObjectName("muted")
+        group_layout.addWidget(store_hint)
+        personalization_buttons = QHBoxLayout()
+        self.btn_store_aliases = QPushButton('Настроить связки…')
+        self.btn_store_routes = QPushButton('Настроить пути…')
+        self.btn_store_aliases.clicked.connect(self._open_store_aliases)
+        self.btn_store_routes.clicked.connect(self._open_store_routes)
+        personalization_buttons.addWidget(self.btn_store_aliases)
+        personalization_buttons.addWidget(self.btn_store_routes)
+        personalization_buttons.addStretch()
+        group_layout.addLayout(personalization_buttons)
+        group_layout.addSpacing(14)
+        self.chk_auto_found_prints = QCheckBox('Читать папку "Найденные_принты_все" и открывать при запуске')
+        group_layout.addWidget(self.chk_auto_found_prints)
+        auto_hint = QLabel('Программа будет следить за новыми и изменёнными непосредственными подпапками.')
+        auto_hint.setWordWrap(True)
+        auto_hint.setObjectName("muted")
+        group_layout.addWidget(auto_hint)
+        auto_path_row = QHBoxLayout()
+        inset(auto_path_row, t.NONE)
+        self.txt_found_prints_path = QLineEdit()
+        self.txt_found_prints_path.setReadOnly(True)
+        self.txt_found_prints_path.setPlaceholderText('Папка не выбрана')
+        self.btn_found_prints_path = QPushButton('Выбрать папку…')
+        self.btn_excluded_stores = QPushButton('Исключённые [обозначения]…')
+        self.btn_found_prints_path.clicked.connect(self._select_found_prints_folder)
+        self.btn_excluded_stores.clicked.connect(self._open_excluded_stores)
+        auto_path_row.addWidget(self.txt_found_prints_path, 1)
+        auto_path_row.addWidget(self.btn_found_prints_path)
+        auto_path_row.addWidget(self.btn_excluded_stores)
+        group_layout.addLayout(auto_path_row)
+        personalization_layout.addWidget(group)
+
+        colors_group = QGroupBox("Цветовая маркировка")
+        colors_layout = QVBoxLayout(colors_group)
+        colors_hint = QLabel(
+            "Назначьте спокойные цвета типам и расположениям, чтобы быстрее различать их в основной таблице."
+        )
+        colors_hint.setWordWrap(True)
+        self.btn_value_colors = QPushButton('Настроить цвета…')
+        self.btn_value_colors.clicked.connect(self._open_value_colors)
+        colors_layout.addWidget(colors_hint)
+        colors_layout.addWidget(self.btn_value_colors, 0, Qt.AlignmentFlag.AlignLeft)
+        personalization_layout.addWidget(colors_group)
+        personalization_layout.addStretch()
+
+        tabs = QTabWidget()
+        tabs.addTab(stores_tab, "Пресеты")
+        personalization_scroll = QScrollArea()
+        personalization_scroll.setWidgetResizable(True)
+        personalization_scroll.setWidget(personalization_tab)
+        tabs.addTab(personalization_scroll, "Персонализация")
+        layout = QVBoxLayout(self)
+        layout.addWidget(tabs)
+
+        self.chk_root_output.toggled.connect(self._personalization_changed)
+        self.chk_read_store.toggled.connect(self._personalization_changed)
+        self.chk_auto_found_prints.toggled.connect(self._personalization_changed)
+        self._load_personalization()
+
+    def _load_personalization(self):
+        values = config_manager.get_personalization()
+        self._loading_personalization = True
+        self.chk_root_output.setChecked(values["create_root_output_folder"])
+        self.chk_read_store.setChecked(values["read_store_from_folder"])
+        self.chk_auto_found_prints.setChecked(values["auto_read_found_prints"])
+        self.txt_found_prints_path.setText(config_manager.get_found_prints_folder())
+        self._show_output_folder(config_manager.get_output_folder())
+        self._loading_personalization = False
+        self._sync_personalization_controls()
+
+    def _personalization_changed(self):
+        if self._loading_personalization:
+            return
+        config_manager.set_personalization(
+            self.chk_root_output.isChecked(),
+            self.chk_read_store.isChecked(),
+            self.chk_auto_found_prints.isChecked(),
+        )
+        self._sync_personalization_controls()
+
+    def _sync_personalization_controls(self):
+        enabled = self.chk_read_store.isChecked()
+        self.btn_store_aliases.setEnabled(enabled)
+        self.btn_store_routes.setEnabled(enabled)
+        self.chk_auto_found_prints.setEnabled(enabled)
+        auto_enabled = enabled and self.chk_auto_found_prints.isChecked()
+        self.txt_found_prints_path.setEnabled(auto_enabled)
+        self.btn_found_prints_path.setEnabled(auto_enabled)
+        self.btn_excluded_stores.setEnabled(auto_enabled)
+
+    def _show_output_folder(self, path):
+        self.txt_output_folder.setText(path)
+        self.txt_output_folder.setToolTip(path)
+        self.btn_reset_output.setEnabled(bool(path))
+
+    def _select_output_folder(self):
+        path = QFileDialog.getExistingDirectory(
+            self, "Выберите папку вывода", self.txt_output_folder.text(),
+        )
+        if path:
+            config_manager.set_output_folder(path)
+            self._show_output_folder(path)
+
+    def _reset_output_folder(self):
+        config_manager.set_output_folder("")
+        self._show_output_folder("")
+
+    def _select_found_prints_folder(self):
+        path = QFileDialog.getExistingDirectory(
+            self, 'Выберите папку «Найденные_принты_все»',
+            self.txt_found_prints_path.text(),
+        )
+        if path:
+            config_manager.set_found_prints_folder(path)
+            self.txt_found_prints_path.setText(path)
+
+    def _open_excluded_stores(self):
+        from .personalization_dialogs import ExcludedFolderTagsDialog
+        ExcludedFolderTagsDialog(self).exec()
+
+    def _open_value_colors(self):
+        from .personalization_dialogs import ValueColorsDialog
+        ValueColorsDialog(self).exec()
+
+    def _open_store_aliases(self):
+        from .personalization_dialogs import StoreAliasesDialog
+        StoreAliasesDialog(self).exec()
+
+    def _open_store_routes(self):
+        from .personalization_dialogs import StoreRoutesDialog
+        StoreRoutesDialog(self).exec()
+
+    def refresh_store_buttons(self):
+        while self.stores_layout.count() > 1:
+            item = self.stores_layout.takeAt(0)
+            if item.widget(): item.widget().deleteLater()
+        for store in config_manager.get_stores():
+            btn = QPushButton(store)
+            set_ui(btn, role="secondary")
+            btn.clicked.connect(lambda _, s=store: self.select_store(s))
+            self.stores_layout.insertWidget(0, btn)
+
+    def select_store(self, store_name):
+        self.current_store = store_name
+        self.lbl_info.setText(store_name)
+        self.cfg_container.setVisible(True)
+        self.btn_del_store.setEnabled(True)
+
+        self.cmb_type.blockSignals(True)
+        self.cmb_place.blockSignals(True)
+        self.cmb_type.clear()
+        self.cmb_type.addItems(config_manager.get_store_types(store_name))
+        self.cmb_place.clear()
+        self.cmb_place.addItems(config_manager.get_store_placements(store_name))
+        self.cmb_type.blockSignals(False)
+        self.cmb_place.blockSignals(False)
+        self.load_sizes_table()
+
+    def quick_add(self, target_type, cmb_widget):
+        text, ok = QInputDialog.getText(self, f"Добавить {target_type}", "Введите название:")
+        if ok and text.strip():
+            name = text.strip()
+            if target_type == "type":
+                if config_manager.add_store_type(self.current_store, name):
+                    cmb_widget.addItem(name); cmb_widget.setCurrentText(name)
+            else:
+                if config_manager.add_store_placement(self.current_store, name):
+                    cmb_widget.addItem(name); cmb_widget.setCurrentText(name)
+
+    def remove_type(self):
+        current = self.cmb_type.currentText()
+        if not current: return
+        if self.cmb_type.count() <= 1:
+            QMessageBox.warning(self, "Внимание", "Нельзя удалить единственный тип.")
+            return
+        if QMessageBox.question(self, "Удалить тип?", f"Удалить '{current}'?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            config_manager.remove_store_type(self.current_store, current)
+            self.cmb_type.removeItem(self.cmb_type.currentIndex())
+            self.load_sizes_table()
+
+    def remove_placement(self):
+        current = self.cmb_place.currentText()
+        if not current: return
+        if self.cmb_place.count() <= 1:
+            QMessageBox.warning(self, "Внимание", "Нельзя удалить единственное расположение.")
+            return
+        if QMessageBox.question(self, "Удалить расположение?", f"Удалить '{current}'?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            config_manager.remove_store_placement(self.current_store, current)
+            self.cmb_place.removeItem(self.cmb_place.currentIndex())
+            self.load_sizes_table()
+
+    def remove_store_dialog(self):
+        if not self.current_store: return
+        if len(config_manager.get_stores()) <= 1:
+            QMessageBox.warning(self, "Внимание", "Нельзя удалить единственный магазин.")
+            return
+        if QMessageBox.question(self, "Удалить магазин?", f"Удалить '{self.current_store}'?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            config_manager.remove_store(self.current_store)
+            self.current_store = None
+            self.cfg_container.setVisible(False)
+            self.refresh_store_buttons()
+
+    def add_store_dialog(self):
+        name, ok = QInputDialog.getText(self, "Новый магазин", "Название магазина:")
+        if ok and config_manager.add_store(name.strip()):
+            self.refresh_store_buttons()
+
+    def load_sizes_table(self):
+        if not self.current_store: return
+        self.tbl_sizes.setRowCount(0)
+        sizes = config_manager.get_sizes_for(self.current_store, self.cmb_type.currentText(), self.cmb_place.currentText())
+        for size, dims in sizes.items():
+            r = self.tbl_sizes.rowCount()
+            self.tbl_sizes.insertRow(r)
+            self.tbl_sizes.setItem(r, 0, QTableWidgetItem(str(size)))
+            self.tbl_sizes.setItem(r, 1, QTableWidgetItem("" if dims[0] is None else str(dims[0])))
+            self.tbl_sizes.setItem(r, 2, QTableWidgetItem("" if dims[1] is None else str(dims[1])))
+            for c in range(3):
+                self.tbl_sizes.item(r, c).setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+    def add_size_row(self):
+        r = self.tbl_sizes.rowCount()
+        self.tbl_sizes.insertRow(r)
+        for c in range(3):
+            item = QTableWidgetItem()
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.tbl_sizes.setItem(r, c, item)
+        self.tbl_sizes.setCurrentCell(r, 0)
+
+    def delete_selected_row(self):
+        rows = {i.row() for i in self.tbl_sizes.selectedItems()}
+        for r in sorted(rows, reverse=True): self.tbl_sizes.removeRow(r)
+
+    def save_current_preset(self):
+        if not self.current_store: return
+        sizes = {}
+        errors = []
+        for r in range(self.tbl_sizes.rowCount()):
+            item_size = self.tbl_sizes.item(r, 0)
+            item_w = self.tbl_sizes.item(r, 1)
+            item_h = self.tbl_sizes.item(r, 2)
+            if not item_size: continue
+            size = item_size.text().strip()
+            w_str = item_w.text().strip() if item_w else ""
+            h_str = item_h.text().strip() if item_h else ""
+            if not size and not w_str and not h_str:
+                continue
+            if not size:
+                errors.append(f"Строка {r + 1}: не указан размер футболки")
+                continue
+            if size in sizes:
+                errors.append(f"Строка {r + 1}: размер «{size}» указан повторно")
+                continue
+            try:
+                w = float(w_str) if w_str else None
+                h = float(h_str) if h_str else None
+            except ValueError:
+                errors.append(f"Размер «{size}»: ширина и высота должны быть числами")
+                continue
+            if w is None and h is None:
+                errors.append(f"Размер «{size}»: укажите ширину или высоту")
+                continue
+            if any(value is not None and (not math.isfinite(value) or value <= 0) for value in (w, h)):
+                errors.append(f"Размер «{size}»: значения должны быть положительными числами")
+                continue
+            sizes[size] = [w, h]
+        if errors:
+            QMessageBox.warning(self, "Проверьте размеры", "\n".join(errors))
+            return
+        config_manager.save_sizes_for(self.current_store, self.cmb_type.currentText(), self.cmb_place.currentText(), sizes)
+        QMessageBox.information(self, "Пресет сохранён", f"Размеры для магазина «{self.current_store}» сохранены.")
