@@ -1,5 +1,6 @@
 import sqlite3
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -367,7 +368,7 @@ class ResizerIntegrationTests(unittest.TestCase):
         self.assertEqual(database.get_history_stores(), [])
 
     def test_migration_keeps_scoped_records_and_archives_global_history(self):
-        with sqlite3.connect(database.DB_PATH) as connection:
+        with closing(sqlite3.connect(database.DB_PATH)) as connection, connection:
             connection.execute("""
                 CREATE TABLE print_sizes (
                     store_scope TEXT NOT NULL, base_name TEXT NOT NULL, size_code TEXT NOT NULL,
@@ -387,7 +388,7 @@ class ResizerIntegrationTests(unittest.TestCase):
         self.assertEqual(database.get_override("ART", "M", "Первый")["width"], 4)
         self.assertEqual(database.get_override("ART", "L", "Второй")["width"], 7)
         self.assertIsNone(database.get_override("UNKNOWN", "M", "Первый"))
-        with sqlite3.connect(database.DB_PATH) as connection:
+        with closing(sqlite3.connect(database.DB_PATH)) as connection, connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM print_sizes_legacy_archive").fetchone()[0], 3)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM print_sizes").fetchone()[0], 2)
 
@@ -438,7 +439,7 @@ class ResizerIntegrationTests(unittest.TestCase):
     def test_import_preserves_original_database_and_expands_workspace_ranges(self):
         config_manager.add_store("Магазин")
         database.save_override("ART", "M–L", 12, None, "Магазин", "Грудь", "Обычные")
-        with sqlite3.connect(database.DB_PATH) as connection:
+        with closing(sqlite3.connect(database.DB_PATH)) as connection, connection:
             connection.execute("ALTER TABLE print_sizes ADD COLUMN range_id TEXT NOT NULL DEFAULT 'range'")
         configuration = config_manager.load_config()
         values = configuration["stores"]["Магазин"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -205,10 +206,15 @@ class WorkflowRepository:
                     "ALTER TABLE workflow_operations ADD COLUMN result_signature TEXT NOT NULL DEFAULT ''"
                 )
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self):
         connection = sqlite3.connect(self.path)
         connection.row_factory = sqlite3.Row
-        return connection
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     def folder_word_corrections(self) -> dict[str, str]:
         with self._connect() as connection:

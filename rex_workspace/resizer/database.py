@@ -2,6 +2,7 @@ import json
 import shutil
 import sqlite3
 import threading
+from contextlib import closing, contextmanager
 
 from .storage import DATA_DIR
 
@@ -25,7 +26,7 @@ def initialize_history():
         if _initialized_path == current_path:
             return
         DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(DB_PATH) as connection:
+        with closing(sqlite3.connect(DB_PATH)) as connection, connection:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=NORMAL")
             connection.execute("""
@@ -156,11 +157,16 @@ def _isolate_store_history(connection):
         connection.execute("INSERT INTO metadata VALUES ('store_history_isolated', '1')")
 
 
+@contextmanager
 def _connect():
     initialize_history()
     connection = sqlite3.connect(DB_PATH, timeout=30)
     connection.row_factory = sqlite3.Row
-    return connection
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
 
 
 def _entry(row):

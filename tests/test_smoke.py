@@ -1,5 +1,6 @@
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -598,7 +599,8 @@ class WorkspaceSmokeTests(unittest.TestCase):
         supplies.refresh_workflow_jobs()
         supplies.delete_destination(0)
         self.assertFalse(supplies.confirm_button.isEnabled())
-        destination = workspace_data.RouteDestination("Локально", "Копировать", "/tmp/Поставки/Проверка", "Ручная правка", True)
+        target = Path(self.window.workflow.settings.working_parent) / "Поставки" / "Проверка"
+        destination = workspace_data.RouteDestination("Локально", "Копировать", str(target), "Ручная правка", True)
         supplies.add_destination(destination)
         self.assertTrue(supplies.confirm_button.isEnabled())
         self.assertEqual(self.window.workflow_repository.get_job(job.job_id).destinations[0]["path"], destination.path)
@@ -668,7 +670,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertIsNotNone(parent_path)
         self.assertTrue(parent_path.isReadOnly())
         self.assertIsNotNone(working_path)
-        self.assertTrue(working_path.text().endswith("/Найденные_принты_все"))
+        self.assertEqual(Path(working_path.text()).name, "Найденные_принты_все")
         self.assertIsNotNone(choose)
 
     def test_supply_import_fits_inside_articles_at_minimum_size(self):
@@ -978,7 +980,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
     def test_rexresizer_database_migrates_and_saves_reference_type(self):
         with TemporaryDirectory() as directory:
             database = Path(directory) / "history.db"
-            with sqlite3.connect(database) as connection:
+            with closing(sqlite3.connect(database)) as connection, connection:
                 connection.execute("""
                     CREATE TABLE print_sizes (
                         store_scope TEXT NOT NULL DEFAULT '', base_name TEXT NOT NULL,
@@ -991,7 +993,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
             rows = resizer_print_sizes("ART-1", database)
             self.assertEqual(rows[0]["type"], "Особенные")
             self.assertEqual(rows[0]["reference_type"], "Обычные")
-            with sqlite3.connect(database) as connection:
+            with closing(sqlite3.connect(database)) as connection, connection:
                 columns = {row[1] for row in connection.execute("PRAGMA table_info(print_sizes)")}
             self.assertIn("reference_type", columns)
 
