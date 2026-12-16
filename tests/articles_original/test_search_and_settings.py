@@ -197,7 +197,7 @@ class ArticleCorrectionTests(unittest.TestCase):
                 initial = {}
 
                 def type_article():
-                    initial["focused"] = dialog.article_input.hasFocus()
+                    initial["focused"] = dialog.focusWidget() is dialog.article_input
                     initial["selection"] = dialog.article_input.selectedText()
                     QTest.keyClicks(dialog.focusWidget(), replacement)
                     dialog.accept()
