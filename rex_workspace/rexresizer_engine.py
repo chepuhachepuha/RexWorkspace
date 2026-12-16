@@ -8,6 +8,7 @@ import hashlib
 import os
 import shutil
 import tempfile
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,7 +73,7 @@ def resize_to_cm(source: str, width_cm: float | None, height_cm: float | None, d
     resized.save(destination, dpi=(300, 300), quality=95 if extension in {".jpg", ".jpeg"} else None)
 
 
-def _connect(path: Path = DATABASE_FILE):
+def _open_database(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path, timeout=30)
     connection.row_factory = sqlite3.Row
@@ -109,6 +110,12 @@ def _connect(path: Path = DATABASE_FILE):
         except sqlite3.OperationalError:
             pass
     return connection
+
+
+@contextmanager
+def _connect(path: Path = DATABASE_FILE):
+    with closing(_open_database(path)) as connection, connection:
+        yield connection
 
 
 def _has_reference_type(connection) -> bool:

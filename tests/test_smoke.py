@@ -800,8 +800,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
             path = Path(directory) / "wb.pdf"
             document = fitz.open()
             page = document.new_page()
-            font = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
-            page.insert_font(fontname="arialu", fontfile=font)
+            page.insert_font(fontname="arialu", fontbuffer=fitz.Font("cjk").buffer)
             page.insert_text((50, 50), "Магазин: Test Store\nФутболка принт на спине\nM\nчерный\nART001\nWB", fontsize=12, fontname="arialu")
             document.save(path)
             document.close()
@@ -814,8 +813,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
             path = Path(directory) / "ozon.pdf"
             document = fitz.open()
             page = document.new_page()
-            font = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
-            page.insert_font(fontname="arialu", fontfile=font)
+            page.insert_font(fontname="arialu", fontbuffer=fitz.Font("cjk").buffer)
             page.insert_text((50, 30), "Склад: Ozon Store", fontsize=10, fontname="arialu")
             xs, ys = (40, 260, 500), (50, 90, 130)
             shape = page.new_shape()
