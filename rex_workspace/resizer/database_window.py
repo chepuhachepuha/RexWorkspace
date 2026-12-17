@@ -17,7 +17,9 @@ class DatabaseWindow(QWidget):
         super().__init__(parent)
         self.current_base = None
         self.init_ui()
-        self.cmb_store_filter.setCurrentText(store)
+        if store and self.cmb_store_filter.findData(store) < 0:
+            self.cmb_store_filter.addItem(store, store)
+        self.cmb_store_filter.setCurrentIndex(max(0, self.cmb_store_filter.findData(store)))
         self.refresh_print_list()
 
     def init_ui(self):
@@ -37,9 +39,12 @@ class DatabaseWindow(QWidget):
         store_row.addWidget(store_label)
         self.cmb_store_filter = QComboBox()
         self.cmb_store_filter.addItem("Выберите магазин", "")
-        stores = set(config_manager.get_stores()) | set(database.get_history_stores())
-        for store in sorted(stores, key=str.casefold):
-            self.cmb_store_filter.addItem(store, store)
+        config = config_manager.load_config()
+        stores = {store: store for store in database.get_history_stores()}
+        stores.update({config_manager.preset_history_scope(config, name): name for name in config["stores"]})
+        stores.update({shop: shop for shop in config_manager.get_trigu_preset_links(config)})
+        for store, label in sorted(stores.items(), key=lambda entry: entry[1].casefold()):
+            self.cmb_store_filter.addItem(label, store)
         store_label.setBuddy(self.cmb_store_filter)
         store_row.addWidget(self.cmb_store_filter, 1)
         left_layout.addLayout(store_row)
@@ -158,12 +163,13 @@ class DatabaseWindow(QWidget):
         size_item.setData(Qt.ItemDataRole.UserRole, data)
         self.tbl_sizes.setItem(row, 0, size_item)
 
-        store_item = QTableWidgetItem(store)
+        preset = config_manager.preset_for_supply(store, store, config_manager.load_config())
+        store_item = QTableWidgetItem(self.cmb_store_filter.currentText())
         store_item.setFlags(store_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         self.tbl_sizes.setItem(row, 1, store_item)
         for column, field, choices in (
-            (2, "type", config_manager.get_store_types(store)),
-            (3, "placement", config_manager.get_store_placements(store)),
+            (2, "type", config_manager.get_store_types(preset)),
+            (3, "placement", config_manager.get_store_placements(preset)),
         ):
             combo = QComboBox()
             current = data.get(field, "") if field in fields else ""

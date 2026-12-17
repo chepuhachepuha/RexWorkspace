@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .app_paths import APP_DIR
 from .directions import Direction, ShopDestination
+from .google_sheets import SheetsSettings
 
 
 SETTINGS_FILE = APP_DIR / "workspace.json"
@@ -19,6 +20,7 @@ SETTINGS_FILE = APP_DIR / "workspace.json"
 class WorkspaceSettings:
     working_parent: str = str(Path.home() / "Documents")
     directions: tuple[Direction, ...] = ()
+    google_sheets: SheetsSettings = SheetsSettings()
 
     @property
     def working_root(self) -> Path:
@@ -48,9 +50,17 @@ def load_workspace_settings(path: Path = SETTINGS_FILE) -> WorkspaceSettings:
                 directions.append(Direction(**fields))
             except TypeError:
                 continue
+    raw_sheets = value.get("google_sheets")
+    sheets = SheetsSettings()
+    if isinstance(raw_sheets, dict):
+        sheets = SheetsSettings(**{
+            key: item for key, item in raw_sheets.items()
+            if key in asdict(sheets) and isinstance(item, str)
+        })
     return WorkspaceSettings(
         working_parent=str(value.get("working_parent") or defaults.working_parent),
         directions=tuple(directions),
+        google_sheets=sheets,
     )
 
 

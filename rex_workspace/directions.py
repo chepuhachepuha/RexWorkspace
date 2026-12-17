@@ -8,8 +8,10 @@ LAYOUT_OPTIONS = {
     "none": "Без раскладки",
     "mug": "Автораскладка кружек",
     "manual": "Ручная раскладка",
+    "manual_local": "Ручная раскладка в папке поставки",
 }
 READY_FOLDER = "!READY"
+MANUAL_LOCAL_FOLDER = "!НАДО РАССТАВИТЬ ВРУЧНУЮ"
 
 
 def condition_values(value: str | tuple[str, ...] | list[str]) -> tuple[str, ...]:
@@ -77,9 +79,11 @@ class Direction:
     manual_outbox: str = ""
     except_categories: tuple[str, ...] = ()
     shop_destinations: tuple[ShopDestination, ...] = ()
+    default_shops: tuple[str, ...] = ()
+    default_marketplaces: tuple[str, ...] = ()
 
     def __post_init__(self):
-        for field in ("category", "shop", "marketplace", "except_categories"):
+        for field in ("category", "shop", "marketplace", "except_categories", "default_shops", "default_marketplaces"):
             value = getattr(self, field)
             if isinstance(value, list):
                 object.__setattr__(self, field, tuple(value))
@@ -88,14 +92,20 @@ class Direction:
         return self.enabled and not _includes(self.except_categories, category) and all(
             not condition_values(expected) or _includes(expected, actual)
             for expected, actual in ((self.category, category), (self.shop, shop), (self.marketplace, marketplace))
-        )
+        ) and self.final_folder_for(shop, marketplace) is not None
 
-    def final_folder_for(self, shop: str, marketplace: str = "") -> str:
+    def final_folder_for(self, shop: str, marketplace: str = "") -> str | None:
+        if self.layout == "manual_local":
+            return self.final_folder
+        default = self.final_folder if (
+            (not self.default_shops or _includes(self.default_shops, shop))
+            and (not self.default_marketplaces or _includes(self.default_marketplaces, marketplace))
+        ) else None
         return next(
             (branch.final_folder for branch in self.shop_destinations
              if _includes(branch.shops, shop)
              and (not branch.marketplaces or _includes(branch.marketplaces, marketplace))),
-            self.final_folder,
+            default,
         )
 
     def validate(self, root: Path) -> None:
@@ -103,6 +113,8 @@ class Direction:
             raise ValueError("Укажите название и тип раскладки")
         if Path(self.key).name != self.key or self.key in {"", ".", ".."}:
             raise ValueError("Недопустимый идентификатор направления")
+        if self.layout == "manual_local":
+            return
         final_paths = {final_directory(root, self.final_folder)}
         assigned = {}
         direction_platforms = {value.strip().casefold() for value in condition_values(self.marketplace)}

@@ -7,13 +7,15 @@ from PySide6.QtWidgets import (QVBoxLayout, QHBoxLayout, QPushButton,
                              QGroupBox, QFileDialog)
 from PySide6.QtCore import Qt
 from . import config_manager
+from .special_sizes import size_deltas, size_key
 from .. import design_tokens as t
 from ..theme import equip_icon, inset, set_ui
 
 class ResizerSettingsWidget(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, trigu_shops=None):
         super().__init__(parent)
         self.current_store = None
+        self.trigu_shops = trigu_shops
         self._loading_personalization = False
         self.init_ui()
         self.refresh_store_buttons()
@@ -32,7 +34,7 @@ class ResizerSettingsWidget(QWidget):
         self.stores_layout.addStretch()
         self.scroll_stores.setWidget(self.scroll_content)
 
-        btn_add_store = QPushButton("➕ Добавить магазин")
+        btn_add_store = QPushButton("Добавить пресет")
         btn_add_store.clicked.connect(self.add_store_dialog)
         left_layout.addWidget(self.lbl_stores)
         left_layout.addWidget(self.scroll_stores)
@@ -46,10 +48,19 @@ class ResizerSettingsWidget(QWidget):
         self.cfg_container = QWidget()
         cfg_layout = QVBoxLayout(self.cfg_container)
 
-        self.btn_del_store = QPushButton("🗑 Удалить текущий магазин")
+        self.btn_del_store = QPushButton("Удалить пресет")
         set_ui(self.btn_del_store, role="destructive")
         self.btn_del_store.clicked.connect(self.remove_store_dialog)
-        cfg_layout.addWidget(self.btn_del_store)
+        preset_actions = QHBoxLayout()
+        preset_actions.setSpacing(t.ACTION_GAP)
+        self.btn_rename_preset = set_ui(QPushButton("Переименовать…"), role="secondary")
+        self.btn_copy_preset = set_ui(QPushButton("Копировать…"), role="secondary")
+        self.btn_rename_preset.clicked.connect(self.rename_preset)
+        self.btn_copy_preset.clicked.connect(self.copy_preset)
+        for action in (self.btn_rename_preset, self.btn_copy_preset, self.btn_del_store):
+            preset_actions.addWidget(action)
+        preset_actions.addStretch()
+        cfg_layout.addLayout(preset_actions)
 
         # === ТИП ===
         row_type = QHBoxLayout()
@@ -89,8 +100,11 @@ class ResizerSettingsWidget(QWidget):
         row_place.addWidget(self.btn_add_place)
         cfg_layout.addLayout(row_place)
 
-        self.tbl_sizes = QTableWidget(0, 3)
-        self.tbl_sizes.setHorizontalHeaderLabels(("Размер", "Ширина (см)", "Высота (см)"))
+        self.tbl_sizes = QTableWidget(0, 5)
+        self.tbl_sizes.setHorizontalHeaderLabels(
+            ("Размер футболки", "Ширина (см)", "Высота (см)", "Δ ширины (см)", "Δ высоты (см)")
+        )
+        self.tbl_sizes.itemChanged.connect(self._update_size_deltas)
         self.tbl_sizes.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         cfg_layout.addWidget(self.tbl_sizes, 1)
 
@@ -104,6 +118,18 @@ class ResizerSettingsWidget(QWidget):
         self.btn_save.clicked.connect(self.save_current_preset)
         table_actions.addWidget(add_size)
         table_actions.addWidget(delete_size)
+        self.btn_move_size_up = set_ui(QPushButton("↑"), role="secondary")
+        self.btn_move_size_down = set_ui(QPushButton("↓"), role="secondary")
+        for button, step, title in (
+            (self.btn_move_size_up, -1, "Переместить размер выше"),
+            (self.btn_move_size_down, 1, "Переместить размер ниже"),
+        ):
+            button.setAccessibleName(title)
+            button.setToolTip(title)
+            button.clicked.connect(lambda _, offset=step: self.move_size_row(offset))
+            table_actions.addWidget(button)
+        self.tbl_sizes.currentCellChanged.connect(self._update_move_actions)
+        self._update_move_actions()
         table_actions.addStretch()
         table_actions.addWidget(self.btn_save)
         cfg_layout.addLayout(table_actions)
@@ -193,6 +219,13 @@ class ResizerSettingsWidget(QWidget):
         auto_path_row.addWidget(self.btn_excluded_stores)
         group_layout.addLayout(auto_path_row)
         personalization_layout.addWidget(group)
+
+        trigu_group = QGroupBox("Пресеты для магазинов Trigu")
+        trigu_layout = QVBoxLayout(trigu_group)
+        self.btn_trigu_presets = set_ui(QPushButton("Привязать магазины…"), role="secondary")
+        self.btn_trigu_presets.clicked.connect(self._open_trigu_presets)
+        trigu_layout.addWidget(self.btn_trigu_presets, alignment=Qt.AlignmentFlag.AlignLeft)
+        personalization_layout.addWidget(trigu_group)
 
         colors_group = QGroupBox("Цветовая маркировка")
         colors_layout = QVBoxLayout(colors_group)
@@ -294,6 +327,12 @@ class ResizerSettingsWidget(QWidget):
         from .personalization_dialogs import StoreRoutesDialog
         StoreRoutesDialog(self).exec()
 
+    def _open_trigu_presets(self):
+        from ..articles.core.trigu_api import load_known_shops
+        from .personalization_dialogs import TriguPresetsDialog
+        shops = load_known_shops() | set(self.trigu_shops() if self.trigu_shops else ())
+        TriguPresetsDialog(shops, self).exec()
+
     def refresh_store_buttons(self):
         while self.stores_layout.count() > 1:
             item = self.stores_layout.takeAt(0)
@@ -369,8 +408,30 @@ class ResizerSettingsWidget(QWidget):
         if ok and config_manager.add_store(name.strip()):
             self.refresh_store_buttons()
 
+    def rename_preset(self):
+        self._change_preset_name(copy=False)
+
+    def copy_preset(self):
+        self._change_preset_name(copy=True)
+
+    def _change_preset_name(self, *, copy):
+        source = self.current_store
+        title = "Копировать пресет" if copy else "Переименовать пресет"
+        default = f"{source} — копия" if copy else source
+        name, accepted = QInputDialog.getText(self, title, "Название пресета", text=default)
+        if not accepted:
+            return
+        if not config_manager.change_preset_name(source, name, copy=copy):
+            QMessageBox.warning(self, title, "Введите уникальное название пресета.")
+            return
+        self.refresh_store_buttons()
+        if not copy:
+            self.current_store = name.strip()
+            self.lbl_info.setText(self.current_store)
+
     def load_sizes_table(self):
         if not self.current_store: return
+        self.tbl_sizes.blockSignals(True)
         self.tbl_sizes.setRowCount(0)
         sizes = config_manager.get_sizes_for(self.current_store, self.cmb_type.currentText(), self.cmb_place.currentText())
         for size, dims in sizes.items():
@@ -381,6 +442,23 @@ class ResizerSettingsWidget(QWidget):
             self.tbl_sizes.setItem(r, 2, QTableWidgetItem("" if dims[1] is None else str(dims[1])))
             for c in range(3):
                 self.tbl_sizes.item(r, c).setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.tbl_sizes.blockSignals(False)
+        self._update_size_deltas()
+        self._update_move_actions()
+
+    def _update_size_deltas(self, item=None):
+        if item is not None and item.column() >= 3:
+            return
+        rows = [tuple(
+            cell.text() if (cell := self.tbl_sizes.item(row, column)) is not None else ""
+            for column in (1, 2)
+        ) for row in range(self.tbl_sizes.rowCount())]
+        for row, deltas in enumerate(size_deltas(rows)):
+            for column, delta in enumerate(deltas, start=3):
+                value = QTableWidgetItem("—" if delta is None else f"{delta:+g}" if delta else "0")
+                value.setFlags(value.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                value.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.tbl_sizes.setItem(row, column, value)
 
     def add_size_row(self):
         r = self.tbl_sizes.rowCount()
@@ -394,10 +472,33 @@ class ResizerSettingsWidget(QWidget):
     def delete_selected_row(self):
         rows = {i.row() for i in self.tbl_sizes.selectedItems()}
         for r in sorted(rows, reverse=True): self.tbl_sizes.removeRow(r)
+        self._update_size_deltas()
+        self._update_move_actions()
+
+    def _update_move_actions(self):
+        row = self.tbl_sizes.currentRow()
+        self.btn_move_size_up.setEnabled(row > 0)
+        self.btn_move_size_down.setEnabled(0 <= row < self.tbl_sizes.rowCount() - 1)
+
+    def move_size_row(self, offset):
+        row = self.tbl_sizes.currentRow()
+        target = row + offset
+        if row < 0 or not 0 <= target < self.tbl_sizes.rowCount():
+            return
+        self.tbl_sizes.blockSignals(True)
+        for column in range(3):
+            current = self.tbl_sizes.takeItem(row, column)
+            other = self.tbl_sizes.takeItem(target, column)
+            self.tbl_sizes.setItem(row, column, other)
+            self.tbl_sizes.setItem(target, column, current)
+        self.tbl_sizes.blockSignals(False)
+        self.tbl_sizes.setCurrentCell(target, min(self.tbl_sizes.currentColumn(), 2))
+        self._update_size_deltas()
 
     def save_current_preset(self):
         if not self.current_store: return
         sizes = {}
+        size_keys = set()
         errors = []
         for r in range(self.tbl_sizes.rowCount()):
             item_size = self.tbl_sizes.item(r, 0)
@@ -412,7 +513,7 @@ class ResizerSettingsWidget(QWidget):
             if not size:
                 errors.append(f"Строка {r + 1}: не указан размер футболки")
                 continue
-            if size in sizes:
+            if size_key(size) in size_keys:
                 errors.append(f"Строка {r + 1}: размер «{size}» указан повторно")
                 continue
             try:
@@ -428,6 +529,7 @@ class ResizerSettingsWidget(QWidget):
                 errors.append(f"Размер «{size}»: значения должны быть положительными числами")
                 continue
             sizes[size] = [w, h]
+            size_keys.add(size_key(size))
         if errors:
             QMessageBox.warning(self, "Проверьте размеры", "\n".join(errors))
             return

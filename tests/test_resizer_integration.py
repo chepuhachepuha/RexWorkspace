@@ -8,14 +8,16 @@ from unittest.mock import patch
 from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QHeaderView, QLabel, QMessageBox, QPushButton, QTableWidget
+from PySide6.QtWidgets import QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox, QPushButton, QTableWidget
 
 from rex_workspace.app import MainWindow, create_application
 from rex_workspace import design_tokens as tokens
 from rex_workspace.resizer import config_manager, database, image_core
 from rex_workspace.resizer.database_window import DatabaseWindow
 from rex_workspace.resizer.main_window import ImagePreviewDialog, OUTPUT_FOLDER_NAME
+from rex_workspace.resizer.personalization_dialogs import TriguPresetsDialog
 from rex_workspace.resizer.settings_window import ResizerSettingsWidget
+from rex_workspace.resizer.special_sizes import Anchor, calculate_sizes, closest_references
 from rex_workspace.resizer.storage import prepare_data
 from rex_workspace.theme import ActionBar
 from rex_workspace.workflow import WorkflowJob, WorkflowRepository, WorkflowStage
@@ -51,6 +53,41 @@ class ResizerIntegrationTests(unittest.TestCase):
         config_manager.add_store(store)
         config_manager.save_sizes_for(store, "Обычные", "Грудь", {"M": [2.54, None], "L": [3, None]})
         self.page.refresh_settings()
+
+    def test_preset_management_from_settings(self):
+        self.add_store("Оригинал")
+        config_manager.save_sizes_for("Оригинал", "Обычные", "Грудь", {"M": [4, None], "L": [6, None]})
+        config_manager.remember_folder_store_alias("метка", "Оригинал")
+        config_manager.save_store_output_routes("Оригинал", "Готовые", {})
+        dialog = TriguPresetsDialog({"Первый", "Второй"}, self.page)
+        for combo in dialog.assignments.values():
+            combo.setCurrentText("Оригинал")
+        dialog.accept()
+
+        settings = ResizerSettingsWidget()
+        settings.select_store("Оригинал")
+        with patch.object(QInputDialog, "getText", return_value=("Копия", True)):
+            settings.btn_copy_preset.click()
+        self.assertEqual(config_manager.get_sizes_for("Копия", "Обычные", "Грудь"), {"M": [4, None], "L": [6, None]})
+        with patch.object(QInputDialog, "getText", return_value=("Переименован", True)):
+            settings.btn_rename_preset.click()
+        self.assertEqual(config_manager.get_folder_store_alias("метка"), "Переименован")
+        self.assertEqual(config_manager.get_store_output_route("Переименован", "Обычные"), "Готовые")
+        self.assertEqual(config_manager.get_trigu_preset_links(), {"Первый": "Переименован", "Второй": "Переименован"})
+
+        table = settings.tbl_sizes
+        table.setCurrentCell(1, 0)
+        settings.btn_move_size_up.click()
+        self.assertEqual([table.item(row, 0).text() for row in range(2)], ["L", "M"])
+        self.assertEqual(table.item(1, 3).text(), "-2")
+        with patch.object(QMessageBox, "information"):
+            settings.btn_save.click()
+        self.assertEqual(list(config_manager.get_sizes_for("Переименован", "Обычные", "Грудь")), ["L", "M"])
+        self.assertEqual(list(config_manager.get_sizes_for("Копия", "Обычные", "Грудь")), ["M", "L"])
+        database.save_override("ART", "M", 8, None, "Оригинал", "Грудь", "Обычные")
+        source = self.make_print("Поставка")
+        self.assertEqual(self.page._make_data(source, "Переименован")["width"], "8.0")
+        self.assertEqual(self.page._make_data(source, "Копия")["width"], "4")
 
     def test_store_popup_fits_names_and_scrolls_only_for_tall_lists(self):
         stores = {
@@ -182,7 +219,7 @@ class ResizerIntegrationTests(unittest.TestCase):
         config_manager.set_personalization(True, True)
         config_manager.save_store_output_routes("Магазин", "Все", {"Особенные": "Ручные"})
         first = self.make_print("Поставка [WB] [TAG]")
-        second = self.make_print("Поставка [WB] [TAG]", "2. ART [L].png")
+        second = self.make_print("Поставка [WB] [TAG]", "2. OTHER [L].png")
         self.assertTrue(self.page.add_paths([str(first.parent)]))
         self.page.apply_global_store("Магазин")
         self.assertEqual(config_manager.get_folder_store_alias(" tag "), "Магазин")
@@ -292,6 +329,105 @@ class ResizerIntegrationTests(unittest.TestCase):
         self.assertEqual(database.get_override("ART", "M", "Второй")["width"], 8)
         self.assertEqual(database.get_override("ART", "M", "Второй")["fields"], {"width"})
         self.assertEqual(database.get_override("ART", "M", "Первый")["width"], 5)
+
+    def test_special_grading_saves_only_the_manual_anchor_and_reloads_current_preset(self):
+        first = self.make_print("Первая поставка")
+        second = self.make_print("Первая поставка", "2. ART [L].png")
+        back = self.make_print("Первая поставка", "3. ART [L СПИНА].png")
+        self.add_store()
+        config_manager.save_sizes_for("Магазин", "Обычные", "Грудь", {"M": [5, 6], "L": [7, 9]})
+        config_manager.save_sizes_for("Магазин", "Дети", "Грудь", {"M": [3, 4], "L": [4, 8]})
+        config_manager.save_sizes_for("Магазин", "Дети", "Спина", {"L": [15, 16]})
+        self.page.add_paths([str(first), str(second), str(back)])
+        self.page.apply_global_store("Магазин")
+        self.page.table.cellWidget(2, 4).setCurrentText("Дети")
+        self.window.show()
+        self.app.processEvents()
+        self.page.table.setCurrentCell(0, 6)
+        self.page.table.setFocus()
+        self.page.table.editItem(self.page.table.item(0, 6))
+        editor = self.page.table.focusWidget()
+        self.assertIsInstance(editor, QLineEdit)
+        self.assertEqual(editor.text(), "5")
+        editor.selectAll()
+        QTest.keyClicks(editor, "3.5")
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertEqual(self.page.table.cellWidget(1, 4).currentText(), "Особенные")
+        self.assertEqual(self.page.table.item(1, 6).text(), "4.5")
+        self.assertEqual(self.page.table.item(1, 7).text(), "")
+        self.assertEqual(self.page.table.item(2, 6).text(), "15")
+        with patch.object(QMessageBox, "information"):
+            self.page.process_current.click()
+            self.assertTrue(self.page.worker.wait(5000))
+            self.app.processEvents()
+        with Image.open(first.parent / OUTPUT_FOLDER_NAME / f"{second.stem}_print_300dpi.png") as result:
+            self.assertEqual(result.width, round(4.5 / 2.54 * 300))
+        scope = ("Магазин", "ART", "Грудь")
+        state = database.get_special_state([scope])
+        self.assertEqual(state[scope][0], {"m": Anchor("m", 3.5, None, "Дети")})
+        self.assertIsNone(database.get_override("ART", "L", "Магазин")["width"])
+
+        config_manager.save_sizes_for("Магазин", "Дети", "Грудь", {"M": [2, 4], "L": [6, 8], "XL": [9, 9]})
+        self.page.single_files.clear()
+        third = self.make_print("Вторая поставка", "3. ART [XL].png")
+        self.page.add_paths([str(third)])
+        self.page.apply_global_store("Магазин")
+        self.assertEqual(self.page.table.item(0, 6).text(), "10.5")
+        self.add_store("Второй")
+        self.page.apply_global_store("Второй")
+        self.assertEqual(self.page.table.item(0, 6).text(), "")
+
+    def test_special_conflict_keeps_manual_sizes_until_a_source_is_chosen(self):
+        first = self.make_print("Поставка")
+        second = self.make_print("Поставка", "2. ART [L].png")
+        third = self.make_print("Поставка", "3. ART [XL].png")
+        self.add_store()
+        config_manager.save_sizes_for("Магазин", "Обычные", "Грудь", {"M": [4, 8], "L": [6, 9], "XL": [9, 10]})
+        self.page.add_paths([str(first), str(second), str(third)])
+        self.page.apply_global_store("Магазин")
+        self.page.table.item(0, 6).setText("5")
+        self.page.table.item(1, 6).setText("8")
+        self.assertEqual([self.page.table.item(row, 6).text() for row in range(3)], ["5", "8", ""])
+        self.assertIn("выбора", self.page.table.item(2, 6).toolTip())
+        with patch.object(QInputDialog, "getItem", return_value=("M · 5 см", True)):
+            self.page.choose_special_anchor.click()
+        self.assertEqual([self.page.table.item(row, 6).text() for row in range(3)], ["5", "8", "10.0"])
+        with patch.object(QMessageBox, "information"):
+            self.page.process_current.click()
+            self.assertTrue(self.page.worker.wait(5000))
+            self.app.processEvents()
+        self.page.single_files.clear()
+        self.page.add_paths([str(third)])
+        self.page.apply_global_store("Магазин")
+        self.assertEqual(self.page.table.item(0, 6).text(), "10.0")
+
+    def test_special_deltas_and_ambiguous_or_incomplete_references(self):
+        self.add_store()
+        settings = ResizerSettingsWidget()
+        settings.select_store("Магазин")
+        settings.cmb_type.setCurrentText("Обычные")
+        settings.cmb_place.setCurrentText("Грудь")
+        table = settings.tbl_sizes
+        self.assertEqual(table.horizontalHeaderItem(0).text(), "Размер футболки")
+        self.assertEqual(table.item(1, 3).text(), "+0.46")
+        self.assertEqual(table.item(1, 4).text(), "—")
+        self.assertFalse(table.item(1, 3).flags() & Qt.ItemFlag.ItemIsEditable)
+        table.item(0, 1).setText("4")
+        self.assertEqual(table.item(1, 3).text(), "-1")
+
+        references = {
+            "Обычные": {"m": (5, 6), "s": (2, None), "l": (8, 7), "xl": (10, 10)},
+            "Дети": {"m": (3, 6), "l": (5, 8)},
+            "Тот же шаг": {"m": (3, 6), "l": (5, 8)},
+        }
+        self.assertEqual(closest_references(references, "M", {"width": 4}), ["Обычные", "Дети"])
+        self.assertEqual(closest_references(references, "M", {"width": 4, "height": 6}), ["Обычные", "Дети"])
+        sizes = calculate_sizes(references, [Anchor("M", 2, 5, "Обычные")], {})
+        self.assertEqual(sizes.for_size("S"), (None, None))
+        self.assertEqual(sizes.invalid_sizes["width"], {"s"})
+        self.assertEqual(sizes.for_size("L"), (5, 6))
+        self.assertEqual(calculate_sizes({}, [Anchor("M", 2, None, "Дети")], {}).for_size("M"), (2, None))
 
     def test_store_type_placement_select_size_table(self):
         source = self.make_print("Поставка")
@@ -410,6 +546,9 @@ class ResizerIntegrationTests(unittest.TestCase):
         database.save_override("ART", "M", 8, None, "Два", "Грудь", "Обычные", "Два")
         dialog = ImagePreviewDialog(str(path), "ART", "Один", self.page)
         self.assertEqual([label.width() for label in dialog.findChildren(QLabel, "imagePreview")], [422, 422])
+        with patch.object(tokens, "RESIZER_PREVIEW_HEIGHT_SCALE", 1.0):
+            baseline = ImagePreviewDialog(str(path), "ART", "Один", self.page)
+        self.assertEqual(dialog.height(), min(round(baseline.height() * 1.2), dialog.screen().availableGeometry().height()))
         self.assertTrue(any(label.text() == "DPI: 150.0 × 150.0" for label in dialog.findChildren(QLabel)))
         table = dialog.findChild(QTableWidget)
         self.assertEqual(table.item(0, 3).text(), "Один")

@@ -5,6 +5,7 @@ import threading
 from contextlib import closing, contextmanager
 
 from .storage import DATA_DIR
+from .special_sizes import Anchor, size_key
 
 
 DB_PATH = DATA_DIR / "history.db"
@@ -52,6 +53,19 @@ def initialize_history():
             """)
             _migrate_legacy_json(connection)
             _isolate_store_history(connection)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS special_anchors (
+                    store TEXT NOT NULL, article TEXT NOT NULL, placement TEXT NOT NULL,
+                    size TEXT NOT NULL, width REAL, height REAL, reference TEXT NOT NULL,
+                    PRIMARY KEY (store, article, placement, size)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS special_choices (
+                    store TEXT NOT NULL, article TEXT NOT NULL, placement TEXT NOT NULL,
+                    choices TEXT NOT NULL, PRIMARY KEY (store, article, placement)
+                )
+            """)
         _initialized_path = current_path
 
 
@@ -238,14 +252,52 @@ def save_print_sizes(base_name: str, sizes: dict, store: str):
     if not store:
         raise ValueError("Выберите магазин")
     with _connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        previous_placements = {size_key(row["size_code"]): row["placement"] for row in connection.execute("""
+            SELECT size_code, placement FROM print_sizes WHERE store_scope = ? AND base_name = ?
+        """, (store, base_name))}
         connection.execute("DELETE FROM print_sizes WHERE store_scope = ? AND base_name = ?", (store, base_name))
         for size, values in sizes.items():
             _upsert(connection, store, base_name, size, values)
+        edited_sizes = {size_key(size): values for size, values in sizes.items()}
+        anchors = connection.execute(
+            "SELECT * FROM special_anchors WHERE store = ? AND article = ?", (store, base_name),
+        ).fetchall()
+        for anchor in anchors:
+            values = edited_sizes.get(anchor["size"])
+            edited_placement = values.get("placement") if values else None
+            if values is None or (
+                edited_placement != anchor["placement"] == previous_placements.get(anchor["size"])
+            ) or (edited_placement == anchor["placement"] and any(
+                anchor[axis] is not None and values.get(axis) != anchor[axis] for axis in ("width", "height")
+            )):
+                connection.execute("""
+                    DELETE FROM special_anchors WHERE store = ? AND article = ? AND placement = ? AND size = ?
+                """, (store, base_name, anchor["placement"], anchor["size"]))
 
 
-def save_batch_overrides(overrides: list):
+def get_special_state(scopes):
+    result = {}
+    if not scopes:
+        return result
+    with _connect() as connection:
+        for scope in scopes:
+            rows = connection.execute("""
+                SELECT size, width, height, reference FROM special_anchors
+                WHERE store = ? AND article = ? AND placement = ? ORDER BY size
+            """, scope)
+            anchors = {row["size"]: Anchor(*row) for row in rows}
+            if anchors:
+                choice = connection.execute("""
+                    SELECT choices FROM special_choices WHERE store = ? AND article = ? AND placement = ?
+                """, scope).fetchone()
+                result[scope] = (anchors, json.loads(choice["choices"]) if choice else {})
+    return result
+
+
+def save_batch_overrides(overrides: list, special_edits=()):
     """Merge explicit edits from a completed batch without replacing other fields."""
-    if not overrides:
+    if not overrides and not special_edits:
         return
     with _connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -263,6 +315,22 @@ def save_batch_overrides(overrides: list):
             merged["placement"] = placement
             merged["fields"] = fields | values["fields"]
             _upsert(connection, store, base, row["size_code"] if row is not None else size, merged)
+        for scope, anchor, choices in special_edits:
+            if anchor is not None and anchor.width is None and anchor.height is None:
+                connection.execute("""
+                    DELETE FROM special_anchors WHERE store = ? AND article = ? AND placement = ? AND size = ?
+                """, (*scope, size_key(anchor.size)))
+            elif anchor is not None:
+                connection.execute("""
+                    INSERT INTO special_anchors VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(store, article, placement, size) DO UPDATE SET
+                    width = excluded.width, height = excluded.height, reference = excluded.reference
+                """, (*scope, size_key(anchor.size), anchor.width, anchor.height, anchor.reference))
+            if choices is not None:
+                connection.execute("""
+                    INSERT INTO special_choices VALUES (?, ?, ?, ?)
+                    ON CONFLICT(store, article, placement) DO UPDATE SET choices = excluded.choices
+                """, (*scope, json.dumps(choices)))
 
 
 def _upsert(connection, store, base, size, values):

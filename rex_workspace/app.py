@@ -70,6 +70,8 @@ from .articles.gui.dialogs.load_supplies_dialog import LoadSuppliesDialog
 from .directions_settings import DirectionsSettings
 from .directions import condition_values
 from .folder_names import suggested_name
+from .google_sheets import SheetsSettings
+from .counts_page import OrderCountsPage
 from .parsing import ParsedArticle, ParsedDelivery, PdfIngestionService, parse_delivery
 from .mug_layout_engine import (
     SUPPORTED_EXTENSIONS as MUG_IMAGE_EXTENSIONS,
@@ -1450,11 +1452,22 @@ from .articles_page import ArticlesPage, ArticlesSettingsWidget
 
 
 class FinalProcessingPage(RouteReviewPage):
+    back_requested = Signal()
+
     def __init__(self, workflow: WorkflowCoordinator | None = None, parent=None):
         self.workflow = workflow
         items = self._workflow_items() if workflow else DEMO_FINAL_RESULTS
         super().__init__("Финальная обработка", "Конечные результаты", items, parent)
         if workflow:
+            root = self.layout()
+            title = root.takeAt(0).widget()
+            header = QHBoxLayout()
+            header.setSpacing(t.ITEM_GAP)
+            back = button("Назад")
+            back.clicked.connect(self.back_requested)
+            header.addWidget(back)
+            header.addWidget(title, 1)
+            root.insertLayout(0, header)
             self.open_folder = button("Открыть папку", "secondaryButton")
             self.open_folder.clicked.connect(self._open_result_folder)
             self.reload_results = button("Обновить файлы", "secondaryButton")
@@ -1530,7 +1543,7 @@ class FinalProcessingPage(RouteReviewPage):
 
     def select_direction(self, job_id, key):
         for index, item in enumerate(self.items):
-            if item.workflow_id == job_id and item.source_node == key:
+            if item.workflow_id == job_id and (item.source_node or "") == key:
                 self.select_delivery(index)
                 break
 
@@ -3012,12 +3025,14 @@ class SettingsPage(QWidget):
         tabs.addTab(scroll_content(self._general_tab()), "Общее")
         self.articles_settings = ArticlesSettingsWidget()
         tabs.addTab(self.articles_settings, "RexArticles")
-        self.resizer_settings = ResizerSettingsWidget()
+        self.resizer_settings = ResizerSettingsWidget(trigu_shops=lambda: (
+            supply.shop for supply in self.trigu_catalog if supply.shop
+        ))
         tabs.addTab(scroll_content(self.resizer_settings), "RexResizer")
         self.api_settings = self.articles_settings.api_tab
         self.articles_settings.tabs.removeTab(self.articles_settings.tabs.indexOf(self.api_settings))
         tabs.addTab(self.api_settings, "API")
-        self.directions_settings = DirectionsSettings(self.workspace_settings, self._direction_choices)
+        self.directions_settings = DirectionsSettings(self.workspace_settings, self._direction_choices, workflow=self.workflow)
         self.directions_settings.changed.connect(self._save_directions)
         tabs.addTab(self.directions_settings, "Направления")
         tabs.currentChanged.connect(self._settings_tab_changed)
@@ -3062,6 +3077,7 @@ class SettingsPage(QWidget):
         for rule in self.workspace_settings.directions:
             platforms = condition_values(rule.marketplace) or ("",)
             selections = [(condition_values(rule.shop), platforms)]
+            selections.append((rule.default_shops, rule.default_marketplaces or platforms))
             selections.extend((branch.shops, branch.marketplaces or platforms) for branch in rule.shop_destinations)
             for shops, markets in selections:
                 for market in markets:
@@ -3079,6 +3095,9 @@ class SettingsPage(QWidget):
 
     def _save_directions(self, directions):
         self._save_settings(replace(self.workspace_settings, directions=directions))
+
+    def save_sheets_settings(self, sheets: SheetsSettings):
+        self._save_settings(replace(self.workspace_settings, google_sheets=sheets))
 
     def _save_settings(self, settings):
         with operation("SETTINGS", "Сохранение настроек Workspace", directions=len(settings.directions)) as diagnostic:
@@ -3189,7 +3208,6 @@ class NavigationButton(QPushButton):
             "Маршруты поставок": "supplies.svg",
             "RexArticles": "search.svg",
             "RexResizer": "resizer.svg",
-            "Финальная обработка": "final-processing.svg",
             "Автораскладка принтов кружек": "mug-layout.svg",
             "История": "history.svg",
             "Настройки": "settings.svg",
@@ -3226,7 +3244,7 @@ class Sidebar(QFrame):
         ("▣", "Маршруты поставок"),
         ("⌕", "RexArticles"),
         ("↔", "RexResizer"),
-        ("➜", "Финальная обработка"),
+        ("∑", "Подсчет"),
         ("▦", "Автораскладка принтов кружек"),
         ("◷", "История"),
         ("⚙", "Настройки"),
@@ -3324,17 +3342,23 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(SuppliesPage(self.ingestion, self.workflow))
         self.pages.addWidget(ArticlesPage(self.ingestion, self.workflow))
         self.pages.addWidget(ResizerPage(workflow=self.workflow))
-        self.pages.addWidget(FinalProcessingPage(self.workflow))
+        self.order_counts_page = OrderCountsPage(self.workflow)
+        self.pages.addWidget(self.order_counts_page)
         self.pages.addWidget(MugLayoutPage(mug_preset_store, preferences_store=mug_preferences_store, workflow=self.workflow))
         self.pages.addWidget(HistoryPage(self.workflow))
         self.pages.addWidget(SettingsPage(self.workspace_settings, workflow=self.workflow))
+        self.final_processing_page = FinalProcessingPage(self.workflow)
+        self.pages.addWidget(self.final_processing_page)
+        self.final_processing_page.back_requested.connect(self.sidebar.buttons[0].click)
         self.articles_page = self.pages.widget(1)
         self.resizer_page = self.pages.widget(2)
         self.mug_layout_page = self.pages.widget(4)
         self.settings_page = self.pages.widget(6)
+        self.order_counts_page.sheets_settings_changed.connect(self.settings_page.save_sheets_settings)
         self.articles_page.busy_changed.connect(lambda busy: self.settings_page.articles_settings.setEnabled(not busy))
         self.articles_page.pdf_import_requested.connect(self.open_pdf_import)
         self.articles_page.trigu_catalog_changed.connect(self.settings_page.set_trigu_catalog)
+        self.articles_page.trigu_catalog_changed.connect(self.order_counts_page.remember_catalog)
         self.pages.widget(0).open_stage.connect(self._open_workflow_stage)
         self.pages.widget(0).load_requested.connect(self._load_supplies_from_routes)
         self.pages.widget(0).removed.connect(self._refresh_after_removal)
@@ -3358,25 +3382,30 @@ class MainWindow(QMainWindow):
         margin = t.SECTION_GAP if available < t.COMPACT_BREAKPOINT else t.PAGE_INSET
         for layout in (
             self.articles_page.work_area.layout(), self.resizer_page.work_area.layout(),
-            self.mug_layout_page.layout(),
+            self.mug_layout_page.layout(), self.order_counts_page.layout(),
             self.pages.widget(5).layout(), self.settings_page.layout(),
         ):
             inset(layout, margin)
 
     def _workspace_settings_changed(self, settings: WorkspaceSettings) -> None:
+        sheets_changed = self.workspace_settings.google_sheets != settings.google_sheets
         self.workspace_settings = settings
         self.workflow.settings = settings
+        if sheets_changed:
+            self.order_counts_page.connect_book()
         self.articles_page._sync_output_folder()
         self.articles_page.refresh_directions()
         self.pages.widget(0).refresh_workflow_jobs()
 
     def _open_workflow_stage(self, stage: str, job_id: str, key: str) -> None:
+        if stage in {WorkflowStage.MANUAL_SEND.value, WorkflowStage.MANUAL_WAIT.value, WorkflowStage.FINAL_REVIEW.value}:
+            self.sidebar.buttons[0].setChecked(True)
+            self.pages.setCurrentWidget(self.final_processing_page)
+            self.final_processing_page.select_direction(job_id, key)
+            return
         index = {
             WorkflowStage.ARTICLES_REVIEW.value: 1,
             WorkflowStage.RESIZER_REVIEW.value: 2,
-            WorkflowStage.MANUAL_SEND.value: 3,
-            WorkflowStage.MANUAL_WAIT.value: 3,
-            WorkflowStage.FINAL_REVIEW.value: 3,
             WorkflowStage.MUG_LAYOUT_REVIEW.value: 4,
         }.get(stage)
         if index is not None:
@@ -3396,7 +3425,12 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def _navigate(self, index: int) -> None:
-        with operation("UI", "Навигация", page=Sidebar.NAVIGATION[index][1], previous=Sidebar.NAVIGATION[self.pages.currentIndex()][1]):
+        previous = (
+            ROUTE_STAGE_LABELS[WorkflowStage.FINAL_REVIEW]
+            if self.pages.currentWidget() is self.final_processing_page
+            else Sidebar.NAVIGATION[self.pages.currentIndex()][1]
+        )
+        with operation("UI", "Навигация", page=Sidebar.NAVIGATION[index][1], previous=previous):
             self.pages.setCurrentIndex(index)
 
     def _refresh_page(self, index: int) -> None:
@@ -3478,7 +3512,7 @@ class MainWindow(QMainWindow):
         self.articles_page.refresh_workflow_jobs()
         self.resizer_page.refresh_directions()
         self.mug_layout_page.refresh_workflow_jobs()
-        self.pages.widget(3).refresh_workflow_jobs()
+        self.final_processing_page.refresh_workflow_jobs()
 
 
 def create_application(argv=None) -> QApplication:

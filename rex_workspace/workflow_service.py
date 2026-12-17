@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
-from .directions import DEFAULT_DIRECTION, READY_FOLDER, condition_values, final_directory, working_directory
+from .directions import DEFAULT_DIRECTION, MANUAL_LOCAL_FOLDER, READY_FOLDER, condition_values, final_directory, working_directory
 from .articles.core.logger import log_event, operation
 from .file_operations import LocalRouteExecutor
 from .folder_names import learn_words, suggested_name
@@ -165,10 +165,10 @@ class WorkflowCoordinator:
             if not root.is_dir() or any(Path(value["copied_file"]).resolve().parent != root for value in positions):
                 raise ValueError("Проверьте папку найденных принтов")
             job.destination_folder_name = self.destination_folder_name(job)
+            job.print_folder = str(folder)
             runs = self.direction_preview(job)
             if not runs or any(run.error for run in runs):
                 raise ValueError(next((run.error for run in runs if run.error), "Маршрут поставки не рассчитан"))
-            job.print_folder = str(folder)
             job.artifacts = [value for value in job.artifacts if value.kind != "prints"]
             job.artifacts.append(WorkflowArtifact("prints", str(folder), "articles"))
             if any(rule.enabled for rule in self.settings.directions):
@@ -294,6 +294,9 @@ class WorkflowCoordinator:
                 if final_review:
                     plan = ExecutionPlan.from_dict(job.execution_plan)
                     run.final_path = next((action.path for action in plan.final_actions if action.artifact_kind == "prints"), "")
+                elif rule.layout == "manual_local":
+                    if job.print_folder:
+                        run.final_path = str(Path(job.print_folder).resolve() / MANUAL_LOCAL_FOLDER)
                 else:
                     effective_rule = replace(rule, final_folder=rule.final_folder_for(shop, marketplace), shop_destinations=())
                     effective_rule.validate(root)
@@ -440,7 +443,12 @@ class WorkflowCoordinator:
         with operation("WORKFLOW", "Финальная отправка направления", job_id=job_id, direction=key):
             job, run = self._direction(job_id, key, WorkflowStage.FINAL_REVIEW)
             try:
-                self._deliver_files(job, run, run.final_path)
+                source = Path(job.print_folder).resolve() if job.print_folder else None
+                if source and Path(run.final_path) == source / MANUAL_LOCAL_FOLDER:
+                    run_for_copy = replace(run, root=str(source))
+                else:
+                    run_for_copy = run
+                self._deliver_files(job, run_for_copy, run.final_path)
             except Exception as error:
                 self._direction_error(job, run, error)
                 raise

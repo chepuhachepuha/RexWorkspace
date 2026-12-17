@@ -13,7 +13,7 @@ from PySide6.QtGui import QColor, QDesktopServices, QPixmap
 from PIL import Image
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QGridLayout, QHeaderView, QHBoxLayout, QLabel,
-    QMessageBox, QProgressBar, QPushButton,
+    QInputDialog, QMessageBox, QProgressBar, QPushButton,
     QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
     QListWidget, QSizePolicy, QStackedWidget, QStyle,
 )
@@ -23,6 +23,10 @@ from . import database
 from . import image_core
 from .image_core import IMAGE_EXTENSIONS
 from .mockup_preview import MockupImages, mockup_label, show_mockup
+from .special_sizes import (
+    AXES, AXIS_LABELS, SPECIAL_TYPE, Anchor, calculate_sizes, closest_references,
+    positive_number, reference_tables, size_key,
+)
 from .. import design_tokens as t
 from ..directions import READY_FOLDER
 from ..articles.core.logger import current_operation_id, elapsed_ms, log_event, operation
@@ -88,22 +92,10 @@ class ImagePreviewDialog(QDialog):
         self.photo_key = photo_key
         self.mockup_label = mockup_label(t.RESIZER_MOCKUP_SIZE, self)
         layout.addWidget(self.mockup_label, 0, 0, Qt.AlignmentFlag.AlignTop)
-        if mockups is not None and photo_key:
-            mockups.ready.connect(self._mockup_ready)
-            show_mockup(self.mockup_label, mockups.get(photo_key))
-        else:
-            self.mockup_label.setText("Для позиции нет фото Trigu")
 
         image_label = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
         image_label.setObjectName("imagePreview")
         image_label.setFixedSize(image_width, image_height)
-        if pixmap.isNull():
-            image_label.setText("Не удалось загрузить изображение")
-        else:
-            image_label.setPixmap(pixmap.scaled(
-                image_width, image_height, Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            ))
         layout.addWidget(image_label, 0, 1, Qt.AlignmentFlag.AlignTop)
 
         info_panel = QWidget()
@@ -154,6 +146,24 @@ class ImagePreviewDialog(QDialog):
         else:
             layout.addWidget(info_panel, 0, 2)
         self.adjustSize()
+        base_height = self.height()
+        target = min(round(base_height * t.RESIZER_PREVIEW_HEIGHT_SCALE), self.screen().availableGeometry().height())
+        image_height += max(0, target - base_height)
+        self.mockup_label.setFixedHeight(image_height)
+        image_label.setFixedHeight(image_height)
+        self.resize(self.width(), target)
+        if mockups is not None and photo_key:
+            mockups.ready.connect(self._mockup_ready)
+            show_mockup(self.mockup_label, mockups.get(photo_key))
+        else:
+            self.mockup_label.setText("Для позиции нет фото Trigu")
+        if pixmap.isNull():
+            image_label.setText("Не удалось загрузить изображение")
+        else:
+            image_label.setPixmap(pixmap.scaled(
+                image_label.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            ))
 
     def _mockup_ready(self, key, pixmap):
         if key == self.photo_key:
@@ -227,6 +237,9 @@ class Worker(QThread):
                 database.save_batch_overrides([
                     task["override"] for task, success in zip(self.tasks, saved)
                     if success and task.get("override")
+                ], [
+                    task["special_edit"] for task, success in zip(self.tasks, saved)
+                    if success and task.get("special_edit")
                 ])
             except Exception as error:
                 diagnostic.update(status="error", error=error, reason="history_write")
@@ -247,6 +260,8 @@ class ResizerPage(QWidget):
         self.folder_groups = []
         self.single_files = []
         self.active_group = None
+        self._special_choices = {}
+        self._special_state = {}
         self._auto_candidate_paths = set()
         self.worker = None
         self._running_direction = None
@@ -386,6 +401,15 @@ class ResizerPage(QWidget):
         right = QVBoxLayout(right_panel)
         right.setContentsMargins(0, 0, 0, 0)
         right.addWidget(self.warning_banner)
+        self.special_warning = QLabel()
+        self.special_warning.setWordWrap(True)
+        self.special_warning.setStyleSheet(self.warning_banner.styleSheet())
+        self.special_warning.hide()
+        right.addWidget(self.special_warning)
+        self.choose_special_anchor = set_ui(QPushButton("Выбрать исходный размер"), role="secondary")
+        self.choose_special_anchor.clicked.connect(self._choose_special_anchor)
+        self.choose_special_anchor.hide()
+        right.addWidget(self.choose_special_anchor, alignment=Qt.AlignmentFlag.AlignLeft)
         right.addWidget(self.table)
         splitter.addWidget(right_panel)
         splitter.setStretchFactor(1, 1)
@@ -438,6 +462,9 @@ class ResizerPage(QWidget):
                 for data in group["files"]:
                     if not data.get("unsupported"):
                         self._resolve_data(data, config)
+                        if data.get("trigu_shop") and not data.get("store_selected"):
+                            preset = config_manager.preset_for_supply(data["supply_store"], data["trigu_shop"], config)
+                            self._set_store(data, preset, config)
         self._render()
         self._configure_auto_read()
         self.refresh_directions()
@@ -456,10 +483,15 @@ class ResizerPage(QWidget):
             key = (job.job_id, run.key)
             if key in existing:
                 continue
-            store = job.store if job.store != "Не определён" else ""
             config = config_manager.load_config()
+            supply_store = job.store if job.store != "Не определён" else ""
+            trigu_shop = job.articles_state.get("trigu_shop") or (
+                supply_store if job.articles_state.get("trigu_number") else ""
+            )
+            trigu_shop = trigu_shop.strip()
+            store = config_manager.preset_for_supply(supply_store, trigu_shop, config)
             files = [
-                self._make_data(path, store, config)
+                self._make_data(path, store, config, trigu_shop=trigu_shop, supply_store=supply_store)
                 if Path(path).suffix.casefold() in IMAGE_EXTENSIONS else self._make_unsupported_data(path)
                 for path in run.files
             ]
@@ -535,7 +567,7 @@ class ResizerPage(QWidget):
         if self.views.currentWidget() is not self.work_area or (self.worker and self.worker.isRunning()):
             return
         log_event("UI", "Открытие базы принтов")
-        stores = {data["store"] for data in self._shown_files() if data.get("store")}
+        stores = {self._history_scope(data) for data in self._shown_files() if data.get("store")}
         editor = DatabaseWindow(self.views, store=next(iter(stores)) if len(stores) == 1 else "")
         self.views.addWidget(editor)
         editor.back_requested.connect(self._close_database)
@@ -548,6 +580,10 @@ class ResizerPage(QWidget):
         self.views.removeWidget(editor)
         editor.deleteLater()
         self.init_combos()
+        config = config_manager.load_config()
+        for data in self._all_prints():
+            self._resolve_data(data, config)
+        self._render()
         self.database_button.setFocus()
 
     def dragEnterEvent(self, event):
@@ -773,11 +809,12 @@ class ResizerPage(QWidget):
         if add:
             self.watcher.addPaths(add)
 
-    def _make_data(self, path, store="", config=None):
+    def _make_data(self, path, store="", config=None, *, trigu_shop="", supply_store=""):
         name = Path(path).name
         data = {
             "path": str(path), "name": name, "store": store,
             "manual_values": {},
+            "trigu_shop": trigu_shop, "supply_store": supply_store,
         }
         self._set_store(data, store, config, initial=True)
         return data
@@ -785,6 +822,8 @@ class ResizerPage(QWidget):
     def _set_store(self, data, store, config=None, *, initial=False, select_preset=False):
         if not initial and data["store"] == store:
             return
+        data.pop("special_anchor", None)
+        data.pop("special_opt_out", None)
         config = config_manager.load_config() if config is None else config
         settings = config["stores"].get(store, {})
         types = settings.get("types", config_manager.DEFAULT_TYPES)
@@ -794,7 +833,8 @@ class ResizerPage(QWidget):
             default_placement="",
         )
         data.update(store=store, base=parsed["base"], filename_placement=parsed["placement"] or "",
-                    manual_values={}, preset_selected=select_preset)
+                    manual_values={}, preset_selected=select_preset,
+                    preset_scope=config_manager.preset_history_scope(config, store) if store in config["stores"] else "")
         if select_preset:
             if data.get("type") not in types:
                 data["type"] = ""
@@ -807,13 +847,16 @@ class ResizerPage(QWidget):
     def _resolve_data(self, data, config=None):
         config = config_manager.load_config() if config is None else config
         stores = config["stores"]
-        if data["store"] not in stores:
-            data["store"] = ""
+        scope = data.get("preset_scope")
+        if data["store"] not in stores or config_manager.preset_history_scope(config, data["store"]) != scope:
+            data["store"] = next((
+                name for name in stores if scope and config_manager.preset_history_scope(config, name) == scope
+            ), "")
         store = stores.get(data["store"], {})
         types = store.get("types", config_manager.DEFAULT_TYPES)
         placements = store.get("placements", config_manager.DEFAULT_PLACEMENTS)
         selected = data["preset_selected"]
-        saved = {} if selected else database.get_override(data["base"], data["size"], data["store"]) or {}
+        saved = {} if selected else database.get_override(data["base"], data["size"], self._history_scope(data)) or {}
         manual = data["manual_values"]
         saved_fields = saved.get("fields", ())
         image_type = (
@@ -822,9 +865,9 @@ class ResizerPage(QWidget):
             or ("Обычные" if "Обычные" in types else next(iter(types), ""))
         )
         placement = (
-            manual.get("placement") or (saved.get("placement") if "placement" in saved_fields else "")
-            or (data.get("placement") if selected else "")
-            or data["filename_placement"] or ("Грудь" if "Грудь" in placements else next(iter(placements), ""))
+            manual.get("placement") or (data.get("placement") if selected else "") or data["filename_placement"]
+            or (saved.get("placement") if "placement" in saved_fields else "")
+            or ("Грудь" if "Грудь" in placements else next(iter(placements), ""))
         )
         sizes = config_manager.get_sizes_for(data["store"], image_type, placement, config)
         size = data["size"]
@@ -846,6 +889,9 @@ class ResizerPage(QWidget):
             saved_dimensions_apply and bool(axes.intersection(saved_fields))
             and "type" not in saved_fields and "type" not in manual
         )
+        data["preset_dimensions"] = tuple(data[axis] for axis in AXES)
+        data["legacy_axes"] = axes.intersection(saved_fields) if saved_dimensions_apply and not selected else set()
+        data["legacy_manual"] = data["manual"]
 
     @staticmethod
     def _make_unsupported_data(path):
@@ -1112,6 +1158,7 @@ class ResizerPage(QWidget):
             *(key[0] for key in source_photos.values()),
         })
         config = config_manager.load_config()
+        self._refresh_special_sizes(config)
         colors = {}
         for category in ('types', 'placements'):
             saved_colors = config.get('value_colors', {}).get(category, {})
@@ -1129,7 +1176,130 @@ class ResizerPage(QWidget):
                 photo_key = source_photos.get(Path(data["path"]).resolve())
             self._add_row(row, data, config, colors, photo_key)
         self.table.blockSignals(False)
+        self._update_special_warning()
         self._sync_global_type(config)
+        self._update_direction_controls()
+
+    def _all_prints(self):
+        return [
+            data for data in self.single_files + [item for group in self.folder_groups for item in group["files"]]
+            if not data.get("unsupported")
+        ]
+
+    @staticmethod
+    def _history_scope(data):
+        return (data.get("trigu_shop") or data["preset_scope"]) if data["store"] else ""
+
+    def _special_scope(self, data):
+        return (self._history_scope(data), data["base"], data["placement"])
+
+    @staticmethod
+    def _reference_tables(config, data):
+        return reference_tables(config["stores"].get(data["store"], {}).get("presets", {}), data["placement"])
+
+    def _refresh_special_sizes(self, config):
+        rows = self._all_prints()
+        scopes = {self._special_scope(data) for data in rows if data["store"] and data["placement"]}
+        self._special_state = database.get_special_state(scopes)
+        self._special_choices = {scope: choices for scope, choices in self._special_choices.items() if scope in scopes}
+        for data in rows:
+            anchor = data.get("special_anchor")
+            scope = self._special_scope(data)
+            if anchor is not None and scope in scopes:
+                anchors, _ = self._special_state.setdefault(scope, ({}, {}))
+                if anchor.width is None and anchor.height is None:
+                    anchors.pop(size_key(anchor.size), None)
+                else:
+                    anchors[size_key(anchor.size)] = anchor
+        curves = {}
+        for data in rows:
+            manual = data["manual_values"]
+            scope = self._special_scope(data)
+            anchors, saved_choices = self._special_state.get(scope, ({}, {}))
+            curve = None
+            if anchors and not data.get("special_opt_out"):
+                key = (scope, data["store"])
+                if key not in curves:
+                    tables = self._reference_tables(config, data)
+                    choices = saved_choices | self._special_choices.get(scope, {})
+                    curves[key] = calculate_sizes(tables, anchors.values(), choices)
+                curve = curves[key]
+            manual_dimensions = any(axis in manual for axis in AXES)
+            data["special_active"] = manual_dimensions or curve is not None
+            data["special_conflicts"] = curve.conflicts if curve else {}
+            issues = []
+            dimensions = curve.for_size(data["size"]) if curve else (None, None)
+            key = size_key(data["size"])
+            anchor_at_size = anchors.get(key)
+            for index, axis in enumerate(AXES):
+                if axis in manual:
+                    data[axis] = manual[axis]
+                elif not data["special_active"] or (
+                    axis in data["legacy_axes"] and getattr(anchor_at_size, axis, None) is None
+                ):
+                    data[axis] = data["preset_dimensions"][index]
+                else:
+                    value = dimensions[index]
+                    data[axis] = "" if value is None else str(value)
+                if curve and axis in curve.conflicts:
+                    issues.append(f"{AXIS_LABELS[axis]} зависит от выбора исходного размера")
+                elif curve and not data[axis] and key in curve.invalid_sizes[axis]:
+                    issues.append(f"Для поля «{AXIS_LABELS[axis]}» не получилось положительное конечное число")
+                elif curve and any(size_key(size) == key for size in curve.missing_bases[axis]):
+                    issues.append(f"Нет эталонного значения «{AXIS_LABELS[axis].lower()}» для исходного размера")
+                elif curve and not data[axis] and any(getattr(anchor, axis) is not None for anchor in anchors.values()):
+                    issues.append(f"Нет значения «{AXIS_LABELS[axis].lower()}» для этого размера футболки")
+            anchor = data.get("special_anchor") or anchor_at_size
+            if anchor and (anchor.width is not None or anchor.height is not None) and not anchor.reference:
+                issues.append("Не выбран эталон для расчёта остальных размеров")
+            if manual_dimensions and data["store"] and not key:
+                issues.append("Укажите размер футболки для расчёта остальных размеров")
+            data["special_issues"] = tuple(issues)
+
+    def _update_special_warning(self):
+        rows = self._shown_files()
+        affected = sum(bool(data.get("special_issues")) for data in rows)
+        self.special_warning.setText(
+            f"«Особенные» · проверьте расчёт в строках с подсказками ({affected})" if affected else ""
+        )
+        self.special_warning.setVisible(bool(affected))
+        self.choose_special_anchor.setVisible(any(data.get("special_conflicts") for data in rows))
+
+    def _choose_special_anchor(self):
+        rows = self._shown_files()
+        selected = self.table.currentRow()
+        data = rows[selected] if 0 <= selected < len(rows) else None
+        if not data or not data.get("special_conflicts"):
+            data = next((row for row in rows if row.get("special_conflicts")), None)
+        if not data:
+            return
+        scope = self._special_scope(data)
+        anchors, _ = self._special_state[scope]
+        choices = {}
+        for axis, keys in data["special_conflicts"].items():
+            labels = [f"{anchors[key].size.upper()} · {getattr(anchors[key], axis):g} см" for key in keys]
+            value, ok = QInputDialog.getItem(
+                self, "Исходный размер футболки", f"{data['base']} · {AXIS_LABELS[axis]}", labels, editable=False,
+            )
+            if ok:
+                choices[axis] = keys[labels.index(value)]
+        if choices:
+            self._special_choices.setdefault(scope, {}).update(choices)
+            self._invalidate_special_scope(scope)
+            self._render()
+
+    def _invalidate_special_scope(self, scope):
+        for group in self.folder_groups:
+            if not any(
+                not data.get("unsupported") and self._special_scope(data) == scope
+                for data in group["files"]
+            ):
+                continue
+            if direction := group.get("direction"):
+                self.workflow.clear_tool_outputs(*direction, WorkflowStage.RESIZER_REVIEW)
+            elif group.get("processed"):
+                group.update(processed=False, force_reprocess=True)
+        self._refresh_sidebar()
         self._update_direction_controls()
 
     def _articles_photo_keys(self):
@@ -1191,7 +1361,7 @@ class ResizerPage(QWidget):
         preview.setToolTip("")
         preview.installEventFilter(self)
         preview.clicked.connect(lambda _, item=data: self.show_image_preview(
-            item['path'], item['base'], item['store'], photo_key=photo_key,
+            item['path'], item['base'], self._history_scope(item), photo_key=photo_key,
         ))
         self.table.setCellWidget(row, 0, preview)
         filename = QTableWidgetItem(data["name"])
@@ -1210,16 +1380,19 @@ class ResizerPage(QWidget):
         store_config = config["stores"].get(data["store"], {})
         types = store_config.get("types", config_manager.DEFAULT_TYPES)
         places = store_config.get("placements", config_manager.DEFAULT_PLACEMENTS)
-        type_color = colors['types'].get(config_manager.normalize_value_name(data['type']))
-        image_type = self._combo(types, data['type'], 'types', type_color)
+        display_type = SPECIAL_TYPE if data.get("special_active") else data["type"]
+        type_color = colors['types'].get(config_manager.normalize_value_name(display_type))
+        image_type = self._combo(types, display_type, 'types', type_color)
         image_type.currentTextChanged.connect(lambda value, item=data: self._field_changed(item, 'type', value))
         self.table.setCellWidget(row, 4, image_type)
         placement_color = colors['placements'].get(config_manager.normalize_value_name(data['placement']))
         placement = self._combo(places, data['placement'], 'placements', placement_color)
         placement.currentTextChanged.connect(lambda value, item=data: self._field_changed(item, 'placement', value))
         self.table.setCellWidget(row, 5, placement)
-        self.table.setItem(row, 6, QTableWidgetItem(data['width']))
-        self.table.setItem(row, 7, QTableWidgetItem(data['height']))
+        for column, axis in enumerate(AXES, start=6):
+            item = QTableWidgetItem(data[axis])
+            self.table.setItem(row, column, item)
+            self._set_dimension_warning(item, data)
         remove = QPushButton('×')
         set_ui(remove, role="destructive", density="dense")
         remove.setFixedSize(t.DENSE_TARGET, t.DENSE_TARGET)
@@ -1254,6 +1427,7 @@ class ResizerPage(QWidget):
 
     def _store_changed(self, data, value):
         self._invalidate_direction()
+        data["store_selected"] = True
         self._learn_folder_store(data, value)
         self._set_store(data, value, select_preset=True)
         self._render()
@@ -1265,6 +1439,11 @@ class ResizerPage(QWidget):
 
     def _apply_preset_selection(self, data, config=None, **fields):
         manual = data["manual_values"]
+        data.pop("special_anchor", None)
+        if "type" in fields:
+            data["special_opt_out"] = fields["type"] != SPECIAL_TYPE
+        elif "placement" in fields:
+            data.pop("special_opt_out", None)
         manual.pop("width", None)
         manual.pop("height", None)
         manual.update(fields)
@@ -1294,16 +1473,87 @@ class ResizerPage(QWidget):
         log_event("UI", "Изменение параметра принта", field={2: "size", 6: "width", 7: "height"}[item.column()])
         self._invalidate_direction()
         if item.column() == 2:
+            manual = {axis: data["manual_values"][axis] for axis in AXES if axis in data["manual_values"]}
+            keep_manual = not size_key(data["size"])
             data["size"] = item.text().strip()
             data["size_edited"] = True
             self._apply_preset_selection(data)
             self._render()
+            if keep_manual and manual:
+                data["manual_values"].update(manual)
+                axis, value = next(iter(manual.items()))
+                self._edit_special_dimension(data, axis, value)
         else:
             field = "width" if item.column() == 6 else "height"
-            value = item.text().strip()
-            data["manual_values"][field] = value
-            data[field] = value
-            data["manual"] = True
+            self._edit_special_dimension(data, field, item.text().strip())
+
+    def _edit_special_dimension(self, data, field, value):
+        data["manual_values"][field] = value
+        data.pop("special_opt_out", None)
+        scope = self._special_scope(data)
+        key = size_key(data["size"])
+        config = config_manager.load_config()
+        shown_before = [id(row) for row in self._shown_files()]
+        if scope[0] and scope[2] and key:
+            anchors, _ = self._special_state.get(scope, ({}, {}))
+            previous = data.get("special_anchor") or anchors.get(key)
+            for other in self._all_prints():
+                if (other is not data and other.get("special_anchor") and self._special_scope(other) == scope
+                        and size_key(other["size"]) == key):
+                    other.pop("special_anchor")
+                    for axis in AXES:
+                        if axis in other["manual_values"]:
+                            data["manual_values"].setdefault(axis, other["manual_values"].pop(axis))
+            values = {
+                axis: positive_number(data["manual_values"][axis]) if axis in data["manual_values"]
+                else getattr(previous, axis, None)
+                for axis in AXES
+            }
+            tables = self._reference_tables(config, data)
+            matches = closest_references(tables, key, values)
+            reference = ""
+            if len(matches) == 1:
+                reference = matches[0]
+            elif matches:
+                reference, ok = QInputDialog.getItem(
+                    self, "Эталон для «Особенных»", f"{data['base']} · {scope[2]} · {data['size']}",
+                    matches, editable=False,
+                )
+                if not ok:
+                    reference = ""
+            data["special_anchor"] = Anchor(data["size"], values["width"], values["height"], reference)
+            self._invalidate_special_scope(scope)
+        self._refresh_special_sizes(config)
+        if shown_before == [id(row) for row in self._shown_files()]:
+            self._update_special_cells()
+        else:
+            self._render()
+
+    def _update_special_cells(self):
+        self.table.blockSignals(True)
+        for row, data in enumerate(self._shown_files()):
+            if data.get("unsupported"):
+                continue
+            combo = self.table.cellWidget(row, 4)
+            image_type = SPECIAL_TYPE if data["special_active"] else data["type"]
+            combo.blockSignals(True)
+            if combo.findText(image_type) < 0:
+                combo.addItem(image_type)
+            combo.setCurrentText(image_type)
+            combo.blockSignals(False)
+            self._apply_combo_color(combo, "types", image_type)
+            for column, axis in enumerate(AXES, start=6):
+                item = self.table.item(row, column)
+                item.setText(data[axis])
+                self._set_dimension_warning(item, data)
+        self.table.blockSignals(False)
+        self._update_special_warning()
+
+    @staticmethod
+    def _set_dimension_warning(item, data):
+        issues = data.get("special_issues", ())
+        item.setToolTip("\n".join(issues))
+        item.setBackground(QColor(t.WARNING_SURFACE) if issues else QColor())
 
     def _remove_file(self, data):
         for group in self.folder_groups:
@@ -1327,6 +1577,7 @@ class ResizerPage(QWidget):
             config = config_manager.load_config()
             for data in self._shown_files():
                 if not data.get("unsupported"):
+                    data["store_selected"] = True
                     self._learn_folder_store(data, value)
                     self._set_store(data, value, config, select_preset=True)
             self._render()
@@ -1421,7 +1672,7 @@ class ResizerPage(QWidget):
                 group = self._group_for_data(data)
                 if not group:
                     continue
-                effective_type = 'Особенные' if data['manual'] else (data['type'] or 'Обычные')
+                effective_type = SPECIAL_TYPE if data.get("special_active") or data["manual"] else (data["type"] or "Обычные")
                 route = None
                 if routing_enabled and group.get('store_tag') and data['store']:
                     route = config_manager.get_store_output_route(data['store'], effective_type)
@@ -1467,14 +1718,20 @@ class ResizerPage(QWidget):
                 "path": str(path), "width": width, "height": height,
                 "output": str(destination / f"{path.stem}_print_300dpi{path.suffix}"),
                 "base": data["base"], "size": data["size"], "store": data["store"],
-                "type": "Особенные" if data["manual"] else data["type"],
+                "type": SPECIAL_TYPE if data.get("special_active") or data["manual"] else data["type"],
                 "placement": data["placement"], "group_path": group["path"] if group else "",
             }
             if data["store"] and data["manual_values"]:
-                task["override"] = (data["store"], data["base"], data["size"], {
+                task["override"] = (self._history_scope(data), data["base"], data["size"], {
                     "width": width, "height": height, "type": data["type"], "placement": data["placement"],
                     "fields": frozenset(data["manual_values"]),
                 })
+            scope = self._special_scope(data)
+            anchor = data.get("special_anchor")
+            choices = self._special_choices.get(scope)
+            if scope[0] and scope[2] and (anchor is not None or choices):
+                saved_choices = self._special_state.get(scope, ({}, {}))[1]
+                task["special_edit"] = (scope, anchor, saved_choices | choices if choices else None)
             tasks.append(task)
         return tasks
 
@@ -1542,7 +1799,7 @@ class ResizerPage(QWidget):
             self._running_tasks = tasks
             self._running_direction = direction
             if direction:
-                for widget in (self.table, self.global_store, self.global_type):
+                for widget in (self.table, self.global_store, self.global_type, self.choose_special_anchor):
                     widget.setEnabled(False)
                 self._update_direction_controls()
             self.worker.progress.connect(self.progress.setValue)
@@ -1562,8 +1819,9 @@ class ResizerPage(QWidget):
         self.process_all.setEnabled(True)
         direction = self._running_direction
         self._running_direction = None
+        self._clear_saved_special_edits(successes)
         if direction:
-            for widget in (self.table, self.global_store, self.global_type):
+            for widget in (self.table, self.global_store, self.global_type, self.choose_special_anchor):
                 widget.setEnabled(True)
             try:
                 if len(successes) != len(self._running_tasks) or not all(successes):
@@ -1592,3 +1850,26 @@ class ResizerPage(QWidget):
             QMessageBox.information(self, 'Готово', 'Обработка завершена. Файлы сохранены.')
         else:
             QMessageBox.warning(self, 'Обработка завершена', 'Часть файлов не обработана. Такие папки не отмечены как готовые.')
+
+    def _clear_saved_special_edits(self, successes):
+        saved = {
+            task["path"]: task["special_edit"]
+            for task, success in zip(self._running_tasks, successes) if success and task.get("special_edit")
+        }
+        if not saved:
+            return
+        config = config_manager.load_config()
+        for data in self._all_prints():
+            edit = saved.get(data["path"])
+            if not edit or self._special_scope(data) != edit[0]:
+                continue
+            scope, anchor, choices = edit
+            if choices and all(
+                choices.get(axis) == key for axis, key in self._special_choices.get(scope, {}).items()
+            ):
+                self._special_choices.pop(scope, None)
+            if anchor is not None and anchor == data.get("special_anchor"):
+                data.pop("special_anchor")
+                for axis in AXES:
+                    data["manual_values"].pop(axis, None)
+                self._resolve_data(data, config)

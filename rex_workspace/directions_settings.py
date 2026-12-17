@@ -11,10 +11,12 @@ from PySide6.QtWidgets import (
 )
 
 from . import design_tokens as t
-from .directions import Direction, LAYOUT_OPTIONS, READY_FOLDER, ShopDestination, condition_values, ready_relative_path
+from .directions import Direction, LAYOUT_OPTIONS, MANUAL_LOCAL_FOLDER, READY_FOLDER, ShopDestination, condition_values, ready_relative_path
 from .direction_nodes import DirectionCanvas, DirectionNode, show_selection
 from .articles.gui.dialogs.load_supplies_dialog import _CategoryFilterCombo
 from .theme import inset, scroll_content, set_ui
+from .workflow import WorkflowStage
+from .workflow_service import ROUTE_STAGE_LABELS
 
 
 @dataclass
@@ -95,11 +97,27 @@ class DirectionDialog(QDialog):
         self.manual_inbox = self._manual_folder_field("Куда передать принты", rule.manual_inbox)
         self.manual_outbox = self._manual_folder_field("Где принять раскладку", rule.manual_outbox)
         final_row, self.final_folder = self._ready_path_field(rule.final_folder, "Финальная папка по умолчанию")
+        self.default_markets = self._condition_field(
+            final_node, "Площадка", (*self._branch_platform_options(), *rule.default_marketplaces),
+            rule.default_marketplaces, "Площадки направления",
+        )
+        self.default_shops = self._condition_field(
+            final_node, "Магазины", (*self._shop_options(self.default_markets.checked_values()), *rule.default_shops),
+            rule.default_shops, "Магазины направления",
+        )
+        self.default_markets.selection_changed.connect(lambda: self._populate_checks(
+            self.default_shops, self._shop_options(self.default_markets.checked_values()),
+            self.default_shops.checked_values(),
+        ))
         final_node.content.addWidget(final_row)
         self.shop_branches = []
         add_branch = set_ui(QPushButton("Добавить ветку"), role="secondary")
         add_branch.clicked.connect(lambda: self._add_shop_branch())
         final_node.content.addWidget(add_branch)
+        self.ready_controls = (final_row, add_branch)
+        self.local_path = QLabel(MANUAL_LOCAL_FOLDER)
+        self.local_path.setWordWrap(True)
+        final_node.content.addWidget(self.local_path)
         for branch in rule.shop_destinations:
             self._add_shop_branch(branch.shops, branch.final_folder, branch.marketplaces)
         self.marketplace.selection_changed.connect(self._refresh_shop_options)
@@ -161,6 +179,7 @@ class DirectionDialog(QDialog):
 
     def _refresh_shop_options(self):
         self._populate_checks(self.shop, self._shop_options(), self.shop.checked_values())
+        self._populate_checks(self.default_markets, self._branch_platform_options(), self.default_markets.checked_values())
         for branch in self.shop_branches:
             self._populate_checks(branch.markets, self._branch_platform_options(), branch.markets.checked_values())
 
@@ -244,8 +263,15 @@ class DirectionDialog(QDialog):
 
     def _toggle_manual(self):
         manual = self.layout_mode.currentData() == "manual"
+        local = self.layout_mode.currentData() == "manual_local"
         for widget in self.manual_fields:
             widget.setVisible(manual)
+        for widget in (*self.ready_controls, self.default_markets, self.default_shops):
+            widget.setVisible(not local)
+        for branch in self.shop_branches:
+            branch.store_node.setVisible(not local)
+            branch.path_node.setVisible(not local)
+        self.local_path.setVisible(local)
 
     def _add_condition(self, combo, caption):
         value, accepted = QInputDialog.getText(self, caption, "Введите значение")
@@ -262,6 +288,8 @@ class DirectionDialog(QDialog):
             self.rule, name=self.name.text().strip(), enabled=self.enabled.isChecked(),
             category=tuple(self.category.checked_values()), shop=tuple(self.shop.checked_values()),
             marketplace=tuple(self.marketplace.checked_values()), resize=self.resize_prints.isChecked(),
+            default_shops=tuple(self.default_shops.checked_values()),
+            default_marketplaces=tuple(self.default_markets.checked_values()),
             except_categories=tuple(self.except_categories.checked_values()),
             shop_destinations=tuple(
                 ShopDestination(tuple(branch.shops.checked_values()), ready_relative_path(branch.path.text()),
@@ -280,13 +308,73 @@ class DirectionDialog(QDialog):
         super().accept()
 
 
+class DirectionCheckDialog(QDialog):
+    def __init__(self, workflow, parent=None):
+        super().__init__(parent)
+        self.workflow = workflow
+        self.setWindowTitle("Проверка путей")
+        layout = QVBoxLayout(self)
+        inset(layout, t.DIALOG_INSET)
+        self.supplies = QComboBox()
+        self.supplies.setAccessibleName("Поставка")
+        layout.addWidget(self.supplies)
+        self.preview = scroll_content(QWidget())
+        layout.addWidget(self.preview, 1)
+        for job in workflow.repository.active_jobs():
+            self.supplies.addItem(f"{job.file_name} · {job.store} · {job.marketplace}", job.job_id)
+        self.supplies.currentIndexChanged.connect(self._render)
+        self.resize(min(t.COMPACT_BREAKPOINT, self.screen().availableGeometry().width() - t.LARGE_GAP), 540)
+        self._render()
+
+    def _render(self):
+        canvas = DirectionCanvas()
+        grid = QGridLayout(canvas)
+        grid.setSpacing(t.LARGE_GAP)
+        grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        job_id = self.supplies.currentData()
+        job = self.workflow.repository.get_job(job_id) if job_id else None
+        runs = self.workflow.direction_preview(job) if job else []
+        if not runs:
+            grid.addWidget(QLabel("Нет поставок с рассчитанным маршрутом"), 0, 0)
+        for row, run in enumerate(runs):
+            cards = [DirectionNode(run.name)]
+            summary = QLabel(f"{', '.join(run.categories)} · {run.position_count} шт.")
+            summary.setWordWrap(True)
+            summary.setTextFormat(Qt.TextFormat.PlainText)
+            cards[0].content.addWidget(summary)
+            for stage in map(WorkflowStage, run.stages):
+                node = DirectionNode(ROUTE_STAGE_LABELS[stage])
+                path = {
+                    WorkflowStage.MANUAL_SEND: run.manual_inbox,
+                    WorkflowStage.MANUAL_WAIT: run.manual_outbox,
+                    WorkflowStage.FINAL_REVIEW: run.final_path,
+                }.get(stage)
+                if path:
+                    text = QLabel(path)
+                    text.setWordWrap(True)
+                    text.setTextFormat(Qt.TextFormat.PlainText)
+                    text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                    node.content.addWidget(text)
+                cards.append(node)
+            if run.error:
+                warning = QLabel(run.error)
+                warning.setWordWrap(True)
+                cards[-1].content.addWidget(warning)
+            for column, node in enumerate(cards):
+                grid.addWidget(node, row, column, Qt.AlignmentFlag.AlignTop)
+            for source, target in zip(cards, cards[1:]):
+                canvas.connect_nodes(source, target)
+        self.preview.setWidget(canvas)
+
+
 class DirectionsSettings(QWidget):
     changed = Signal(tuple)
 
-    def __init__(self, settings, choices, parent=None):
+    def __init__(self, settings, choices, parent=None, *, workflow=None):
         super().__init__(parent)
         self.settings = settings
         self.choices = choices
+        self.workflow = workflow
         layout = QVBoxLayout(self)
         inset(layout, t.SECTION_GAP)
         layout.setSpacing(t.ITEM_GAP)
@@ -314,8 +402,19 @@ class DirectionsSettings(QWidget):
             widget.clicked.connect(action)
             actions.addWidget(widget)
         actions.addStretch()
+        if workflow:
+            check_paths = set_ui(QPushButton("Проверить пути"), role="secondary")
+            check_paths.clicked.connect(self._check_paths)
+            actions.addWidget(check_paths)
         layout.addLayout(actions)
         self.set_settings(settings)
+
+    def _check_paths(self):
+        dialog = DirectionCheckDialog(self.workflow, self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def set_settings(self, settings):
         current = self.list.currentRow()
@@ -327,7 +426,8 @@ class DirectionsSettings(QWidget):
             steps = ["RexResizer"] if rule.resize else []
             if rule.layout != "none":
                 steps.append(LAYOUT_OPTIONS.get(rule.layout, rule.layout))
-            steps.append(f"{READY_FOLDER}/{ready_relative_path(rule.final_folder)}")
+            steps.append(MANUAL_LOCAL_FOLDER if rule.layout == "manual_local"
+                         else f"{READY_FOLDER}/{ready_relative_path(rule.final_folder)}")
             title = f"{rule.name} · {conditions or 'Все поставки'}"
             if rule.except_categories:
                 title += f"\nКроме категорий · {', '.join(rule.except_categories)}"

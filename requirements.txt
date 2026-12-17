@@ -3,3 +3,4 @@ PyMuPDF
 pdfplumber
 PyYAML
 Pillow
+google-auth[requests]>=2.35,<3

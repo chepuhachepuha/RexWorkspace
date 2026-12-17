@@ -308,6 +308,25 @@ class DirectionsTests(unittest.TestCase):
         self.assertEqual(page.table.item(0, 6).text(), "6")
         self.assertEqual(self.repository.get_job(job.job_id).store, "Trigu only")
 
+        config_manager.add_store("Общий пресет")
+        config_manager.save_sizes_for("Общий пресет", "Обычные", "Грудь", {"M": [7, None]})
+        config_manager.save_trigu_preset_links({"trigu ONLY": "Общий пресет", "Другой Trigu": "Общий пресет"})
+        page.refresh_settings()
+        self.assertEqual(page.table.cellWidget(0, 3).currentText(), "Печать")
+        database.save_override("ART0", "M", 9, None, "Trigu only", "Грудь", "Обычные")
+        for shop, width in (("Trigu only", "9.0"), ("Другой Trigu", "7")):
+            another, prints = self.make_job("Футболки", shop=shop)
+            another.articles_state["trigu_shop"] = shop
+            self.repository.save_job(another)
+            routed = self.workflow.accept_articles_folder(another.job_id, str(prints))
+            page.refresh_directions()
+            window._open_workflow_stage(WorkflowStage.RESIZER_REVIEW.value, another.job_id, routed.direction_runs[0].key)
+            self.assertEqual(page.table.cellWidget(0, 3).currentText(), "Общий пресет")
+            self.assertEqual(page.table.item(0, 6).text(), width)
+            page.table.item(0, 6).setText("8")
+            task = page._make_tasks(page._shown_files())[0]
+            self.assertEqual(task["override"][0], shop)
+
     def test_reviewed_routes_through_real_tools_and_manual_handoff(self):
         job, folder = self.make_job("Кружки", "Одежда", "Пакеты")
         url = "https://example.invalid/mug.png"
@@ -409,7 +428,8 @@ class DirectionsTests(unittest.TestCase):
         window.mug_layout_page.confirm_workflow_button.click()
 
         window._open_workflow_stage(WorkflowStage.MANUAL_SEND.value, job.job_id, manual.key)
-        final = window.pages.widget(3)
+        final = window.final_processing_page
+        self.assertIs(window.pages.currentWidget(), final)
         self.assertEqual(final._current_review().stage, WorkflowStage.MANUAL_SEND.value)
         final.confirm_batch()
         original = Path(manual.manual_inbox) / "3. ART2 [M].png"
@@ -438,6 +458,8 @@ class DirectionsTests(unittest.TestCase):
         final.select_direction(job.job_id, mugs.key)
         final.confirm_batch()
         self.assertEqual(self.repository.get_job(job.job_id).stage, WorkflowStage.COMPLETED)
+        final.back_requested.emit()
+        self.assertIs(window.pages.currentWidget(), window.pages.widget(0))
         self.assertEqual([path.name for path in Path(manual.final_path).iterdir()], [layout.name])
         self.assertEqual(sorted(path.name for path in bypass_dir.iterdir()), [collision.name])
         sheets = list(Path(mugs.final_path).glob("*.png"))

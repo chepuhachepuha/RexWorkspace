@@ -54,7 +54,7 @@ from rex_workspace.rexresizer_engine import (
     update_print_size,
 )
 from rex_workspace.rexresizer_settings import migrate_legacy_data, range_preset_info, store_ranges, validate_ranges
-from rex_workspace.workflow import ExecutionPlan, PlannedAction, WorkflowRepository
+from rex_workspace.workflow import ExecutionPlan, PlannedAction, WorkflowJob, WorkflowRepository, WorkflowStage
 from rex_workspace.workspace_settings import WorkspaceSettings
 
 
@@ -78,7 +78,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.state_directory.cleanup()
 
     def test_all_primary_pages_exist(self):
-        self.assertEqual(self.window.pages.count(), 7)
+        self.assertEqual(self.window.pages.count(), 8)
         self.assertEqual(len(self.window.sidebar.buttons), 7)
         self.assertEqual(self.window.sidebar.NAVIGATION[4][1], "Автораскладка принтов кружек")
         self.assertEqual(len(self.window.sidebar.navigation_dividers), 2)
@@ -95,11 +95,10 @@ class WorkspaceSmokeTests(unittest.TestCase):
     def test_route_columns_and_confirmation_fit_at_minimum_width(self):
         self.window.resize(*tokens.WINDOW_MINIMUM)
         self.window.show()
-        for index in (0, 3):
-            with self.subTest(page=index):
-                self.window.pages.setCurrentIndex(index)
+        for page in (self.window.pages.widget(0), self.window.final_processing_page):
+            with self.subTest(page=page):
+                self.window.pages.setCurrentWidget(page)
                 self.app.processEvents()
-                page = self.window.pages.widget(index)
                 self.assertEqual(page.queue_panel.width(), tokens.ROUTE_COLUMNS_COMPACT[0])
                 self.assertEqual(page.detail_panel.width(), tokens.ROUTE_COLUMNS_COMPACT[1])
                 self.assertTrue(page.rect().contains(page.detail_panel.geometry()))
@@ -632,11 +631,49 @@ class WorkspaceSmokeTests(unittest.TestCase):
         dialog.close()
 
     def test_final_processing_reviews_only_terminal_results(self):
-        final_page = self.window.pages.widget(3)
+        final_page = self.window.final_processing_page
         self.assertEqual(len(final_page.queue_rows), 0)
         labels = [widget.text() for widget in final_page.findChildren(QLabel)]
         self.assertNotIn("Слова выбранной папки", labels)
         self.assertEqual(final_page.destination_list.count(), 0)
+
+    def test_counts_are_independent_of_completed_routes(self):
+        job = WorkflowJob.create("Поставка.pdf", "WB", "Магазин", [("ART", "M", "")])
+        job.stage = WorkflowStage.COMPLETED
+        self.window.workflow_repository.save_job(job)
+        self.window.sidebar.buttons[3].click()
+        page = self.window.order_counts_page
+        self.assertIs(self.window.pages.currentWidget(), page)
+        self.assertEqual(self.window.sidebar.buttons[3].toolTip(), "Подсчет")
+        self.assertFalse(page.add.isEnabled())
+        self.assertFalse(page.save.isEnabled())
+        self.assertFalse(page.cards)
+
+    def test_counts_formula_focus_out_keeps_clicked_card_and_undo_history(self):
+        self.window.show()
+        self.window.sidebar.buttons[3].click()
+        page = self.window.order_counts_page
+        props = dict(title="17.12", sheetId=0, gridProperties=dict(rowCount=40, columnCount=20))
+        data = [{"rowData": [{"values": [{"userEnteredValue": {"stringValue": "Утро"}}]}]}]
+        page.loaded(None, ([props], None, dict(properties=props, data=data), {}))
+        with patch.object(page, "persist"):
+            page.imported({"a": dict(shop="Магазин", market="WB", name="Кружки", shift="Утро",
+                                     counts={"Кружки": 2})})
+            page.grid.focus_cell(2, 3)
+            self.window.activateWindow()
+            page.formula.setFocus()
+            self.app.processEvents()
+            card = page.cards["a"]
+            QTest.keyClicks(page.formula, "123")
+            QTest.mouseClick(card, Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+            self.assertIs(page.cards["a"], card)
+            self.assertEqual(page.model.manual, {"D3": 123})
+            page.grid.setFocus()
+            QTest.keyClick(page.grid, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+            self.assertFalse(page.model.manual)
+            QTest.keyClick(page.grid, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+            self.assertEqual(page.model.manual, {"D3": 123})
 
     def test_sidebar_settings_exposes_api_alongside_tool_settings(self):
         settings = self.window.pages.widget(6)

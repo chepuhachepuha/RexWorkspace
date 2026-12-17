@@ -2,7 +2,9 @@ import json
 import os
 import re
 import tempfile
+from copy import deepcopy
 from pathlib import Path
+from uuid import uuid4
 from .storage import DATA_DIR
 
 CONFIG_PATH = DATA_DIR / "settings.json"
@@ -339,6 +341,68 @@ def get_store_output_route(store: str, image_type: str) -> str | None:
 
 def get_stores() -> list: return list(load_config().get("stores", {}).keys())
 
+def get_trigu_preset_links(config=None):
+    config = load_config() if config is None else config
+    return config.get("personalization", {}).get("trigu_preset_links", {})
+
+def save_trigu_preset_links(links):
+    config = load_config()
+    config["personalization"]["trigu_preset_links"] = {
+        shop.strip(): preset for shop, preset in links.items() if shop.strip() and preset in config["stores"]
+    }
+    save_config(config)
+
+def preset_for_supply(store, trigu_shop, config):
+    key = normalize_value_name(trigu_shop)
+    if key:
+        for shop, preset in get_trigu_preset_links(config).items():
+            if normalize_value_name(shop) == key and preset in config["stores"]:
+                return preset
+    if store in config["stores"]:
+        return store
+    return next((
+        name for name, settings in config["stores"].items() if store and settings.get("history_scope") == store
+    ), "")
+
+def preset_history_scope(config, name):
+    return config["stores"].get(name, {}).get("history_scope", name)
+
+def _new_history_scope(config, name):
+    if name in {preset_history_scope(config, store) for store in config["stores"]}:
+        return f"{name} ({uuid4().hex[:8]})"
+    return name
+
+def change_preset_name(source, name, *, copy=False):
+    config = load_config()
+    stores = config["stores"]
+    name = name.strip()
+    if source not in stores or not name or any(
+        normalize_value_name(name) == normalize_value_name(existing)
+        for existing in stores if copy or existing != source
+    ):
+        return False
+    if copy:
+        scope = _new_history_scope(config, name)
+        stores[name] = deepcopy(stores[source])
+        stores[name]["history_scope"] = scope
+    else:
+        stores[source]["history_scope"] = preset_history_scope(config, source)
+        config["stores"] = {name if key == source else key: value for key, value in stores.items()}
+        personalization = config["personalization"]
+        routes = personalization.get("store_output_routes", {})
+        if source in routes:
+            routes[name] = routes.pop(source)
+        for label, entry in personalization.get("folder_store_aliases", {}).items():
+            if isinstance(entry, dict) and entry.get("store") == source:
+                entry["store"] = name
+            elif entry == source:
+                personalization["folder_store_aliases"][label] = name
+        personalization["trigu_preset_links"] = {
+            shop: name if preset == source else preset for shop, preset in get_trigu_preset_links(config).items()
+        }
+    save_config(config)
+    return True
+
 def get_store_types(store: str) -> list:
     return load_config().get("stores", {}).get(store, {}).get("types", DEFAULT_TYPES.copy())
 
@@ -382,10 +446,12 @@ def remove_store_placement(store: str, name: str):
 
 def add_store(name: str):
     cfg = load_config()
-    if name and name not in cfg["stores"]:
+    if name and all(normalize_value_name(name) != normalize_value_name(store) for store in cfg["stores"]):
+        scope = _new_history_scope(cfg, name)
         cfg["stores"][name] = {
             "types": DEFAULT_TYPES.copy(),
             "placements": DEFAULT_PLACEMENTS.copy(),
+            "history_scope": scope,
         }
         save_config(cfg)
         return True
@@ -403,6 +469,9 @@ def remove_store(name: str):
             if linked_store == name:
                 aliases.pop(key, None)
         personalization.setdefault("store_output_routes", {}).pop(name, None)
+        personalization["trigu_preset_links"] = {
+            shop: preset for shop, preset in get_trigu_preset_links(cfg).items() if preset != name
+        }
         save_config(cfg)
         return True
     return False

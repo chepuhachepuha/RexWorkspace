@@ -27,6 +27,47 @@ PASTEL_COLORS = [
 ]
 
 
+class TriguPresetsDialog(QDialog):
+    def __init__(self, shops, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Пресеты для магазинов Trigu")
+        self.resize(560, 440)
+        layout = QVBoxLayout(self)
+        inset(layout, t.DIALOG_INSET)
+        config = config_manager.load_config()
+        saved = config_manager.get_trigu_preset_links(config)
+        by_name = {config_manager.normalize_value_name(shop): shop for shop in [*sorted(shops), *saved]}
+        table = QTableWidget(0, 2)
+        table.setHorizontalHeaderLabels(["Магазин Trigu", "Пресет Resizer"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(table)
+        self.assignments = {}
+        for shop in sorted(by_name.values(), key=str.casefold):
+            row = table.rowCount()
+            table.insertRow(row)
+            item = QTableWidgetItem(shop)
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            table.setItem(row, 0, item)
+            combo = QComboBox()
+            combo.setAccessibleName(f"Пресет для {shop}")
+            combo.addItem("Автоматически по названию", "")
+            for preset in config["stores"]:
+                combo.addItem(preset, preset)
+            combo.setCurrentIndex(max(0, combo.findData(saved.get(shop, ""))))
+            table.setCellWidget(row, 1, combo)
+            self.assignments[shop] = combo
+        if not self.assignments:
+            layout.addWidget(QLabel("Загрузите поставки из Trigu, чтобы появились магазины."))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def accept(self):
+        config_manager.save_trigu_preset_links({shop: combo.currentData() for shop, combo in self.assignments.items()})
+        super().accept()
+
+
 class ValueColorsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
