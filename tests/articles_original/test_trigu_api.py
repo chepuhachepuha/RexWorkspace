@@ -17,7 +17,7 @@ from rex_workspace.articles.gui.dialogs import product_image_dialog
 from rex_workspace.articles.gui.dialogs.product_image_dialog import ProductImageDialog
 from rex_workspace.articles.gui.main_window import MainWindow
 from rex_workspace.articles.gui.widgets.supply_tree import SupplyTreeModel
-from PySide6.QtCore import QBuffer, QEventLoop, QIODevice, QTimer, Qt
+from PySide6.QtCore import QBuffer, QIODevice, Qt
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtNetwork import QNetworkReply
 from PySide6.QtTest import QTest
@@ -501,17 +501,75 @@ class LoadSuppliesDialogTests(unittest.TestCase):
         dialog.name_search.setText("название+Ozon")
         self.assertEqual(dialog.table.rowCount(), 1)
 
-    def test_dialog_loads_supplies_automatically(self):
-        with patch(
-            "rex_workspace.articles.gui.dialogs.load_supplies_dialog.TriguClient.list_active_supplies",
-            return_value=self._supplies(),
-        ):
+    def test_prioritize_pages_with_new_and_changed_supplies(self):
+        from dataclasses import replace
+        from rex_workspace.articles.core.trigu_catalog import _category_pages
+
+        wb, ozon = self._supplies()
+        cached = [replace(wb, number=str(i), categories=("Кружки",)) for i in range(51)]
+        fresh = cached.copy()
+        fresh[50] = replace(fresh[50], items_count=2)
+        fresh.append(ozon)
+        self.assertEqual(_category_pages(fresh, cached),
+                         [("OZON", 1), ("WB", 3), ("WB", 1), ("WB", 2)])
+
+    def test_list_is_usable_before_categories_and_cached_across_sessions(self):
+        from threading import Event
+        from dataclasses import replace
+        from rex_workspace.articles.core import trigu_catalog
+
+        release = Event()
+        rows = self._supplies()
+
+        def fetch_page(market, page):
+            if market == "OZON":
+                release.wait(3)
+            return [replace(row, categories=("Кружки" if market == "WB" else "Худи",))
+                    for row in rows if row.marketplace == market]
+
+        def wait_for(predicate):
+            for _ in range(200):
+                if predicate():
+                    return
+                QTest.qWait(10)
+            self.fail("Trigu response timed out")
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            trigu_catalog, "get_data_path", side_effect=lambda name: str(Path(folder) / name)
+        ), patch.object(trigu_catalog, "load_api_key", return_value="test"), patch.object(
+            trigu_catalog, "remember_supply_shops"
+        ), patch.object(trigu_api.TriguClient, "list_active_supplies", return_value=rows) as request, patch.object(
+            trigu_api.TriguClient, "category_page", side_effect=fetch_page
+        ) as pages:
             dialog = LoadSuppliesDialog()
-            loop = QEventLoop()
-            dialog.supplies_loaded.connect(loop.quit)
-            QTimer.singleShot(2000, loop.quit)
-            loop.exec()
-        self.assertEqual(dialog.table.rowCount(), 2)
+            try:
+                wait_for(lambda: dialog.category_filter.count() == 1)
+                self.assertEqual(dialog.table.rowCount(), 2)
+                dialog.category_filter.set_category_checked("Кружки")
+                self.assertEqual(dialog.table.rowCount(), 1)
+                dialog.shop_filter.setCurrentText("WB Shop")
+                dialog._toggle_visible_selection()
+                dialog.show()
+                dialog.reject()
+                dialog.show()
+                self.assertEqual(dialog.table.rowCount(), 1)
+            finally:
+                release.set()
+            wait_for(dialog.refresh_button.isEnabled)
+            self.assertEqual(request.call_count, 1)
+            self.assertEqual(pages.call_count, 2)
+            self.assertEqual(dialog.category_filter.selected_categories(), {"кружки"})
+            self.assertEqual(dialog._selected_numbers, {"WB-1"})
+            self.assertEqual(dialog.shop_filter.currentText(), "WB Shop")
+            self.assertEqual(dialog.category_filter.count(), 2)
+            dialog.close()
+            request.side_effect = TriguApiError("offline")
+            restored = LoadSuppliesDialog()
+            self.assertEqual(restored.table.rowCount(), 2)
+            wait_for(restored.refresh_button.isEnabled)
+            self.assertEqual(restored.category_filter.count(), 2)
+            self.assertIn("offline", restored.trigu_status.text())
+            self.assertIsNone(trigu_catalog._read_cache("different-key"))
 
 
 class TriguOrderingTests(unittest.TestCase):

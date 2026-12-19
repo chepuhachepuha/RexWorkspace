@@ -649,6 +649,246 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.assertFalse(page.save.isEnabled())
         self.assertFalse(page.cards)
 
+    def test_counts_preconfigure_and_reassign_from_fixed_controls(self):
+        from rex_workspace.counts_page import Form, RuleDialog
+
+        self.window.show()
+        self.window.sidebar.buttons[3].click()
+        page = self.window.order_counts_page
+        props = dict(title="17.12", sheetId=0, gridProperties=dict(rowCount=40, columnCount=20))
+        data = [{"rowData": [{"values": [{"userEnteredValue": {"stringValue": "Утро"}}]}]}]
+        page.loaded(None, ([props], None, dict(properties=props, data=data), {}))
+
+        def configure(dialog):
+            dialog.shop.setCurrentText("Магазин")
+            dialog.category.select(["Кружки"])
+            dialog.keyword.setText("термо, хамелеон, , ТЕРМО" if dialog.point == (2, 3) else "")
+            dialog.accept()
+            return True
+
+        with patch.object(page, "persist"), patch.object(RuleDialog, "run", configure):
+            for col in (2, 3):
+                page.grid.focus_cell(2, col)
+                page.setup_cell.click()
+            self.assertEqual(page.model.rules[1]["keyword"], "термо, хамелеон")
+            page.imported({str(i): dict(shop="Магазин", market="WB", shift="Утро",
+                                        name="Кружки хамелеон" if i == 0 else f"Кружки {i}",
+                                        counts={"Кружки": 2}) for i in range(40)})
+            self.app.processEvents()
+            self.assertGreater(page.scroll.verticalScrollBar().maximum(), 0)
+            self.assertFalse(page.scroll.isAncestorOf(page.attach))
+            self.assertEqual(page.model.preview.values["D3"], 2)
+            page.cards["1"].click()
+            page.detach.click()
+            self.assertEqual(page.model.preview.display["C3"], "76")
+            self.assertTrue(page.attach.isEnabled())
+            page.attach.click()
+            with patch.object(Form, "run", return_value=True):
+                page.grid.focus_cell(2, 4)
+            self.assertEqual(page.model.preview.values["E3"], 2)
+            self.assertEqual(len(page.model.rules), 2)
+            page.undo()
+            self.assertIn("1", page.model.preview.issues)
+            page.undo()
+            self.assertEqual(page.model.preview.display["C3"], "78")
+
+    def test_template_preview_select_move_undo_and_hide_on_date(self):
+        from rex_workspace.order_counts import entered
+        page = self.window.order_counts_page
+        props = dict(title="Пустышка без дня", sheetId=15, gridProperties=dict(rowCount=40, columnCount=20))
+        sheet = dict(properties=props, data=[{"rowData": [{"values": [{"userEnteredValue": entered("Утро")}]}]}])
+        page.loaded(None, ([props], None, sheet, {}))
+        for col in (2, 3):
+            page.model.rules.append(page.model.bind(
+                2, col, id=str(col), shop="Никита", market="WB", shift="Утро", total=False,
+                keyword="", category="Кружки", kind="Обычные", label="Дети" if col == 3 else ""))
+        page.checkpoint = page.snapshot()
+        page.preview_bindings.click()
+        self.assertEqual(page.grid.binding_labels[2, 2][0], "Кружки")
+        self.assertEqual(page.grid.binding_labels[2, 3][0], "Дети")
+        self.assertTrue(page.formula.isReadOnly())
+        self.assertFalse(page.dirty)
+        with patch.object(page, "persist"):
+            page.select_all_bindings.click()
+            page.move_buttons[1, 0].click()
+            self.assertEqual(set(page.grid.binding_labels), {(3, 2), (3, 3)})
+            page.undo()
+            self.assertEqual(set(page.grid.binding_labels), {(2, 2), (2, 3)})
+            page.redo()
+            page.loaded("20.12", ([props], None, sheet, page.model.state))
+        self.assertTrue(page.template_tools.isHidden())
+        self.assertIsNone(page.grid.binding_labels)
+        self.assertFalse(page.formula.isReadOnly())
+
+    def test_counts_sync_and_selective_template_delete(self):
+        from rex_workspace.counts_page import Form, QListWidget
+        from rex_workspace.order_counts import entered
+
+        page = self.window.order_counts_page
+        props = dict(title="Пустышка без дня", sheetId=15, gridProperties=dict(rowCount=40, columnCount=20))
+        headers = [{"userEnteredValue": entered("Утро")}] + [{}]*5 + [{"userEnteredValue": entered("Вечер")}]
+        page.loaded(None, ([props], None, dict(properties=props, data=[{"rowData": [{"values": headers}]}]), {}))
+        model = page.model
+        source = model.bind(2, 1, id="a", market="OZON", shop="Кристабелл Озон", shift="Утро",
+                            category="Футболки", total=False, kind="Обычные", keyword="дети, детские", label="Дети")
+        evening = dict(source, id="b", col=7, shift="Вечер")
+        wb = dict(evening, id="wb", market="WB", shop="KRISTABELL")
+        model.rules.extend([source, evening, dict(evening, id="c", keyword="дети, детские, дет"), wb])
+        model.set_color((2, 1), "#ff0000", source)
+        page.checkpoint = page.snapshot()
+        page.preview_bindings.click()
+        def choose(dialog):
+            items = dialog.findChild(QListWidget)
+            if items:
+                for i in range(items.count()):
+                    if items.item(i).data(Qt.UserRole) == "wb":
+                        items.item(i).setCheckState(Qt.Unchecked)
+            return True
+        with patch.object(page, "persist"), patch.object(Form, "run", choose):
+            page.offer_shift_copies(source)
+            self.assertEqual(len(model.rules), 3)
+            self.assertEqual(model.color_at((2, 7)), "#ff0000")
+            self.assertIn(wb, model.rules)
+            page.grid.focus_cell(2, 7)
+            page.delete_bindings.click()
+            self.assertEqual(model.rules, [source, wb])
+            self.assertEqual(model.color_at((2, 7)), "#ff0000")
+            page.undo()
+            self.assertEqual(len(model.rules), 3)
+            page.grid.focus_cell(2, 1)
+            QTest.keyClick(page.grid, Qt.Key_Delete)
+            self.assertFalse(model.color_at((2, 1)))
+            self.assertEqual(len(model.rules), 2)
+
+    def test_counts_copy_to_custom_shift_by_click(self):
+        from rex_workspace.counts_page import Form
+        from rex_workspace.order_counts import entered
+
+        page = self.window.order_counts_page
+        props = dict(title="Пустышка без дня", sheetId=15, gridProperties=dict(rowCount=40, columnCount=20))
+        data = [{"rowData": [{"values": [{"userEnteredValue": entered("Утро")}]}]}]
+        page.loaded(None, ([props], None, dict(properties=props, data=data), {}))
+        model = page.model
+        model.add_shift("Резерв")
+        source = model.bind(2, 2, id="a", market="WB", shop="Никита", shift="Утро",
+                            category="Кружки", total=False, kind="Обычные", keyword="", label="Кружки")
+        model.rules.append(source)
+        model.set_color((2, 2), "#ff0000", source)
+        page.checkpoint = page.snapshot()
+        with patch.object(page, "persist"), patch.object(Form, "run", return_value=True):
+            page.offer_shift_copies(source)
+            self.assertTrue(page.bind_mode.isChecked())
+            page.grid.focus_cell(2, 2)
+            self.assertEqual(len(model.rules), 1)
+            page.grid.focus_cell(2, 9)
+            self.assertEqual(model.rules[1]["shift"], "Резерв")
+            self.assertEqual(model.target(model.rules[1]), "J3")
+            self.assertEqual(model.color_at((2, 9)), "#ff0000")
+            page.undo()
+            self.assertEqual(model.rules, [source])
+
+    def test_counts_assign_custom_area_and_undo(self):
+        from rex_workspace.counts_page import RuleDialog, Form
+
+        page = self.window.order_counts_page
+        props = dict(title="17.12", sheetId=0, gridProperties=dict(rowCount=40, columnCount=20))
+        page.loaded(None, ([props], None, dict(properties=props), {}))
+        page.grid.start, page.grid.end = (4, 4), (2, 2)
+
+        def assign(dialog):
+            dialog.findChild(QComboBox).setCurrentText("Резерв")
+            dialog.accept()
+            return True
+
+        with patch.object(page, "persist"), patch.object(Form, "run", assign):
+            page.setup_shifts.click()
+            self.assertEqual(page.model.marked_shift(3, 3), "Резерв")
+            self.assertEqual(page.shift.currentText(), "Резерв")
+            self.assertTrue(page.setup_cell.isEnabled())
+            editor = RuleDialog(page, (3, 3))
+            self.assertEqual(editor.shift.currentText(), "Резерв")
+            self.assertFalse(editor.shift.isEnabled())
+            page.undo()
+            self.assertFalse(page.model.shifts)
+            page.redo()
+            self.assertEqual(page.model.marked_shift(2, 2), "Резерв")
+
+    def test_counts_template_editor_and_wrong_market_exception(self):
+        from rex_workspace.counts_page import RuleDialog, Form
+        from rex_workspace.order_counts import entered
+
+        page = self.window.order_counts_page
+        props = dict(title="Пустышка без дня", sheetId=15, gridProperties=dict(rowCount=40, columnCount=24))
+        headers = [{} for _ in range(24)]
+        for col, shift in ((6, "Утро"), (12, "Вечер")):
+            headers[col] = {"userEnteredValue": entered(shift)}
+        sheet = dict(properties=props, data=[{"rowData": [{"values": headers}]}])
+        page.loaded(None, ([props], None, sheet, {}))
+        self.assertTrue(page.model.template)
+        self.assertTrue(page.setup_cell.isEnabled())
+        self.assertFalse(page.add.isEnabled())
+        page.shop_markets["никита озон"] = {"OZON"}
+        dialog = RuleDialog(page, (1, 6), standalone=True)
+        dialog.shop.setCurrentText("Никита Озон")
+        self.assertEqual(dialog.market.currentText(), "OZON")
+        for col, shift in ((6, "Утро"), (12, "Вечер"), (9, "Утро")):
+            warm = col != 9
+            page.model.rules.append(page.model.bind(
+                1, col, id=str(col), shop="Никита Озон", market="WB" if warm else "OZON",
+                shift=shift, total=False, keyword="тепл, зим, не дтф" if warm else "",
+                category="Балаклава", kind="Обычные", label="Балаклавы тепл" if warm else "Балаклавы"))
+        page.grid.focus_cell(1, 6)
+        with patch.object(RuleDialog, "run", autospec=True, return_value=False) as run:
+            page.configure_cell()
+            editor = run.call_args.args[0]
+            self.assertEqual(editor.keyword.text(), "тепл, зим, не дтф")
+            editor.binding.setCurrentIndex(1)
+            self.assertIsNone(editor.existing)
+            editor.binding.setCurrentIndex(0)
+            self.assertEqual(editor.category.selected(), ["Балаклава"])
+        with patch.object(page, "persist"), patch.object(Form, "run", return_value=False):
+            page.loaded("19.12", ([props], None, sheet, page.model.state))
+            page.imported({"a": dict(name="Никита Озон утро Балаклавы (тепл) 1 19.12",
+                                     market="OZON", shop="Никита Озон", shift="Утро", counts={"Балаклава": 2})})
+            self.assertIn(("a", "Балаклава"), page.model.preview.market_conflicts)
+            self.assertFalse(page.model.preview.values)
+            with patch.object(Form, "run", return_value=True):
+                page.resolve()
+            self.assertEqual(page.model.preview.values, {"G2": "Балаклавы тепл 2"})
+            self.assertEqual(page.model.rules[1]["market"], "OZON")
+            page.undo()
+            self.assertFalse(page.model.preview.values)
+
+    def test_counts_multiple_categories_filter_edit_and_move_one(self):
+        from rex_workspace.counts_page import RuleDialog, QMessageBox
+        from rex_workspace.order_counts import rule_categories
+
+        page = self.window.order_counts_page
+        props = dict(title="17.12", sheetId=0, gridProperties=dict(rowCount=40, columnCount=20))
+        data = [{"rowData": [{"values": [{"userEnteredValue": {"stringValue": "Утро"}}]}]}]
+        page.loaded(None, ([props], None, dict(properties=props, data=data), {}))
+        page.categories.update(["Футболки", "Лонги"])
+
+        def configure(dialog):
+            dialog.shop.setCurrentText("Магазин")
+            for name in (["Лонги", "Футболки"] if dialog.point == (2, 2) else ["Лонги"]):
+                dialog.category.search.setText(name)
+                dialog.category.options[name.casefold()].setCheckState(Qt.CheckState.Checked)
+            dialog.accept()
+            return True
+
+        with patch.object(page, "persist"), patch.object(RuleDialog, "run", configure):
+            page.edit_rule((2, 2))
+            reopened = RuleDialog(page, (2, 2), page.model.rules[0])
+            self.assertEqual(set(reopened.category.selected()), {"Футболки", "Лонги"})
+            page.imported({"a": dict(shop="Магазин", market="WB", name="Заказ", shift="Утро",
+                                     counts={"Футболки": 2, "Лонги": 3})})
+            self.assertEqual(page.model.preview.values, {"C3": "=2+3"})
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+                page.edit_rule((2, 3))
+            self.assertEqual(rule_categories(page.model.rules[0]), ["Футболки"])
+            self.assertEqual(page.model.preview.values, {"C3": 2, "D3": 3})
+
     def test_counts_formula_focus_out_keeps_clicked_card_and_undo_history(self):
         self.window.show()
         self.window.sidebar.buttons[3].click()

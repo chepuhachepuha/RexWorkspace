@@ -54,18 +54,12 @@ from rex_workspace.articles.manual_overrides import get_override, set_override, 
 from rex_workspace.articles.article_corrections import get_corrected_article, set_article_correction
 from rex_workspace.articles.core.trigu_api import (
     TriguApiError, TriguClient, load_category_order, load_marketplace_order,
-    mark_supply_processed, register_categories, export_daily_active_supplies,
+    mark_supply_processed, register_categories, is_daily_supply_export_due, save_daily_supply_export,
 )
 from rex_workspace.articles.core.ozon_sizes import strip_matching_article_size_suffix
 from rex_workspace.articles.core.trigu_product_images import (
     download_supply_product_images, should_download_product_images,
 )
-from rex_workspace.articles.core.trigu_statistics import (
-    export_store_csv, is_statistics_due, mark_statistics_completed,
-    statistics_root, update_store_statistics,
-)
-
-
 # ============================================
 # Флаг отмены (разделяется между main thread и workers)
 # ============================================
@@ -449,9 +443,10 @@ class DailySupplyExportSignals(QObject):
 
 
 class DailySupplyExportWorker(QRunnable):
-    """Fetch today's Trigu delivery-to-store map without blocking the UI."""
+    """Write today's Trigu delivery-to-store map without blocking the UI."""
 
-    def __init__(self):
+    def __init__(self, supplies):
+        self.supplies = supplies
         super().__init__()
         self.setAutoDelete(True)
         self.signals = DailySupplyExportSignals()
@@ -459,73 +454,14 @@ class DailySupplyExportWorker(QRunnable):
     @Slot()
     def run(self):
         try:
-            self.signals.completed.emit(export_daily_active_supplies())
+            due = is_daily_supply_export_due()
+            if due:
+                save_daily_supply_export(self.supplies)
+            self.signals.completed.emit(due)
         except (OSError, TriguApiError) as error:
             self.signals.error.emit(str(error))
         except Exception as error:
             self.signals.error.emit(f"Непредвиденная ошибка: {error}")
-
-
-class TriguStatisticsSignals(QObject):
-    completed = Signal(bool, int, int, int)
-    error = Signal(str)
-
-
-class TriguStatisticsWorker(QRunnable):
-    """Collect active Trigu positions slowly, without touching the import UI."""
-
-    REQUEST_PAUSE_SECONDS = 0.15
-
-    def __init__(self, cancel_token=None):
-        super().__init__()
-        self.setAutoDelete(True)
-        self.cancel_token = cancel_token
-        self.signals = TriguStatisticsSignals()
-
-    @Slot()
-    def run(self):
-        if not is_statistics_due():
-            self.signals.completed.emit(False, 0, 0, 0)
-            return
-        try:
-            client = TriguClient()
-            supplies = client.list_active_supplies()
-        except (OSError, TriguApiError) as error:
-            self.signals.error.emit(str(error))
-            return
-
-        inserted = updated = failed = 0
-        touched_stores = set()
-        for supply in supplies:
-            if self.cancel_token and self.cancel_token.is_cancelled():
-                self.signals.completed.emit(False, inserted, updated, failed)
-                return
-            try:
-                items = client.get_supply_items(supply.number)
-                result = update_store_statistics(
-                    supply.shop, supply.number, supply.marketplace, items,
-                )
-                inserted += result.inserted_orders
-                updated += result.updated_orders
-                touched_stores.add(supply.shop or "UNKNOWN")
-            except (OSError, TriguApiError) as error:
-                failed += 1
-                log_event(
-                    "STATISTICS", "Не удалось получить состав поставки",
-                    level="WARNING", number=supply.number, store=supply.shop,
-                    marketplace=supply.marketplace, error=error,
-                )
-            time.sleep(self.REQUEST_PAUSE_SECONDS)
-
-        try:
-            for store_name in touched_stores:
-                export_store_csv(store_name)
-            if not failed:
-                mark_statistics_completed()
-        except OSError as error:
-            self.signals.error.emit(str(error))
-            return
-        self.signals.completed.emit(not failed, inserted, updated, failed)
 
 
 class TriguImageDownloadSignals(QObject):
@@ -879,7 +815,6 @@ class MainWindow(QMainWindow):
         self._shutdown_poll_timer = None
         self._shutdown_deadline_timer = None
         self._daily_supply_export_worker = None
-        self._trigu_statistics_worker = None
 
         self.pdf_files = []
         self.delivery_items = []
@@ -907,11 +842,11 @@ class MainWindow(QMainWindow):
         # Compatibility for callers that used to stop the retired cloud timer.
         self.cloud_auto_timer = QTimer(self)
 
-    def start_daily_supply_export(self):
+    def start_daily_supply_export(self, supplies):
         """Queue the once-per-day Trigu mapping export after the window opens."""
         if self._shutdown_started or self._daily_supply_export_worker:
             return
-        worker = DailySupplyExportWorker()
+        worker = DailySupplyExportWorker(supplies)
         worker.signals.completed.connect(self._on_daily_supply_export_completed)
         worker.signals.error.connect(self._on_daily_supply_export_error)
         self._daily_supply_export_worker = worker
@@ -925,35 +860,6 @@ class MainWindow(QMainWindow):
     def _on_daily_supply_export_error(self, error):
         self._daily_supply_export_worker = None
         print(f"[TRIGU] Ежедневный файл поставок не обновлён: {error}")
-
-    def start_daily_trigu_statistics(self):
-        """Start the private daily order-statistics collection after UI startup."""
-        if self._shutdown_started or self._trigu_statistics_worker:
-            return
-        worker = TriguStatisticsWorker(self.shutdown_token)
-        worker.signals.completed.connect(self._on_trigu_statistics_completed)
-        worker.signals.error.connect(self._on_trigu_statistics_error)
-        self._trigu_statistics_worker = worker
-        self.thread_pool.start(worker)
-
-    def _on_trigu_statistics_completed(self, complete, inserted, updated, failed):
-        self._trigu_statistics_worker = None
-        if inserted or updated or failed:
-            log_event(
-                "STATISTICS", "Ежедневный сбор статистики завершён",
-                complete=complete, inserted_orders=inserted,
-                updated_orders=updated, failed_supplies=failed,
-                output=statistics_root(),
-            )
-            print(
-                "[STATISTICS] Сбор завершён: "
-                f"новых {inserted}, обновлённых {updated}, ошибок {failed}"
-            )
-
-    def _on_trigu_statistics_error(self, error):
-        self._trigu_statistics_worker = None
-        log_event("STATISTICS", "Ежедневный сбор статистики не завершён", level="ERROR", error=error)
-        print(f"[STATISTICS] Сбор не завершён: {error}")
 
     def _queue_trigu_product_images(self, supply, store_name, marketplace, items):
         if self._shutdown_started or not should_download_product_images(store_name):

@@ -2,9 +2,9 @@
 from bisect import bisect_right
 from itertools import accumulate
 
-from PySide6.QtCore import QRect, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
-from PySide6.QtWidgets import QAbstractScrollArea
+from PySide6.QtCore import QEvent, QRect, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtWidgets import QAbstractScrollArea, QToolTip
 
 from . import design_tokens as t
 from .order_counts import address, scalar
@@ -20,6 +20,9 @@ class SheetGrid(QAbstractScrollArea):
     selected = Signal(int, int)
     edit_requested = Signal(str)
     zoom_requested = Signal(int)
+    select_bindings = Signal()
+    delete_bindings = Signal()
+    move_requested = Signal(int, int)
 
     def __init__(self):
         super().__init__()
@@ -28,12 +31,16 @@ class SheetGrid(QAbstractScrollArea):
         self.model = None
         self.scale = 1.0
         self.highlights = set()
+        self.binding_labels = None
+        self.binding_points = None
         self.start = self.end = (0, 0)
         self.gutter = t.ROW_HEIGHT + t.PANEL_INSET
         self.header = t.DENSE_TARGET
 
     def load(self, model):
         self.model = model
+        self.binding_labels = None
+        self.binding_points = None
         self.highlights.clear()
         self.start = self.end = (0, 0)
         self.horizontalScrollBar().setValue(0)
@@ -90,6 +97,7 @@ class SheetGrid(QAbstractScrollArea):
             return tuple(self.model.span(bisect_right(self.ys, y)-1, bisect_right(self.xs, x)-1)[:2])
 
     def focus_cell(self, row, col):
+        self.binding_points = None
         rect = self.model.span(row, col)
         self.start = self.end = tuple(rect[:2])
         for index, fixed, axis, bar in (
@@ -110,6 +118,11 @@ class SheetGrid(QAbstractScrollArea):
     def mousePressEvent(self, event):
         point = self.hit(event.position())
         if point:
+            self.binding_points = None
+            if self.binding_labels is not None and event.modifiers() & Qt.ShiftModifier:
+                self.end = point
+                self.viewport().update()
+                return
             self.start = self.end = point
             self.viewport().update()
             self.selected.emit(*point)
@@ -121,8 +134,16 @@ class SheetGrid(QAbstractScrollArea):
             self.viewport().update()
 
     def mouseDoubleClickEvent(self, event):
-        if self.hit(event.position()):
+        if self.binding_labels is None and self.hit(event.position()):
             self.edit_requested.emit("")
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Type.ToolTip and self.binding_labels is not None:
+            point = self.hit(event.pos())
+            if point in self.binding_labels:
+                QToolTip.showText(event.globalPos(), self.binding_labels[point][1], self.viewport())
+                return True
+        return super().viewportEvent(event)
 
     def keyPressEvent(self, event):
         if not self.model:
@@ -130,6 +151,20 @@ class SheetGrid(QAbstractScrollArea):
         row, col, bottom, right = self.model.span(*self.start)
         moves = {Qt.Key.Key_Left: (row, col-1), Qt.Key.Key_Right: (row, right),
                  Qt.Key.Key_Up: (row-1, col), Qt.Key.Key_Down: (bottom, col)}
+        if self.binding_labels is not None:
+            if event.key() in (Qt.Key_Backspace, Qt.Key_Delete):
+                self.delete_bindings.emit()
+                return
+            if event.key() == Qt.Key_A and event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier):
+                self.select_bindings.emit()
+                return
+            if event.key() in moves and event.modifiers() & Qt.AltModifier:
+                r, c = moves[event.key()]
+                self.move_requested.emit((r > row) - (r < row), (c > col) - (c < col))
+                return
+            if event.key() not in moves:
+                super().keyPressEvent(event)
+                return
         if event.key() in moves:
             r, c = moves[event.key()]
             if 0 <= r < len(self.ys)-1 and 0 <= c < len(self.xs)-1:
@@ -190,6 +225,8 @@ class SheetGrid(QAbstractScrollArea):
                         rect = QRect(x+self.xs[j], y+self.ys[i], self.xs[l]-self.xs[j], self.ys[k]-self.ys[i])
                         if not rect.isEmpty():
                             selected = selection[0] <= i < selection[2] and selection[1] <= j < selection[3]
+                            if self.binding_points is not None:
+                                selected = (i, j) in self.binding_points
                             self.paint_cell(painter, rect, i, j, selected)
 
     def paint_cell(self, painter, rect, row, col, selected):
@@ -201,10 +238,17 @@ class SheetGrid(QAbstractScrollArea):
         value = preview.values.get(name, scalar(cell))
         display = preview.display.get(name, value if name in preview.values else cell.get("formattedValue", value))
         background = style.get("backgroundColor")
+        binding = None
+        if self.binding_labels is not None:
+            binding = self.binding_labels.get((row, col))
+            if isinstance(value, (int, float)) or str(value).startswith("="):
+                display = None
         if name in preview.fills:
             fill = preview.fills[name] or {}
             background = fill.get("rgbColor")
         painter.fillRect(rect, rgb(background, "white"))
+        if binding:
+            painter.fillRect(rect, QColor(t.WARNING_SURFACE if binding[2] else t.SELECTED))
         if not self.model.grid.get("hideGridlines"):
             painter.setPen(QColor("lightgray"))
             painter.drawRect(rect.adjusted(0, 0, -1, -1))
@@ -219,7 +263,19 @@ class SheetGrid(QAbstractScrollArea):
             sides = {"top": (rect.topLeft(), rect.topRight()), "bottom": (rect.bottomLeft(), rect.bottomRight()),
                      "left": (rect.topLeft(), rect.bottomLeft()), "right": (rect.topRight(), rect.bottomRight())}
             painter.drawLine(*sides[edge])
-        if display is not None:
+        if binding:
+            font = self.font()
+            font.setPixelSize(max(1, round(t.TYPE_CAPTION[0] * self.scale)))
+            width = max(0, rect.width()-t.ITEM_GAP)
+            while font.pixelSize() > round((t.TYPE_CAPTION[0]-t.CONTROL_FRAME)*self.scale) and font.pixelSize() > 1:
+                if QFontMetrics(font).horizontalAdvance(binding[0]) <= width:
+                    break
+                font.setPixelSize(font.pixelSize()-1)
+            painter.setFont(font)
+            painter.setPen(QColor(t.WARNING if binding[2] else t.TEXT))
+            message = QFontMetrics(font).elidedText(binding[0], Qt.ElideRight, width)
+            painter.drawText(rect, Qt.AlignCenter, message)
+        elif display is not None:
             font = QFont(text.get("fontFamily", "Arial"))
             font.setPixelSize(max(1, round(text.get("fontSize", 10)*self.scale*4/3)))
             font.setBold(text.get("bold", False))
@@ -237,6 +293,12 @@ class SheetGrid(QAbstractScrollArea):
             painter.drawText(rect.adjusted(2, 0, -2, 0), flags, str(display))
         if name in preview.values and self.model.raw(name) != value:
             painter.fillRect(QRect(rect.left(), rect.top(), t.LABEL_GAP, rect.height()), QColor(t.SUCCESS))
+        shift = self.model.marked_shift(row, col)
+        if shift:
+            colors = (t.ACCENT_ACTIVE, t.SUCCESS, t.WARNING, t.INFO)
+            index = self.model.shift_config["names"].index(shift)
+            painter.fillRect(QRect(rect.left(), rect.top(), rect.width(), t.CONTROL_FRAME),
+                             QColor(colors[index % len(colors)]))
         if selected or name in self.highlights or name in preview.conflicts:
             color = QColor(t.WARNING if name in self.highlights or name in preview.conflicts else t.ACCENT_ACTIVE)
             painter.setPen(QPen(color, t.CONTROL_FRAME))

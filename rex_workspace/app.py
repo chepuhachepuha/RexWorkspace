@@ -66,6 +66,7 @@ from .data import (
 from .articles.core.trigu_api import load_category_order
 from .articles.core.logger import current_operation_id, elapsed_ms, log_event, operation, setup_logging, shutdown_logging
 from .articles.gui.dialogs.log_window import LogWindow
+from .articles.core.trigu_catalog import TriguCatalog
 from .articles.gui.dialogs.load_supplies_dialog import LoadSuppliesDialog
 from .directions_settings import DirectionsSettings
 from .directions import condition_values
@@ -3494,19 +3495,23 @@ class MainWindow(QMainWindow):
     def _load_supplies_from_routes(self):
         if self.articles_page.is_searching or self.articles_page.active_parse_workers:
             return
-        dialog = LoadSuppliesDialog(self.pages.widget(0))
-        try:
-            with operation("UI", "Выбор поставок") as decision:
-                accepted = dialog.exec() == QDialog.DialogCode.Accepted
-                decision.update(status="accepted" if accepted else "cancelled", trigu=len(dialog.selected_supplies), pdf=len(dialog.local_files))
-            if accepted:
-                if dialog.selected_supplies:
-                    self.articles_page.add_trigu_supplies(dialog.selected_supplies)
-                if dialog.local_files:
-                    self.articles_page.add_pdf_paths(dialog.local_files)
-            self.settings_page.set_trigu_catalog(dialog.available_supplies)
-        finally:
-            dialog.deleteLater()
+        if not hasattr(self, "_routes_import"):
+            self._routes_import = LoadSuppliesDialog(self.pages.widget(0))
+            self._routes_import.supplies_loaded.connect(self._update_routes_catalog)
+        dialog = self._routes_import
+        with operation("UI", "Выбор поставок") as decision:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            decision.update(status="accepted" if accepted else "cancelled", trigu=len(dialog.selected_supplies), pdf=len(dialog.local_files))
+        if accepted:
+            if dialog.selected_supplies:
+                self.articles_page.add_trigu_supplies(dialog.selected_supplies)
+            if dialog.local_files:
+                self.articles_page.add_pdf_paths(dialog.local_files)
+            dialog.clear_imported_selection()
+        self._update_routes_catalog()
+
+    def _update_routes_catalog(self):
+        self.settings_page.set_trigu_catalog(self._routes_import.available_supplies)
 
     def _refresh_after_removal(self):
         self.articles_page.refresh_workflow_jobs()
@@ -3552,8 +3557,9 @@ def run(*, smoke_test: bool = False) -> int:
         if smoke_test:
             QTimer.singleShot(0, app.quit)
         else:
-            QTimer.singleShot(0, window.articles_page.start_daily_supply_export)
-            QTimer.singleShot(1500, window.articles_page.start_daily_trigu_statistics)
+            catalog = TriguCatalog.for_window(window)
+            catalog.fresh_list.connect(window.articles_page.start_daily_supply_export)
+            QTimer.singleShot(0, catalog.ensure_loaded)
         app.aboutToQuit.connect(window.articles_page.stop_workers)
         exit_code = app.exec()
         log_event("APP", "Приложение закрыто", exit_code=exit_code)

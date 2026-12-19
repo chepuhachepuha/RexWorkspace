@@ -269,6 +269,8 @@ class TriguSupply:
 
 
 class TriguClient:
+    CATEGORY_PAGE_SIZE = 25
+
     def __init__(
         self, api_key: str | None = None, *, timeout: int = 25,
         ssl_context: ssl.SSLContext | None = None,
@@ -320,16 +322,18 @@ class TriguClient:
                 diagnostic["cause"] = type(getattr(error, "reason", error)).__name__
                 raise TriguApiError(f"Не удалось получить данные Trigu: {error}") from error
 
-    def list_active_supplies(self, *, include_categories: bool = False) -> list[TriguSupply]:
+    def list_active_supplies(self, *, include_categories: bool = False, cancelled=None) -> list[TriguSupply]:
         """List active supplies, optionally including their product categories."""
         result = []
         seen_numbers = set()
         for marketplace in ("wb", "ozon"):
             page = 1
             while True:
+                if cancelled and cancelled():
+                    return []
                 parameters = {
                     "marketplace": marketplace, "page": page,
-                    "limit": 25 if include_categories else 200,
+                    "limit": self.CATEGORY_PAGE_SIZE if include_categories else 200,
                 }
                 if include_categories:
                     parameters["include"] = "items"
@@ -344,6 +348,14 @@ class TriguClient:
                     break
                 page += 1
         return result
+
+    def category_page(self, marketplace, page):
+        response = self._request({
+            "marketplace": marketplace.lower(), "page": page,
+            "limit": self.CATEGORY_PAGE_SIZE, "include": "items",
+        })
+        return [self._supply_from_data(item, marketplace)
+                for item in response["data"] if "items" in item and item.get("number")]
 
     @staticmethod
     def _supply_from_data(item: dict, fallback_marketplace: str = "") -> TriguSupply:

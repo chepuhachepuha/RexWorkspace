@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from time import perf_counter
 
 from rex_workspace import design_tokens as t
 from rex_workspace.theme import add_subpage_header, dialog_actions, inset, set_ui
 
-from PySide6.QtCore import QEvent, QObject, QRunnable, QThreadPool, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QMessageBox,
@@ -16,10 +17,11 @@ from PySide6.QtWidgets import (
     QLineEdit, QStyle, QStyleOptionButton, QFrame, QListView,
 )
 
+from rex_workspace.articles.core.trigu_catalog import TriguCatalog
 from rex_workspace.articles.core.logger import elapsed_ms, log_event, operation
 from rex_workspace.articles.core.trigu_api import (
-    TriguApiError, TriguClient, load_marketplace_order,
-    load_processed_supply_numbers, load_excluded_shops, remember_supply_shops,
+    load_marketplace_order,
+    load_processed_supply_numbers, load_excluded_shops,
 )
 
 
@@ -135,6 +137,9 @@ class _CategoryFilterCombo(QComboBox):
         super().mouseReleaseEvent(event)
 
     def set_categories(self, categories):
+        if categories == [self.itemText(i) for i in range(self.count())] and categories:
+            return
+        selected = self.selected_categories()
         self.model().clear()
         for category in categories:
             item = QStandardItem(category)
@@ -143,7 +148,7 @@ class _CategoryFilterCombo(QComboBox):
                 Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
                 | Qt.ItemFlag.ItemIsUserCheckable
             )
-            item.setData(Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
+            item.setCheckState(Qt.CheckState.Checked if category.casefold() in selected else Qt.CheckState.Unchecked)
             self.model().appendRow(item)
         self._update_summary()
 
@@ -235,35 +240,11 @@ class _CategoryFilterCombo(QComboBox):
         self.setToolTip(", ".join(selected) if selected else self.empty_text)
 
 
-class _SupplyLoadSignals(QObject):
-    completed = Signal(object)
-    failed = Signal(str)
-
-
-class _SupplyLoadWorker(QRunnable):
-    def __init__(self):
-        super().__init__()
-        self.signals = _SupplyLoadSignals()
-        self.queued_at = perf_counter()
-
-    @Slot()
-    def run(self):
-        with operation("TRIGU", "Загрузка списка поставок", queued_at=self.queued_at) as diagnostic:
-            try:
-                supplies = TriguClient().list_active_supplies(include_categories=True)
-            except TriguApiError as error:
-                diagnostic.update(status="error", error_type=type(error).__name__)
-                self.signals.failed.emit(str(error))
-            else:
-                diagnostic["supplies"] = len(supplies)
-                self.signals.completed.emit(supplies)
-
 class LoadSuppliesDialog(QDialog):
     supplies_loaded = Signal()
 
     def __init__(self, parent=None, *, auto_load=True, embedded=False):
         super().__init__(parent)
-        self._embedded = embedded
         if embedded:
             self.setWindowFlags(Qt.WindowType.Widget)
         self.setWindowTitle("Загрузить поставки")
@@ -279,8 +260,9 @@ class LoadSuppliesDialog(QDialog):
         self.marketplace_order = load_marketplace_order()
         self._sort_column = 1
         self._sort_order = Qt.SortOrder.AscendingOrder
-        self._load_pool = QThreadPool.globalInstance()
-        self._load_worker = None
+        self._catalog = None
+        self._message = ""
+        self._catalog_key = None
 
         layout = QVBoxLayout(self)
         inset(layout, t.SECTION_GAP if embedded else t.DIALOG_INSET)
@@ -334,7 +316,8 @@ class LoadSuppliesDialog(QDialog):
         add_filter("Поиск", self.name_search)
         filters.addStretch()
         refresh = QPushButton("Обновить")
-        refresh.clicked.connect(self._load_trigu)
+        self.refresh_button = refresh
+        refresh.clicked.connect(self._refresh_catalog)
         refresh_block = QWidget()
         refresh_layout = QVBoxLayout(refresh_block)
         refresh_layout.setContentsMargins(0, 0, 0, 0)
@@ -422,54 +405,78 @@ class LoadSuppliesDialog(QDialog):
         layout.addWidget(buttons)
 
         if auto_load:
-            QTimer.singleShot(0, self._load_trigu)
+            owner = parent.window() if parent is not None else self
+            self._catalog = TriguCatalog.for_window(owner)
+            self._catalog.changed.connect(self._sync_catalog)
+            self._load_trigu()
 
     def _load_trigu(self):
-        if self._load_worker is not None:
+        if self._catalog is None:
             return
-        self.trigu_status.setText("Получаем активные поставки из Trigu…")
-        worker = _SupplyLoadWorker()
-        worker.signals.completed.connect(self._on_supplies_loaded)
-        worker.signals.failed.connect(self._on_supplies_load_failed)
-        self._load_worker = worker
-        self._load_pool.start(worker)
+        self._catalog.ensure_loaded()
+        if self._catalog.key != self._catalog_key:
+            self._sync_catalog()
 
-    def _on_supplies_loaded(self, supplies):
-        with operation("UI", "Обновление таблицы поставок Trigu", supplies=len(supplies)) as diagnostic:
-            self._load_worker = None
-            self._supplies = supplies
-            try:
-                remember_supply_shops(supplies)
-            except OSError as error:
-                print(f"[TRIGU] Не удалось сохранить список магазинов: {error}")
-            available_numbers = {item.number for item in self._supplies}
-            self._selected_numbers.intersection_update(available_numbers)
+    def _refresh_catalog(self):
+        if self._catalog is not None:
+            self._catalog.refresh()
+
+    def _sync_catalog(self):
+        catalog = self._catalog
+        if self._catalog_key != catalog.key:
+            self._selected_numbers.clear()
+            self._catalog_key = catalog.key
+        self._message = catalog.message
+        self.refresh_button.setEnabled(catalog.worker is None)
+        if self._supplies is catalog.rows:
+            self._update_status()
+            return
+        categories_only = (
+            self._supplies and catalog.rows is not None
+            and len(self._supplies) == len(catalog.rows)
+            and all(a is b or replace(a, categories=b.categories) == b
+                    for a, b in zip(self._supplies, catalog.rows))
+        )
+        self._supplies = catalog.rows if catalog.rows is not None else []
+        if categories_only:
+            filtering = bool(self.category_filter.selected_categories())
+            self._populate_categories()
+            if filtering:
+                self._apply_filters()
+            else:
+                self._update_status()
+            self.supplies_loaded.emit()
+            return
+        with operation("UI", "Обновление таблицы поставок Trigu", supplies=len(self._supplies)):
             self._populate_filters()
             self._resize_columns_to_all_contents()
             self._apply_filters()
-            diagnostic["visible"] = self.table.rowCount()
+        if catalog.rows is not None:
             self.supplies_loaded.emit()
+
+    def _update_status(self):
+        count = f"Показано активных поставок: {self.table.rowCount()}"
+        self.trigu_status.setText(f"{count} · {self._message}" if self._message else count)
+
+    def reject(self):
+        self.local_files = []
+        self.local_status.setText("Файлы не выбраны")
+        super().reject()
+
+    def clear_imported_selection(self):
+        self.selected_supplies = []
+        self._selected_numbers.clear()
+        self.local_files = []
+        self.local_status.setText("Файлы не выбраны")
+        self._apply_filters()
 
     @property
     def available_supplies(self):
         return tuple(self._supplies)
 
-    def _on_supplies_load_failed(self, error):
-        self._load_worker = None
-        log_event("UI", "Показана ошибка загрузки поставок Trigu", level="WARNING", embedded=self._embedded)
-        self.trigu_status.setText(error)
-        if self._embedded:
-            self.trigu_status.setText(f"{error}\nПараметры подключения доступны в «Настройки → API».")
-            return
-        answer = QMessageBox.question(
-            self, "Trigu API", f"{error}\n\nОткрыть настройки API?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if answer == QMessageBox.StandardButton.Yes and hasattr(self.parent(), "open_settings"):
-            self.reject()
-            self.parent().open_settings(api=True)
-
     def _populate_filters(self):
+        shop = self.shop_filter.currentText()
+        status_key = self.status_filter.currentData()
         self.shop_filter.blockSignals(True)
         self.status_filter.blockSignals(True)
         self.marketplace_filter.blockSignals(True)
@@ -487,16 +494,22 @@ class LoadSuppliesDialog(QDialog):
             key=lambda item: (status_order.get(item[0], 2), item[1].casefold()),
         ):
             self.status_filter.addItem(label, status)
-        categories = {
-            category
-            for supply in self._supplies
-            for category in supply.categories
-        }
-        self.category_filter.set_categories(sorted(categories, key=str.casefold))
+        self._populate_categories()
         self.shop_filter.addItems(sorted({item.shop for item in self._supplies}, key=str.casefold))
+        self.shop_filter.setCurrentIndex(max(0, self.shop_filter.findText(shop)))
+        self.status_filter.setCurrentIndex(max(0, self.status_filter.findData(status_key)))
         self.shop_filter.blockSignals(False)
         self.status_filter.blockSignals(False)
         self.marketplace_filter.blockSignals(False)
+
+    def _populate_categories(self):
+        categories = {name for supply in self._supplies for name in supply.categories}
+        combo = self.category_filter
+        if self._catalog and self._catalog.worker:
+            selected = combo.selected_categories()
+            categories.update(combo.itemText(i) for i in range(combo.count())
+                              if combo.itemText(i).casefold() in selected)
+        combo.set_categories(sorted(categories, key=str.casefold))
 
     @staticmethod
     def _status_text(status):
@@ -546,6 +559,10 @@ class LoadSuppliesDialog(QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if self._catalog is not None and self._catalog.key is not None:
+            self._catalog.ensure_loaded()
+        self._processed_numbers = load_processed_supply_numbers()
+        self.marketplace_order = load_marketplace_order()
         self._apply_filters()
 
     def _apply_filters(self):
@@ -599,7 +616,7 @@ class LoadSuppliesDialog(QDialog):
         self._updating_table = False
         self._sync_header_checkbox()
         self._refresh_selected_list()
-        self.trigu_status.setText(f"Показано активных поставок: {len(items)}")
+        self._update_status()
         duration = elapsed_ms(started)
         if duration >= 100:
             log_event("UI", "Медленное обновление фильтров Trigu", level="WARNING", duration_ms=duration,
