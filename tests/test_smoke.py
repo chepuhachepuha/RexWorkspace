@@ -225,7 +225,7 @@ class WorkspaceSmokeTests(unittest.TestCase):
                 low, high = sorted((luminance(foreground), luminance(background)))
                 self.assertGreaterEqual((high + 0.05) / (low + 0.05), minimum)
 
-    def test_theme_changes_live_without_replacing_the_current_page(self):
+    def test_00_theme_changes_live_without_replacing_the_current_page(self):
         from rex_workspace import theme
 
         self.window.show()
