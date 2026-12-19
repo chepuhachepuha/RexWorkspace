@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton, QStyle, QStyleOptionViewItem
 
 from rex_workspace.app import SettingsPage, create_application
 from rex_workspace.articles.core import trigu_catalog, trigu_statistics
@@ -85,11 +85,16 @@ class RouteTableTests(unittest.TestCase):
         self.assertFalse(self.board.save.isEnabled())
         shop = self.shop(OZON)
         tree = self.table.tree
-        rect = tree.visualItemRect(shop)
-        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(rect.left() + 18, rect.center().y()))
+        index = tree.indexFromItem(shop)
+        option = QStyleOptionViewItem()
+        option.rect = tree.visualRect(index)
+        tree.itemDelegateForColumn(0).initStyleOption(option, index)
+        check = tree.style().subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, tree)
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=check.center())
         self.assertEqual(shop.checkState(0), Qt.CheckState.Checked)
         self.assertFalse(shop.isExpanded())
-        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(140, rect.center().y()))
+        text = tree.style().subElementRect(QStyle.SubElement.SE_ItemViewItemText, option, tree)
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(text.left() + 20, text.center().y()))
         self.assertTrue(shop.isExpanded())
         base = next(row for row in self.table.rows if row.item is shop)
         base.fields.stages.setCurrentText("Resizer")

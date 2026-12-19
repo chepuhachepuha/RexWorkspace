@@ -145,14 +145,14 @@ class ReadyResultsDialog(QDialog):
         self._filter("")
 
     def _filter(self, query):
-        query = query.strip().casefold()
+        query = query.strip().casefold().replace("\\", "/")
         first = None
         for index in range(self.tree.topLevelItemCount()):
             item = self.tree.topLevelItem(index)
             visible = False
             for n in range(item.childCount()):
                 child = item.child(n)
-                matches = query in f"{item.text(0)} {child.toolTip(0)}".casefold()
+                matches = query in f"{item.text(0)} {child.toolTip(0)}".casefold().replace("\\", "/")
                 child.setHidden(not matches)
                 visible |= matches
             item.setHidden(not visible)
