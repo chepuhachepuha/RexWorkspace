@@ -101,7 +101,8 @@ class ResizerIntegrationTests(unittest.TestCase):
             self.assertGreaterEqual(table.columnWidth(1), tokens.RESIZER_FILE_MINIMUM)
             self.assertLessEqual(table.columnWidth(3), tokens.RESIZER_TOOLBAR_STORE_WIDTH)
             self.assertLessEqual(table.cellWidget(0, 3).height(), table.rowHeight(0))
-            self.assertEqual(table.horizontalScrollBar().maximum(), 0)
+            # Windows Qt can round the final section by one physical pixel.
+            self.assertLessEqual(table.horizontalScrollBar().maximum(), 1)
 
     def test_store_popup_fits_names_and_scrolls_only_for_tall_lists(self):
         stores = {
