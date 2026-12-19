@@ -45,11 +45,11 @@ class LocalRouteExecutor:
         return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _signature(path: Path) -> str:
+    def _signature(path: Path, output_name: str = "") -> str:
         digest = hashlib.sha256()
         values = [path] if path.is_file() else sorted(item for item in path.rglob("*") if item.is_file())
         for item in values:
-            relative = item.name if path.is_file() else item.relative_to(path).as_posix()
+            relative = (output_name or item.name) if path.is_file() else item.relative_to(path).as_posix()
             digest.update(relative.encode("utf-8"))
             with item.open("rb") as stream:
                 for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -70,13 +70,18 @@ class LocalRouteExecutor:
             reused = 0
             results = []
             for source, action, directory in ordered:
-                destination = directory if source.is_dir() else directory / source.name
+                if action.output_name and (
+                    Path(action.output_name).name != action.output_name or action.output_name in {".", ".."}
+                    or not source.is_file()
+                ):
+                    raise ValueError("Недопустимое имя итогового файла")
+                destination = directory if source.is_dir() else directory / (action.output_name or source.name)
                 operation_key = self._operation_key(job_id, source, destination, action)
                 previous = self.repository.operation(operation_key)
                 if previous and previous["status"] == "completed":
                     saved_destination = Path(previous["destination_path"])
                     expected = str(previous.get("result_signature", ""))
-                    same_source = source.exists() and expected and self._signature(source) == expected
+                    same_source = source.exists() and expected and self._signature(source, action.output_name) == expected
                     if (saved_destination.exists() and expected and self._signature(saved_destination) == expected
                             and (same_source or action.action == "Переместить")):
                         results.append(OperationResult(action.action, str(source), str(saved_destination)))

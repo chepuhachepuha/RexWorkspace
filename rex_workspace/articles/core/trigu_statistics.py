@@ -7,8 +7,10 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 
 from rex_workspace.articles.core.json_storage import atomic_write_json
 from rex_workspace.articles.core.paths import get_data_path, get_settings_dir
@@ -54,6 +56,28 @@ def store_statistics_dir(store_name: str) -> str:
 
 def store_database_path(store_name: str) -> str:
     return os.path.join(store_statistics_dir(store_name), "заказы.sqlite3")
+
+
+def historical_shop_pairs(known_names):
+    """Recover exact Trigu names from the legacy local statistics, read-only."""
+    names = {_safe_store_filename(name): name for name in known_names}
+    pairs = set()
+    for db in Path(statistics_root()).glob("*/заказы.sqlite3"):
+        folder = db.parent.name
+        name = names.get(folder, folder.rsplit(" — ", 1)[0])
+        if _safe_store_filename(name) != folder:
+            continue  # A shortened/sanitised directory name is not a shop name.
+        try:
+            # These archives no longer have a writer. Avoid creating WAL sidecars
+            # in a read-only archive, but honour a WAL if one is still present.
+            options = "?mode=ro" if db.with_name(db.name + "-wal").exists() else "?mode=ro&immutable=1"
+            with closing(sqlite3.connect(db.as_uri() + options, uri=True, timeout=0.1)) as conn:
+                for market, in conn.execute("SELECT DISTINCT marketplace FROM orders"):
+                    if market in ("WB", "OZON"):
+                        pairs.add((market, name))
+        except sqlite3.Error:
+            continue
+    return pairs
 
 
 def is_statistics_due(today: str | None = None) -> bool:

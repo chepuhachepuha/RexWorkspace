@@ -79,10 +79,15 @@ class WorkspaceSmokeTests(unittest.TestCase):
 
     def test_all_primary_pages_exist(self):
         self.assertEqual(self.window.pages.count(), 9)
-        self.assertEqual(len(self.window.sidebar.buttons), 8)
+        self.assertEqual(len(self.window.sidebar.buttons), 9)
         self.assertEqual(self.window.sidebar.NAVIGATION[4][1], "Автораскладка принтов кружек")
         self.assertEqual(len(self.window.sidebar.navigation_dividers), 2)
         sidebar = self.window.sidebar
+        self.assertEqual(sidebar.layout().indexOf(sidebar.buttons[8]), sidebar.layout().indexOf(sidebar.buttons[2]) + 1)
+        self.assertEqual(sidebar.buttons[8].toolTip(), "Финальная обработка")
+        self.assertTrue(sidebar.menu.actions()[3].text().startswith("Финальная обработка"))
+        sidebar.buttons[8].click()
+        self.assertIs(self.window.pages.currentWidget(), self.window.final_processing_page)
         self.assertEqual(sidebar.layout().indexOf(sidebar.buttons[7]), sidebar.layout().indexOf(sidebar.buttons[4]) + 1)
         sidebar.buttons[7].click()
         self.assertIs(self.window.pages.currentWidget(), self.window.print_layout_page)

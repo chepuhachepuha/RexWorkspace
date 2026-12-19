@@ -35,10 +35,7 @@ class DirectionsTests(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         self.rules = (
             Direction("mugs", "Кружки", category="Кружки", resize=True, layout="mug", final_folder="Кружки"),
-            Direction(
-                "manual", "Ручная", category="Пакеты", layout="manual",
-                manual_inbox="Ручная/Вход", manual_outbox="Ручная/Выход", final_folder="Готовые пакеты",
-            ),
+            Direction("bags", "Пакеты", category="Пакеты", final_folder="Готовые пакеты"),
             Direction("shop", "Без ресайза", shop="Магазин", marketplace="WB", final_folder="Готовые принты"),
         )
         self.settings = WorkspaceSettings(str(self.root), self.rules)
@@ -61,6 +58,16 @@ class DirectionsTests(unittest.TestCase):
         job.articles_state = {"positions": positions}
         self.repository.save_job(job)
         return job, folder
+
+    def legacy_manual_job(self, job, folder):
+        """A saved snapshot from before the external handoff was retired."""
+        accepted = self.workflow.accept_articles_folder(job.job_id, str(folder))
+        bags = next(run for run in accepted.direction_runs if run.key == "bags")
+        bags.stages[:0] = [WorkflowStage.MANUAL_SEND.value, WorkflowStage.MANUAL_WAIT.value]
+        bags.manual_inbox = str(Path(bags.root) / "Ручная/Вход" / accepted.destination_folder_name)
+        bags.manual_outbox = str(Path(bags.root) / "Ручная/Выход" / accepted.destination_folder_name)
+        self.repository.save_job(accepted)
+        return accepted
 
     def wait_for(self, predicate):
         deadline = time.monotonic() + 10
@@ -112,21 +119,26 @@ class DirectionsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replace(self.rules[0], final_folder="Вне рабочей").validate(self.settings.working_root)
 
-    def test_print_direction_uses_marketplace_and_stops_after_confirmation(self):
-        rule = Direction("prints", "Принты", layout="print")
+    def test_direct_print_sheets_use_configured_ready_subfolder_and_stop_after_confirmation(self):
+        rule = Direction("prints", "Принты", layout="print", final_folder="Общие/Одежда",
+                         shop_destinations=(
+                             ShopDestination(("Магазин",), "Озон", ("OZON",)),
+                             ShopDestination(("Магазин",), "ВБ/Никита/!РУЧНАЯ", ("WB",)),
+                         ))
         self.workflow.settings = replace(self.settings, directions=(rule,))
         dialog = DirectionDialog(rule, self.settings.working_root, ((), {}, ("WB", "OZON")))
         self.addCleanup(dialog.close)
         dialog.show()
-        self.assertEqual(dialog.layout_mode.currentText(), "Раскладка принтов")
-        self.assertFalse(dialog.final_folder.isVisible())
+        self.assertEqual(dialog.stage_picker.stages, ("print",))
+        self.assertTrue(dialog.final_folder.isVisible())
+        self.assertEqual(dialog.loose_files.currentText(), "Подпапка !РУЧНАЯ")
         self.assertIn("!РУЧНАЯ", dialog.local_path.text())
         dialog.accept()
         self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
         jobs = []
-        root = self.settings.working_root / "!РУЧНАЯ"
-        for platform in ("WB", "OZON", ""):
-            job, folder = self.make_job("Футболки")
+        root = self.settings.working_root / "!READY"
+        for platform, parent in (("WB", "ВБ/Никита"), ("OZON", "Озон"), ("", "Общие/Одежда")):
+            job, folder = self.make_job("Футболки", marketplace=platform or "PDF")
             if platform:
                 job.articles_state.update(trigu_number="123", trigu_marketplace=platform.lower())
             job.destination_folder_name = "prints"
@@ -134,8 +146,9 @@ class DirectionsTests(unittest.TestCase):
             accepted = self.workflow.accept_articles_folder(job.job_id, str(folder))
             run, = accepted.direction_runs
             self.assertEqual(run.stage, WorkflowStage.PRINT_LAYOUT_REVIEW)
-            self.assertEqual(Path(run.final_path), root / platform)
-            jobs.append((job.job_id, run, root / platform))
+            target = root / parent / "!РУЧНАЯ"
+            self.assertEqual(Path(run.final_path), target)
+            jobs.append((job.job_id, run, target))
         self.assertFalse(root.exists())
         page = PrintLayoutPage(MugLayoutPresetStore(self.root / "presets.json"),
                                preferences_store=PrintPreferencesStore(self.root / "print.json"),
@@ -166,10 +179,69 @@ class DirectionsTests(unittest.TestCase):
             self.assertEqual(saved.stage, WorkflowStage.COMPLETED)
             self.assertEqual(saved.direction_runs[0].files, [str(output)])
         self.assertFalse(page.groups)
-        self.assertFalse((self.settings.working_root / "!READY").exists())
+        self.assertFalse((self.settings.working_root / "!РУЧНАЯ").exists())
+
+    def test_inline_stage_chain_passes_resized_prints_to_auto_layout_and_ready(self):
+        job, folder = self.make_job("Футболки")
+        self.enterContext(patch.object(config_manager, "CONFIG_PATH", self.root / "resizer.json"))
+        self.enterContext(patch.object(database, "DB_PATH", self.root / "resizer.db"))
+        self.enterContext(patch("rex_workspace.app.PrintPreferencesStore",
+                                return_value=PrintPreferencesStore(self.root / "print.json")))
+        self.enterContext(patch("rex_workspace.app.APP_DIR", self.root))
+        path = self.root / "workspace.json"
+        self.enterContext(patch("rex_workspace.app.save_workspace_settings", lambda value: save_workspace_settings(value, path)))
+        self.enterContext(patch.object(QMessageBox, "information"))
+        warning = self.enterContext(patch.object(QMessageBox, "warning"))
+        critical = self.enterContext(patch.object(QMessageBox, "critical"))
+        window = MainWindow(
+            self.repository, self.settings, MugLayoutPresetStore(self.root / "presets.json"),
+            MugLayoutPreferencesStore(self.root / "canvas.json"),
+        )
+        self.addCleanup(window.close)
+        window.resize(1040, 680)
+        window.show()
+        window.sidebar.buttons[6].click()
+        board = window.settings_page.directions_settings
+        window.settings_page.tabs.setCurrentWidget(board)
+        line = board.lines[-1]
+        line.steps["stages"].click()
+        picker = line.editor.stage_picker
+        for tool in ("resize", "print"):
+            QTest.mouseClick(picker.add_buttons[tool], Qt.MouseButton.LeftButton)
+        board.save.click()
+        self.assertEqual(load_workspace_settings(path).directions[-1].processing_stages, ("resize", "print"))
+        accepted = window.workflow.accept_articles_folder(job.job_id, str(folder))
+        run, = accepted.direction_runs
+        self.assertEqual(run.stages, ["resizer_review", "print_layout_review", "final_review"])
+        window._open_workflow_stage(run.stage.value, job.job_id, run.key)
+        resizer = window.resizer_page
+        resizer.table.item(0, 6).setText("2.54")
+        resizer.process_current.click()
+        self.wait_for(resizer.confirm_workflow.isEnabled)
+        self.assertFalse(window.workflow.directions_for(WorkflowStage.PRINT_LAYOUT_REVIEW))
+        resizer.confirm_workflow.click()
+        window._open_workflow_stage(WorkflowStage.PRINT_LAYOUT_REVIEW.value, job.job_id, run.key)
+        page = window.print_layout_page
+        self.wait_for(page.export_button.isEnabled)
+        with Image.open(page.paths[0]) as image:
+            self.assertEqual(image.width, 300)
+        page.export_format.setCurrentText("PNG")
+        page.export_button.click()
+        self.wait_for(lambda: page.confirm_workflow_button.isEnabled() or warning.called or critical.called)
+        warning.assert_not_called()
+        critical.assert_not_called()
+        page.confirm_workflow_button.click()
+        self.assertFalse(Path(run.final_path).exists())
+        window._open_workflow_stage(WorkflowStage.FINAL_REVIEW.value, job.job_id, run.key)
+        window.final_processing_page.confirm_batch()
+        done = self.repository.get_job(job.job_id)
+        self.assertEqual(done.stage, WorkflowStage.COMPLETED)
+        result, = Path(run.final_path).glob("*.png")
+        self.assertEqual(done.direction_runs[0].files, [str(result)])
+        self.assertIn("_001_w_", result.name)
 
     def test_print_route_after_resize_and_protection_of_output_path(self):
-        rule = Direction("prints", "Принты", layout="print", resize=True)
+        rule = Direction("prints", "Принты", layout="print", resize=True, final_folder="Озон")
         self.workflow.settings = replace(self.settings, directions=(rule,))
         job, folder = self.make_job("Футболки")
         job.articles_state.update(trigu_number="123", trigu_marketplace="OZON")
@@ -185,20 +257,48 @@ class DirectionsTests(unittest.TestCase):
         (saved, prints), = self.workflow.directions_for(WorkflowStage.PRINT_LAYOUT_REVIEW)
         self.assertEqual(prints.files, [str(resized)])
         target = Path(prints.final_path)
-        self.assertEqual(target, self.settings.working_root / "!РУЧНАЯ" / "OZON")
-        target.parent.mkdir()
+        self.assertEqual(target, self.settings.working_root / "!READY/Озон/!РУЧНАЯ")
+        self.workflow.settings = self.settings
+        self.assertEqual(self.workflow.tool_directory(saved, prints, prints.stage), target)
+        target.parent.mkdir(parents=True)
         target.symlink_to(self.root, target_is_directory=True)
         with self.assertRaises(ValueError):
             self.workflow.tool_directory(saved, prints, prints.stage)
 
-    def test_rule_editor_displays_folders_for_manual_layout(self):
+    def test_direct_sheets_validate_parent_suffix_and_legacy_confirmed_path(self):
+        rule = Direction("sheets", "Листы", layout="print", final_folder="!READY/Озон/!РУЧНАЯ")
+        root = self.settings.working_root
+        rule.validate(root)
+        for invalid in ("", ".", "..", "../Озон", str(self.root), "!READY/"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                replace(rule, final_folder=invalid).validate(root)
+        self.workflow.settings = replace(self.settings, directions=(rule,))
+        job, folder = self.make_job("Футболки")
+        job.articles_state.update(trigu_marketplace="WB")
+        self.repository.save_job(job)
+        accepted = self.workflow.accept_articles_folder(job.job_id, str(folder))
+        run, = accepted.direction_runs
+        self.assertEqual(Path(run.final_path), root / "!READY/Озон/!РУЧНАЯ")
+        old = root / "!РУЧНАЯ/WB"
+        run.final_path = str(old)
+        self.repository.save_job(accepted)
+        loaded = self.repository.get_job(job.job_id)
+        self.assertEqual(self.workflow.tool_directory(loaded, loaded.direction_runs[0], run.stage), old)
+        ready = root / "!READY"
+        ready.mkdir(parents=True)
+        (ready / "Озон").symlink_to(self.root, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            rule.validate(root)
+
+    def test_rule_editor_automatic_layout_filters_and_paths(self):
         dialog = DirectionDialog(self.rules[1], self.settings.working_root,
                                  (("Пакеты", "Кружки", "Одежда"),
                                   {"OZON": ("Первый", "Второй", "Третий"), "WB": ("Магазин ВБ",)}, ("WB", "OZON")))
         dialog.show()
-        self.assertTrue(dialog.manual_inbox.isVisible())
-        dialog.layout_mode.setCurrentIndex(dialog.layout_mode.findData("mug"))
-        self.assertFalse(dialog.manual_inbox.isVisible())
+        self.assertFalse(hasattr(dialog, "manual_inbox"))
+        self.assertEqual(set(dialog.stage_picker.add_buttons), {"resize", "print", "mug"})
+        dialog.stage_picker.add_buttons["mug"].click()
+        self.assertFalse(dialog.stage_picker.add_buttons["print"].isVisible())
         dialog.category.set_category_checked("Кружки")
         dialog.shop.set_category_checked("Первый")
         dialog.shop.set_category_checked("Второй")
@@ -319,7 +419,7 @@ class DirectionsTests(unittest.TestCase):
         page.add_paths([str(folder)])
         self.assertEqual(page.base_name.text(), "23.10 custom")
 
-    def test_unsupported_print_stays_in_articles_until_corrected(self):
+    def test_pdf_is_supported_by_resizer_but_requires_compatible_layout(self):
         job, folder = self.make_job("Кружки")
         position = job.articles_state["positions"][0]
         print_path = Path(position["copied_file"])
@@ -327,9 +427,12 @@ class DirectionsTests(unittest.TestCase):
         print_path.rename(unsupported)
         position["copied_file"] = str(unsupported)
         self.repository.save_job(job)
-        with self.assertRaisesRegex(ValueError, "RexResizer не поддерживает"):
+        with self.assertRaisesRegex(ValueError, "не поддерживает"):
             self.workflow.accept_articles_folder(job.job_id, str(folder))
         self.assertEqual(self.repository.get_job(job.job_id).stage, WorkflowStage.ARTICLES_REVIEW)
+        self.workflow.settings = replace(self.settings, directions=(Direction("resize", "Печать", resize=True),))
+        accepted = self.workflow.accept_articles_folder(job.job_id, str(folder))
+        self.assertEqual(accepted.direction_runs[0].stage, WorkflowStage.RESIZER_REVIEW)
 
     def test_resizer_uses_store_parameters_after_copy_and_repository_reload(self):
         self.enterContext(patch.object(config_manager, "CONFIG_PATH", self.root / "resizer.json"))
@@ -453,7 +556,7 @@ class DirectionsTests(unittest.TestCase):
 
     def test_optional_resize_only_changes_one_unprocessed_branch(self):
         job, folder = self.make_job("Кружки", "Одежда", "Пакеты")
-        mugs, manual, direct = self.workflow.accept_articles_folder(job.job_id, str(folder)).direction_runs
+        mugs, manual, direct = self.legacy_manual_job(job, folder).direction_runs
         with self.assertRaises(ValueError):
             self.workflow.set_optional_resize(job.job_id, mugs.key, False)
         self.workflow.set_optional_resize(job.job_id, manual.key, True)
@@ -464,6 +567,64 @@ class DirectionsTests(unittest.TestCase):
         self.workflow.confirm_manual(job.job_id, manual.key, WorkflowStage.MANUAL_SEND)
         with self.assertRaises(ValueError):
             self.workflow.set_optional_resize(job.job_id, manual.key, True)
+
+    def test_hover_on_layout_lists_and_canvases_uses_photos_then_prints(self):
+        rules = (Direction("mugs", "Кружки", category="Кружки", layout="mug"),
+                 Direction("prints", "Принты", category="Принты", layout="print"))
+        self.workflow.settings = replace(self.settings, directions=rules)
+        job, folder = self.make_job("Кружки", "Принты")
+        for i, position in enumerate(job.articles_state["positions"]):
+            position["photo_url"] = f"https://example.invalid/{i}"
+        self.repository.save_job(job)
+        accepted = self.workflow.accept_articles_folder(job.job_id, str(folder))
+        window = MainWindow(self.repository, self.workflow.settings)
+        self.addCleanup(window.close)
+        window.show()
+        for i, run in enumerate(accepted.direction_runs):
+            with self.subTest(layout=run.key):
+                window._open_workflow_stage(run.stage.value, job.job_id, run.key)
+                page = window.pages.currentWidget()
+                self.wait_for(lambda: page.result and page.result.sheets)
+                hover = page.print_hover
+                photo = QPixmap(150, 300)
+                photo.fill(Qt.GlobalColor.blue)
+                listing = page.print_list
+                point = listing.visualItemRect(listing.item(0)).center()
+                QTest.mouseMove(page.group_list.viewport(), page.group_list.viewport().rect().center())
+                with patch.object(hover.photos, "get", return_value=photo) as get:
+                    QTest.mouseMove(listing.viewport(), point)
+                    QTest.qWait(80)
+                    self.assertFalse(hover.popup.isVisible())
+                    self.wait_for(hover.popup.isVisible)
+                    self.assertEqual(get.call_args.args[0][2], f"https://example.invalid/{i}")
+                    self.assertEqual(hover.image.pixmap().height(), 288)
+                    self.assertEqual(hover.image.accessibleName(), "Фото Trigu")
+                    self.assertFalse(listing.selectedItems())
+                    QTest.mouseClick(listing.viewport(), Qt.MouseButton.LeftButton, pos=point)
+                    self.assertFalse(hover.popup.isVisible())
+                    self.assertEqual(len(listing.selectedItems()), 1)
+                canvas = page.canvas
+                graphic = next(item for item in canvas.scene().items() if item.data(1))
+                center = canvas.mapFromScene(graphic.sceneBoundingRect().center())
+                with patch.object(hover.photos, "get", return_value=QPixmap()):
+                    QTest.mouseMove(canvas.viewport(), center)
+                    self.wait_for(lambda: hover.popup.isVisible() and not hover.image.pixmap().isNull())
+                    self.assertEqual(hover.image.accessibleName(), "Принт")
+                    self.assertIn("ART", hover.caption.text())
+                    self.assertIsNone(canvas.dragged)
+                    previous = hover.photo_key
+                    QTest.mouseMove(page.group_list.viewport(), page.group_list.viewport().rect().center())
+                    self.wait_for(lambda: not hover.popup.isVisible())
+                    hover.photos.ready.emit(previous, photo)
+                    self.assertFalse(hover.popup.isVisible())
+                page.current_group().photo_urls.clear()
+                with patch.object(hover.photos, "get") as get:
+                    QTest.mouseMove(listing.viewport(), point)
+                    self.wait_for(lambda: hover.popup.isVisible() and not hover.image.pixmap().isNull())
+                    self.assertEqual(hover.image.accessibleName(), "Принт")
+                    get.assert_not_called()
+                    window.sidebar.buttons[0].click()
+                    self.assertFalse(hover.popup.isVisible())
 
     def test_reviewed_routes_through_real_tools_and_manual_handoff(self):
         job, folder = self.make_job("Кружки", "Одежда", "Пакеты")
@@ -503,7 +664,7 @@ class DirectionsTests(unittest.TestCase):
         job.articles_state["positions"][0]["photo_url"] = url
         self.repository.save_job(job)
 
-        accepted = window.workflow.accept_articles_folder(job.job_id, str(folder))
+        accepted = self.legacy_manual_job(job, folder)
         self.assertEqual(accepted.stage, WorkflowStage.ROUTING)
         mugs, manual, bypass = accepted.direction_runs
         self.assertEqual(mugs.stage, WorkflowStage.RESIZER_REVIEW)
@@ -527,7 +688,7 @@ class DirectionsTests(unittest.TestCase):
         QTest.qWait(100)
         self.assertFalse(resizer._thumbnail.isVisible())
         self.wait_for(resizer._thumbnail.isVisible)
-        self.assertEqual(resizer._thumbnail.pixmap().height(), 144)
+        self.assertEqual(resizer._thumbnail.pixmap().height(), 288)
         resizer.eventFilter(preview, QEvent(QEvent.Type.Leave))
         resizer._hover_ready(key, image)
         self.assertFalse(resizer._thumbnail.isVisible())
@@ -545,6 +706,7 @@ class DirectionsTests(unittest.TestCase):
 
         window._open_workflow_stage(WorkflowStage.MUG_LAYOUT_REVIEW.value, job.job_id, mugs.key)
         mug_page = window.mug_layout_page
+        self.assertEqual(mug_page.current_group().photo_urls, {Path(mug_page.paths[0]).name: url})
         self.assertEqual(len(mug_page.paths), 1)
         self.assertEqual(mug_page.base_name.text(), "25.09 mugs approved")
         with Image.open(mug_page.paths[0]) as image:

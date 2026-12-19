@@ -63,12 +63,15 @@ from .data import (
     Supply,
     subtype_names,
 )
-from .articles.core.trigu_api import load_category_order
+from .articles.core.trigu_api import load_category_order, load_excluded_shops
 from .articles.core.logger import current_operation_id, elapsed_ms, log_event, operation, setup_logging, shutdown_logging
 from .articles.gui.dialogs.log_window import LogWindow
-from .articles.core.trigu_catalog import TriguCatalog
+from .articles.core.trigu_catalog import TriguCatalog, shop_pairs
 from .articles.gui.dialogs.load_supplies_dialog import LoadSuppliesDialog
 from .directions_settings import DirectionsSettings
+from .ready_results import ReadyResultsDialog
+from .final_comparison import FinalComparison, comparison_rows
+from .layout_hover import LayoutHover, layout_photo_urls
 from .directions import PRINT_EXTENSIONS, PRINT_LAYOUT_FOLDER, condition_values, print_layout_directory
 from .folder_names import suggested_name
 from .google_sheets import SheetsSettings
@@ -92,7 +95,7 @@ from .print_layout import PrintCanvas, PrintLayoutWorker, PrintPreferences, Prin
 from .mug_layout_settings import MugLayoutPreferences, MugLayoutPreferencesStore, MugLayoutPresetStore
 from .rexarticles_engine import DeliverySearchResult, RexArticlesSearchService, apply_manual_override
 from .rexarticles_settings import load_config as load_rex_config, load_overrides, load_stores, migrate_legacy_settings, rebuild_local_index, save_overrides, save_stores
-from .resizer.main_window import BLOCKING_EXTENSIONS, IMAGE_EXTENSIONS, ResizerPage
+from .resizer.main_window import IMAGE_EXTENSIONS, ResizerPage
 from .resizer.settings_window import ResizerSettingsWidget
 from .resizer.storage import prepare_data as prepare_resizer_data
 from .resizer.database import initialize_history as initialize_resizer_history
@@ -824,15 +827,11 @@ class RouteReviewPage(QWidget):
         destination_panel.setMinimumWidth(t.ROUTE_CENTER_MINIMUM)
         destination_layout = QVBoxLayout(destination_panel)
         destination_layout.setContentsMargins(t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET)
-        destination_header = QHBoxLayout()
-        destination_header.addWidget(label("Рассчитанные назначения", "sectionTitle"), 1)
         self.add_button = equip_icon(button("", "compactButton"), "add", "Добавить назначение", icon_only=True)
         self.add_button.clicked.connect(self.add_destination)
-        destination_header.addWidget(self.add_button)
-        destination_layout.addLayout(destination_header)
         self.destination_list = RouteDestinationBlocks()
         self.destination_list.edit_requested.connect(self.edit_destination)
-        destination_layout.addWidget(self.destination_list, 1)
+        self._setup_destinations(destination_layout)
         content.addWidget(destination_panel, 1)
 
         detail_panel = QFrame()
@@ -881,6 +880,13 @@ class RouteReviewPage(QWidget):
                                "Здесь появятся файлы после завершения обработки.")
         self.review_stack.addWidget(empty)
         self.rebuild_queue()
+
+    def _setup_destinations(self, layout):
+        header = QHBoxLayout()
+        header.addWidget(label("Рассчитанные назначения", "sectionTitle"), 1)
+        header.addWidget(self.add_button)
+        layout.addLayout(header)
+        layout.addWidget(self.destination_list, 1)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1088,6 +1094,12 @@ class SuppliesPage(RouteReviewPage):
         items = self._workflow_items() if workflow else DEMO_DELIVERIES
         super().__init__("Маршруты поставок", "Поставки", items, parent)
         if workflow:
+            header = QHBoxLayout()
+            header.addWidget(self.layout().takeAt(0).widget(), 1)
+            self.results_button = equip_icon(button("Готовые файлы"), "folder", "Готовые файлы")
+            self.results_button.clicked.connect(self._show_ready_results)
+            header.addWidget(self.results_button)
+            self.layout().insertLayout(0, header)
             self.load_button = button("Загрузить", "secondaryButton")
             self.load_button.clicked.connect(self.load_requested)
             self.footer_layout.insertWidget(1, self.load_button)
@@ -1103,6 +1115,13 @@ class SuppliesPage(RouteReviewPage):
             self._update_batch_state()
         if self.ingestion:
             self.ingestion.result_ready.connect(self._parser_result)
+
+    def _show_ready_results(self):
+        dialog = ReadyResultsDialog(self.workflow, self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def _delivery_from_job(self, job: WorkflowJob) -> DeliveryPdf:
         destinations = []
@@ -1181,7 +1200,7 @@ class SuppliesPage(RouteReviewPage):
         runs = self.workflow.direction_preview(job)
         editable = job.stage in {WorkflowStage.PDF_REVIEW, WorkflowStage.ARTICLES_REVIEW}
         folder_name = self.workflow.destination_folder_name(job)
-        if not editable and len(runs) == 1 and runs[0].final_path:
+        if not editable and len(runs) == 1 and runs[0].final_path and not runs[0].loose_files:
             folder_name = Path(runs[0].final_path).name
         field = QLineEdit(folder_name)
         field.setObjectName("destinationFolderName")
@@ -1217,7 +1236,7 @@ class SuppliesPage(RouteReviewPage):
                 (
                     ("Передача в ручную раскладку", run.manual_inbox),
                     ("Готовая ручная раскладка", run.manual_outbox),
-                    ("Финальная папка", run.final_path),
+                    ("Отдельные файлы" if run.loose_files else "Финальная папка", run.final_path),
                 ),
                 action=partial(self.open_stage.emit, run.stage.value, job.job_id, run.key)
                 if job.stage == WorkflowStage.ROUTING and len(runs) > 1 and run.stage != WorkflowStage.COMPLETED
@@ -1512,6 +1531,15 @@ class FinalProcessingPage(RouteReviewPage):
             self.footer_layout.insertWidget(2, self.reload_results)
             self._update_batch_state()
 
+    def _setup_destinations(self, layout):
+        self.destination_tabs = QTabWidget()
+        self.comparison = FinalComparison()
+        self.destination_tabs.addTab(self.destination_list, "Рассчитанные назначения")
+        self.destination_tabs.addTab(self.comparison, "Проверка")
+        self.destination_tabs.setCornerWidget(self.add_button)
+        self.destination_tabs.currentChanged.connect(self._update_batch_state)
+        layout.addWidget(self.destination_tabs, 1)
+
     def _workflow_items(self) -> list:
         if not self.workflow:
             return []
@@ -1576,6 +1604,8 @@ class FinalProcessingPage(RouteReviewPage):
             if previous and (item.workflow_id, item.source_node) == (previous.workflow_id, previous.source_node)
         ), None)
         self.rebuild_queue(selected)
+        if not self.items:
+            self.comparison.set_rows(None, [])
 
     def select_direction(self, job_id, key):
         for index, item in enumerate(self.items):
@@ -1597,10 +1627,15 @@ class FinalProcessingPage(RouteReviewPage):
     def _render_destinations(self) -> None:
         super()._render_destinations()
         current = self._current_review()
-        if not current or not current.stage:
+        if not current or not self.workflow:
             return
         job = self.workflow.repository.get_job(current.workflow_id)
-        run = next(item for item in job.direction_runs if item.key == current.source_node)
+        run = next((item for item in job.direction_runs if item.key == current.source_node), None) if job else None
+        self.comparison.set_rows(
+            (current.workflow_id, current.source_node), comparison_rows(job, run) if job else [],
+        )
+        if not run:
+            return
         destination = run.manual_inbox if run.stage == WorkflowStage.MANUAL_SEND else run.final_path
         paths = [
             ("Назначение", destination),
@@ -1623,12 +1658,12 @@ class FinalProcessingPage(RouteReviewPage):
         return [item for item in self.items if not item.stage]
 
     def _update_batch_state(self) -> None:
+        current = self._current_review()
+        routed = bool(current and current.stage)
+        self.add_button.setVisible(bool(current) and not routed and self.destination_tabs.currentIndex() == 0)
         if not self.workflow or not hasattr(self, "reload_results"):
             super()._update_batch_state()
             return
-        current = self._current_review()
-        routed = bool(current and current.stage)
-        self.add_button.setVisible(bool(current) and not routed)
         self.manual_note.setVisible(bool(current) and not routed)
         self.open_folder.setVisible(bool(current))
         self.open_folder.setEnabled(bool(current and Path(current.source_path).is_dir()))
@@ -1739,6 +1774,7 @@ class MugLayoutGroup:
     source_node: str = ""
     export_path: str = ""
     unsupported_paths: tuple[str, ...] = ()
+    photo_urls: dict[str, str] = field(default_factory=dict)
 
     @property
     def print_count(self):
@@ -2241,6 +2277,7 @@ class MugLayoutPage(QWidget):
         preview_header.addWidget(self.next_button)
         preview_layout.addLayout(preview_header)
         self.canvas = self.CANVAS()
+        self.print_hover = LayoutHover(self)
         if self.EDITABLE:
             self.canvas.remove_requested.connect(self.remove_path_from_current_group)
             self.canvas.solo_requested.connect(self.move_path_to_separate_sheet)
@@ -2314,6 +2351,7 @@ class MugLayoutPage(QWidget):
                 source_node=run.key,
                 export_path=export_path,
                 unsupported_paths=unsupported,
+                photo_urls=layout_photo_urls(job, run),
             )
             self.groups.append(group)
             self._add_files_to_group(group, supported)
@@ -2527,6 +2565,8 @@ class MugLayoutPage(QWidget):
 
     def _group_selected(self, current, _previous) -> None:
         group = self._group(current.data(Qt.ItemDataRole.UserRole)) if current else None
+        self.print_hover.dismiss()
+        self.print_hover.photos.retain_routes({(group.workflow_id, group.source_node)} if group else set())
         self.remove_group_button.setEnabled(group is not None and not group.workflow_id)
         self.print_list.clear()
         self.base_name.blockSignals(True)
@@ -3333,6 +3373,8 @@ class SettingsPage(QWidget):
         self.workspace_settings = workspace_settings or load_workspace_settings()
         self.workflow = workflow
         self.trigu_catalog = ()
+        self._catalog = None
+        self._catalog_key = None
         root = QVBoxLayout(self)
         root.setContentsMargins(t.PAGE_INSET, t.SECTION_GAP, t.PAGE_INSET, t.PAGE_INSET)
         root.setSpacing(t.ITEM_GAP)
@@ -3362,6 +3404,21 @@ class SettingsPage(QWidget):
     def _refresh_api(self, index):
         if self.tabs.widget(index) is self.api_settings:
             self.articles_settings.refresh_api_settings()
+        elif self.tabs.widget(index) is self.directions_settings and self._catalog and self._catalog.key is not None:
+            self._catalog.ensure_loaded()
+            self._sync_route_catalog()
+
+    def bind_trigu_catalog(self, catalog):
+        self._catalog = catalog
+        catalog.changed.connect(self._sync_route_catalog)
+        self.directions_settings.table.refresh_requested.connect(catalog.refresh)
+        if catalog.key is not None:
+            self._sync_route_catalog()
+
+    def _sync_route_catalog(self):
+        catalog = self._catalog
+        self.directions_settings.table.refresh.setEnabled(catalog.worker is None)
+        self.set_trigu_catalog(catalog.rows or ())
 
     def _direction_choices(self):
         categories = set(load_category_order())
@@ -3379,6 +3436,8 @@ class SettingsPage(QWidget):
         for supply in self.trigu_catalog:
             remember_shop(supply.shop, supply.marketplace)
             categories.update(supply.categories)
+        for market, shop in self.directions_settings.table.catalog.values():
+            remember_shop(shop, market)
         if self.workflow:
             for job in self.workflow.repository.jobs():
                 remember_shop(
@@ -3408,6 +3467,17 @@ class SettingsPage(QWidget):
 
     def set_trigu_catalog(self, supplies):
         self.trigu_catalog = supplies
+        active = shop_pairs(supplies)
+        categories = set(load_category_order())
+        for supply in supplies:
+            categories.update(supply.categories)
+        catalog = self._catalog
+        key = catalog.key if catalog else None
+        self.directions_settings.table.set_catalog(
+            active | (catalog.shops if catalog else set()), active, categories, load_excluded_shops(),
+            reset=key != self._catalog_key, message=catalog.message if catalog else "",
+        )
+        self._catalog_key = key
 
     def _save_directions(self, directions):
         self._save_settings(replace(self.workspace_settings, directions=directions))
@@ -3560,9 +3630,10 @@ class Sidebar(QFrame):
         ("history", "История"),
         ("settings", "Настройки"),
         ("print-layout", "Раскладка принтов"),
+        ("final-processing", "Финальная обработка"),
     )
     # Keep existing page IDs and keyboard shortcuts, group both layout tools together.
-    DISPLAY_ORDER = (0, 1, 2, 3, 4, 7, 5, 6)
+    DISPLAY_ORDER = (0, 1, 2, 8, 3, 4, 7, 5, 6)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -3667,10 +3738,10 @@ class MainWindow(QMainWindow):
             self.mug_layout_page.exporting_direction(key) or self.print_layout_page.exporting_direction(key)
         )
         self.settings_page = self.pages.widget(6)
+        self.settings_page.bind_trigu_catalog(TriguCatalog.for_window(self))
         self.order_counts_page.sheets_settings_changed.connect(self.settings_page.save_sheets_settings)
         self.articles_page.busy_changed.connect(lambda busy: self.settings_page.articles_settings.setEnabled(not busy))
         self.articles_page.pdf_import_requested.connect(self.open_pdf_import)
-        self.articles_page.trigu_catalog_changed.connect(self.settings_page.set_trigu_catalog)
         self.articles_page.trigu_catalog_changed.connect(self.order_counts_page.remember_catalog)
         self.pages.widget(0).open_stage.connect(self._open_workflow_stage)
         self.pages.widget(0).load_requested.connect(self._load_supplies_from_routes)
@@ -3718,8 +3789,7 @@ class MainWindow(QMainWindow):
 
     def _open_workflow_stage(self, stage: str, job_id: str, key: str) -> None:
         if stage in {WorkflowStage.MANUAL_SEND.value, WorkflowStage.MANUAL_WAIT.value, WorkflowStage.FINAL_REVIEW.value}:
-            self.sidebar.buttons[0].setChecked(True)
-            self.pages.setCurrentWidget(self.final_processing_page)
+            self.sidebar.buttons[8].click()
             self.final_processing_page.select_direction(job_id, key)
             return
         index = {
@@ -3746,11 +3816,7 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def _navigate(self, index: int) -> None:
-        previous = (
-            ROUTE_STAGE_LABELS[WorkflowStage.FINAL_REVIEW]
-            if self.pages.currentWidget() is self.final_processing_page
-            else Sidebar.NAVIGATION[self.pages.currentIndex()][1]
-        )
+        previous = Sidebar.NAVIGATION[self.pages.currentIndex()][1]
         with operation("UI", "Навигация", page=Sidebar.NAVIGATION[index][1], previous=previous):
             self.pages.setCurrentIndex(index)
 
@@ -3769,7 +3835,7 @@ class MainWindow(QMainWindow):
         if event.mimeData().hasUrls():
             paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
             if self.pages.currentIndex() == 2:
-                valid = any(Path(path).is_dir() or Path(path).suffix.casefold() in IMAGE_EXTENSIONS | BLOCKING_EXTENSIONS for path in paths)
+                valid = any(Path(path).is_dir() or Path(path).suffix.casefold() in IMAGE_EXTENSIONS for path in paths)
             elif isinstance(self.pages.currentWidget(), MugLayoutPage):
                 extensions = self.pages.currentWidget().EXTENSIONS
                 valid = any(Path(path).is_dir() or Path(path).suffix.casefold() in extensions for path in paths)
@@ -3816,7 +3882,6 @@ class MainWindow(QMainWindow):
             return
         if not hasattr(self, "_routes_import"):
             self._routes_import = LoadSuppliesDialog(self.pages.widget(0))
-            self._routes_import.supplies_loaded.connect(self._update_routes_catalog)
         dialog = self._routes_import
         with operation("UI", "Выбор поставок") as decision:
             accepted = dialog.exec() == QDialog.DialogCode.Accepted
@@ -3827,10 +3892,6 @@ class MainWindow(QMainWindow):
             if dialog.local_files:
                 self.articles_page.add_pdf_paths(dialog.local_files)
             dialog.clear_imported_selection()
-        self._update_routes_catalog()
-
-    def _update_routes_catalog(self):
-        self.settings_page.set_trigu_catalog(self._routes_import.available_supplies)
 
     def _refresh_after_removal(self):
         self.articles_page.refresh_workflow_jobs()
@@ -3868,8 +3929,7 @@ def run(*, smoke_test: bool = False) -> int:
             last_tick = perf_counter()
             if delay >= 500:
                 log_event("UI", "Задержка событий Qt", level="WARNING", delay_ms=round(delay, 1),
-                          page="Финальная обработка" if window.pages.currentWidget() is window.final_processing_page
-                          else Sidebar.NAVIGATION[window.pages.currentIndex()][1])
+                          page=Sidebar.NAVIGATION[window.pages.currentIndex()][1])
 
         monitor = QTimer(window)
         monitor.setInterval(1000)

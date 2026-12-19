@@ -4,17 +4,21 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-LAYOUT_OPTIONS = {
-    "none": "Без раскладки",
-    "mug": "Автораскладка кружек",
+PROCESSING_STAGES = {
+    "resize": "Resizer",
     "print": "Раскладка принтов",
-    "manual": "Ручная раскладка",
-    "manual_local": "Ручная раскладка в папке поставки",
+    "mug": "Автораскладка кружек",
 }
 READY_FOLDER = "!READY"
 PRINT_LAYOUT_FOLDER = "!РУЧНАЯ"
 PRINT_EXTENSIONS = (".png", ".tif", ".tiff", ".pdf", ".jpg", ".jpeg", ".webp", ".bmp")
 MANUAL_LOCAL_FOLDER = "!НАДО РАССТАВИТЬ ВРУЧНУЮ"
+ShopPair = tuple[str, str]  # Trigu marketplace and shop, always matched together.
+
+
+def shop_identity(pair: ShopPair) -> ShopPair:
+    market, name = pair
+    return market.strip().upper(), name.strip().casefold()
 
 
 def condition_values(value: str | tuple[str, ...] | list[str]) -> tuple[str, ...]:
@@ -66,6 +70,27 @@ def final_directory(root: Path, relative: str) -> Path:
     return destination
 
 
+def sheet_relative_path(value: str) -> str:
+    """A user may paste the full path shown in the route preview."""
+    path = Path(ready_relative_path(value))
+    if path.name.casefold() == PRINT_LAYOUT_FOLDER.casefold():
+        path = path.parent
+    return (path / PRINT_LAYOUT_FOLDER).as_posix()
+
+
+def sheet_directory(root: Path, relative: str) -> Path:
+    path = Path(sheet_relative_path(relative))
+    if path.parent == Path("."):
+        raise ValueError(f"Укажите папку внутри {READY_FOLDER} для подпапки {PRINT_LAYOUT_FOLDER}.")
+    parent = final_directory(root, str(path.parent))
+    target = parent / PRINT_LAYOUT_FOLDER
+    if target != root.resolve() / READY_FOLDER / path or target.is_symlink() or (
+        target.exists() and not target.is_dir()
+    ):
+        raise ValueError(f"Папка раскладки принтов недоступна: {target}")
+    return target
+
+
 @dataclass(frozen=True)
 class ShopDestination:
     shops: tuple[str, ...]
@@ -89,28 +114,46 @@ class Direction:
     resize: bool = False
     layout: str = "none"
     final_folder: str = "Готовые"
-    manual_inbox: str = ""
-    manual_outbox: str = ""
     except_categories: tuple[str, ...] = ()
     shop_destinations: tuple[ShopDestination, ...] = ()
     default_shops: tuple[str, ...] = ()
     default_marketplaces: tuple[str, ...] = ()
+    loose_files: bool = False
+    print_to_ready: bool = False
+    shop_pairs: tuple[ShopPair, ...] = ()
+
+    @property
+    def processing_stages(self) -> tuple[str, ...]:
+        # Keep the on-disk flags compatible. Both the editor and planner use this order.
+        resize = ("resize",) if self.resize else ()
+        return resize if self.layout == "none" else (*resize, self.layout)
+
+    @property
+    def direct_sheets(self) -> bool:
+        return self.layout == "print" and not self.print_to_ready
 
     def __post_init__(self):
+        if not isinstance(self.shop_pairs, (tuple, list)) or any(
+            not isinstance(pair, (list, tuple)) or len(pair) != 2
+            or not all(isinstance(part, str) and part.strip() for part in pair)
+            for pair in self.shop_pairs
+        ):
+            raise TypeError("Недопустимый список магазинов")
+        object.__setattr__(self, "shop_pairs", tuple(tuple(pair) for pair in self.shop_pairs))
         for field in ("category", "shop", "marketplace", "except_categories", "default_shops", "default_marketplaces"):
             value = getattr(self, field)
             if isinstance(value, list):
                 object.__setattr__(self, field, tuple(value))
 
     def matches(self, category: str, shop: str, marketplace: str) -> bool:
+        if self.shop_pairs and shop_identity((marketplace, shop)) not in map(shop_identity, self.shop_pairs):
+            return False
         return self.enabled and not _includes(self.except_categories, category) and all(
             not condition_values(expected) or _includes(expected, actual)
             for expected, actual in ((self.category, category), (self.shop, shop), (self.marketplace, marketplace))
         ) and self.final_folder_for(shop, marketplace) is not None
 
     def final_folder_for(self, shop: str, marketplace: str = "") -> str | None:
-        if self.layout in {"manual_local", "print"}:
-            return self.final_folder
         default = self.final_folder if (
             (not self.default_shops or _includes(self.default_shops, shop))
             and (not self.default_marketplaces or _includes(self.default_marketplaces, marketplace))
@@ -123,21 +166,17 @@ class Direction:
         )
 
     def validate(self, root: Path) -> None:
-        if not self.name.strip() or self.layout not in LAYOUT_OPTIONS:
+        if not self.name.strip() or self.layout not in {"none", "print", "mug"}:
             raise ValueError("Укажите название и тип раскладки")
         if Path(self.key).name != self.key or self.key in {"", ".", ".."}:
             raise ValueError("Недопустимый идентификатор направления")
-        if self.layout == "manual_local":
-            return
-        if self.layout == "print":
-            print_layout_directory(root)
-            return
-        final_paths = {final_directory(root, self.final_folder)}
+        directory = sheet_directory if self.direct_sheets else final_directory
+        directory(root, self.final_folder)
         assigned = {}
         direction_platforms = {value.strip().casefold() for value in condition_values(self.marketplace)}
         for branch in self.shop_destinations:
             shops = {shop.strip().casefold() for shop in branch.shops if shop.strip()}
-            if not shops:
+            if not shops and self.enabled:
                 raise ValueError("Выберите магазины для каждой ветки")
             platforms = {value.strip().casefold() for value in branch.marketplaces} or direction_platforms
             if direction_platforms and not platforms <= direction_platforms:
@@ -149,12 +188,7 @@ class Direction:
                 prior.append(platforms)
             if condition_values(self.shop) and any(not _includes(self.shop, shop) for shop in shops):
                 raise ValueError("Магазины ветки должны входить в список магазинов направления")
-            final_paths.add(final_directory(root, branch.final_folder))
-        if self.layout == "manual":
-            inbox = working_directory(root, self.manual_inbox)
-            outbox = working_directory(root, self.manual_outbox)
-            if inbox == outbox or {inbox, outbox} & final_paths:
-                raise ValueError("Для передачи, приёма и финальной отправки выберите разные папки")
+            directory(root, branch.final_folder)
 
 
 def _includes(values, actual: str) -> bool:

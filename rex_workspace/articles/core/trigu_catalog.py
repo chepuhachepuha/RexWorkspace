@@ -12,12 +12,34 @@ from PySide6.QtWidgets import QApplication
 from .json_storage import atomic_write_json
 from .logger import log_event, operation
 from .paths import get_data_path
-from .trigu_api import TriguClient, TriguSupply, load_api_key, remember_supply_shops
+from .trigu_api import TriguClient, TriguSupply, load_api_key, load_excluded_shops, remember_supply_shops
+from .trigu_statistics import historical_shop_pairs
 
 
 def _cache_path(key):
     digest = hashlib.sha256(key.encode()).hexdigest()
     return Path(get_data_path(f"trigu_supplies_{digest}.json"))
+
+
+def _shops_path(key):
+    digest = hashlib.sha256(key.encode()).hexdigest()
+    return Path(get_data_path(f"trigu_shops_{digest}.json"))
+
+
+def shop_pairs(rows):
+    return {(s.marketplace.strip().upper(), s.shop.strip()) for s in rows
+            if s.marketplace.strip() and s.shop.strip()}
+
+
+def _read_shops(key):
+    if not key:
+        return set()
+    try:
+        rows = json.loads(_shops_path(key).read_text(encoding="utf-8"))
+        return {(pair[0], pair[1]) for pair in rows if isinstance(pair, list) and len(pair) == 2
+                and all(isinstance(v, str) and v.strip() for v in pair)}
+    except (OSError, ValueError, TypeError):
+        return set()
 
 
 def _read_cache(key):
@@ -77,6 +99,7 @@ def _category_pages(rows, previous):
 
 class _Signals(QObject):
     result = Signal(object, bool)
+    history = Signal(object)
     failed = Signal(str)
 
 
@@ -92,6 +115,15 @@ class _Refresh(QRunnable):
     @Slot()
     def run(self):
         try:
+            # The old statistics have no account identifier. Import once only
+            # when the cached catalog identifies a single matching account.
+            if self.previous and not _shops_path(self.key).exists():
+                cache = _cache_path(self.key)
+                if list(cache.parent.glob("trigu_supplies_*.json")) == [cache]:
+                    known = shop_pairs(self.previous)
+                    historic = historical_shop_pairs({shop for _, shop in known} | load_excluded_shops())
+                    if historic & known:
+                        self.signals.history.emit(historic)
             client = TriguClient(self.key)
             with operation("TRIGU", "Загрузка списка поставок") as info:
                 rows = client.list_active_supplies(cancelled=self.cancelled.is_set)
@@ -132,6 +164,7 @@ class TriguCatalog(QObject):
         super().__init__(owner)
         self.key = None
         self.rows = None
+        self.shops = set()
         self.worker = None
         self.message = ""
         QApplication.instance().aboutToQuit.connect(self.stop)
@@ -148,6 +181,7 @@ class TriguCatalog(QObject):
         self.stop()
         self.key = key
         self.rows = _read_cache(key)
+        self.shops = _read_shops(key) | shop_pairs(self.rows or ())
         self.refresh()
 
     def refresh(self):
@@ -161,10 +195,26 @@ class TriguCatalog(QObject):
         else:
             self.message = "Обновляем список…" if self.rows is not None else "Загружаем поставки…"
             self.worker = _Refresh(self.key, self.rows or [])
+            self.worker.signals.history.connect(self._history)
             self.worker.signals.result.connect(self._received)
             self.worker.signals.failed.connect(self._failed)
             QThreadPool.globalInstance().start(self.worker)
         self.changed.emit()
+
+    def _remember_shops(self, pairs):
+        if pairs <= self.shops and _shops_path(self.key).exists():
+            return
+        self.shops.update(pairs)
+        try:
+            atomic_write_json(str(_shops_path(self.key)), sorted(self.shops))
+        except OSError as error:
+            log_event("TRIGU", "Ошибка сохранения магазинов", level="WARNING", error_type=type(error).__name__)
+
+    @Slot(object)
+    def _history(self, pairs):
+        if self.worker and self.sender() == self.worker.signals and self.key == load_api_key():
+            self._remember_shops(pairs)
+            self.changed.emit()
 
     @Slot(object, bool)
     def _received(self, rows, done):
@@ -174,6 +224,8 @@ class TriguCatalog(QObject):
             self.ensure_loaded()
             return
         first = not self.worker.list_received
+        if first:
+            self._remember_shops(shop_pairs(rows))
         self.worker.list_received = True
         self.rows = rows
         self.message = "" if done else "Обновляем категории…"

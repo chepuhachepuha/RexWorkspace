@@ -9,7 +9,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from PySide6.QtCore import QEvent, Qt, QThread, Signal, QFileSystemWatcher, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QImage, QPixmap
 from PIL import Image
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QFileDialog, QHeaderView, QHBoxLayout, QLabel,
@@ -22,7 +22,7 @@ from . import config_manager
 from . import database
 from . import image_core
 from .image_core import IMAGE_EXTENSIONS
-from .mockup_preview import MockupImages, mockup_label, show_mockup
+from .mockup_preview import MockupImages, articles_photo_keys, mockup_label, show_mockup, show_thumbnail
 from .special_sizes import (
     AXES, AXIS_LABELS, SPECIAL_TYPE, Anchor, calculate_sizes, closest_references,
     positive_number, reference_tables, size_key,
@@ -33,7 +33,6 @@ from ..articles.core.logger import current_operation_id, elapsed_ms, log_event, 
 from ..theme import ActionBar, CellComboBox, ElidedComboBox, EmptyState, StatusCell, StatusListItem, equip_icon, inset, set_ui
 from ..workflow import WorkflowStage
 
-BLOCKING_EXTENSIONS = {'.pdf', '.tif', '.tiff'}
 OUTPUT_FOLDER_NAME = '!Измененные размеры'
 LEGACY_OUTPUT_FOLDER_NAME = 'Измененные размеры'
 
@@ -83,8 +82,17 @@ class ImagePreviewDialog(QDialog):
         available = self.screen().availableGeometry()
         compact = available.width() < self.MAX_WIDTH
 
-        image_size, dpi = self._image_metadata(image_path)
-        pixmap = QPixmap(image_path)
+        page_count = 1
+        if Path(image_path).suffix.lower() in image_core.DOCUMENT_EXTENSIONS:
+            from .print_formats import document_preview
+            try:
+                image_size, dpi, w, h, pixels, page_count = document_preview(image_path, 2 * t.RESIZER_PREVIEW_WIDTH)
+                pixmap = QPixmap.fromImage(QImage(pixels, w, h, w * 4, QImage.Format.Format_RGBA8888_Premultiplied))
+            except (ValueError, RuntimeError, OSError, IndexError):
+                image_size, dpi, pixmap = None, "не указано", QPixmap()
+        else:
+            image_size, dpi = self._image_metadata(image_path)
+            pixmap = QPixmap(image_path)
         image_width = image_height = t.RESIZER_PREVIEW_WIDTH
 
         layout = QVBoxLayout(self) if compact else QHBoxLayout(self)
@@ -122,7 +130,10 @@ class ImagePreviewDialog(QDialog):
         name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         info_layout.addWidget(name_label)
         dimensions = f"{image_size[0]} × {image_size[1]} px" if image_size else "не удалось определить"
-        info_layout.addWidget(QLabel(f"Исходный размер: {dimensions}"))
+        dimension_label = "Рендер PDF" if Path(image_path).suffix.lower() == ".pdf" else "Исходный размер"
+        info_layout.addWidget(QLabel(f"{dimension_label}: {dimensions}"))
+        if page_count > 1:
+            info_layout.addWidget(QLabel(f"Предпросмотр страницы 1 из {page_count}"))
         if image_size:
             width_cm = image_size[0] / 300 * 2.54
             height_cm = image_size[1] / 300 * 2.54
@@ -167,7 +178,7 @@ class ImagePreviewDialog(QDialog):
             info_height = info_layout.totalHeightForWidth(width - 2 * t.DIALOG_INSET)
             extra += t.PANEL_INSET + max(info_height, info_panel.sizeHint().height())
         target = min(round((image_height + extra) * t.RESIZER_PREVIEW_HEIGHT_SCALE), available.height())
-        image_height = max(t.RESIZER_MOCKUP_THUMBNAIL, target - extra)
+        image_height = max(t.RESIZER_PREVIEW_MIN_HEIGHT, target - extra)
         self.mockup_label.setFixedHeight(image_height)
         image_label.setFixedHeight(image_height)
         if narrow:
@@ -350,7 +361,7 @@ class ResizerPage(QWidget):
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
         self._hover_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._hover_timer.setInterval(300)
+        self._hover_timer.setInterval(t.HOVER_DELAY_MS)
         self._hover_timer.timeout.connect(self._show_mockup_thumbnail)
         self._thumbnail = mockup_label(t.RESIZER_MOCKUP_THUMBNAIL, self, popup=True)
         self._build_ui()
@@ -738,22 +749,14 @@ class ResizerPage(QWidget):
 
     def add_paths(self, paths) -> bool:
         with operation("RESIZER", "Импорт папок и файлов") as diagnostic:
-            folders, files, blocked = [], [], []
+            folders, files = [], []
             for path in paths:
                 if os.path.isdir(path): folders.append(path)
                 elif self._is_image(path): files.append(path)
-                elif os.path.isfile(path) and Path(path).suffix.lower() in BLOCKING_EXTENSIONS:
-                    blocked.append(Path(path).name)
             self._add_folders(folders)
             self._add_single_files(files)
-            diagnostic.update(folders=len(folders), files=len(files), unsupported=len(blocked),
-                              status="partial" if blocked else "ok")
-            if blocked:
-                QMessageBox.warning(
-                    self, 'Формат не поддерживается',
-                    'PDF и TIFF нельзя изменять в RexResizer: ' + ', '.join(blocked),
-                )
-            return bool(folders or files or blocked)
+            diagnostic.update(folders=len(folders), files=len(files), status="ok")
+            return bool(folders or files)
 
     @staticmethod
     def _is_image(path):
@@ -764,7 +767,7 @@ class ResizerPage(QWidget):
         parts = []
         try:
             for item in sorted(Path(folder).iterdir(), key=lambda value: value.name.casefold()):
-                if item.is_file() and item.suffix.lower() in IMAGE_EXTENSIONS | BLOCKING_EXTENSIONS:
+                if item.is_file() and item.suffix.lower() in IMAGE_EXTENSIONS:
                     stat = item.stat()
                     parts.append(f"{item.name.casefold()}|{stat.st_size}|{stat.st_mtime_ns}")
         except OSError:
@@ -1052,36 +1055,20 @@ class ResizerPage(QWidget):
             try:
                 items = sorted(Path(folder).iterdir(), key=lambda item: [int(part) if part.isdigit() else part.casefold() for part in re.split(r'(\d+)', item.name)])
                 paths = [str(item) for item in items if self._is_image(item)]
-                unsupported_paths = [
-                    str(item) for item in items
-                    if item.is_file() and item.suffix.lower() in BLOCKING_EXTENSIONS
-                ]
             except OSError:
                 paths = []
-                unsupported_paths = []
-            if paths or unsupported_paths:
+            if paths:
                 folder_name = Path(folder).name
                 personalization = config_manager.get_personalization()
                 store_tag = self._folder_store_tag(folder_name) if personalization['read_store_from_folder'] else None
                 mapped_store = config_manager.get_folder_store_alias(store_tag) if store_tag else None
                 if mapped_store not in self.stores:
                     mapped_store = None
-                image_data = {
-                    path: self._make_data(path, mapped_store or '', config=config)
-                    for path in paths
-                }
-                unsupported_data = {
-                    path: self._make_unsupported_data(path) for path in unsupported_paths
-                }
-                files = [
-                    image_data.get(str(item)) or unsupported_data.get(str(item))
-                    for item in items
-                    if str(item) in image_data or str(item) in unsupported_data
-                ]
+                files = [self._make_data(path, mapped_store or "", config=config) for path in paths]
                 group = {
                     'path': folder, 'name': folder_name, 'files': files,
                     'store_tag': store_tag, 'mapped_store': mapped_store,
-                    'blocked_files': [Path(path).name for path in unsupported_paths], 'excluded': False,
+                    'blocked_files': [], 'excluded': False,
                     'processed': folder in processed_paths, 'automatic': automatic,
                     'force_reprocess': False,
                     'fingerprint': self._folder_fingerprint(folder),
@@ -1161,7 +1148,7 @@ class ResizerPage(QWidget):
                     status = run.error
                 prefix = '✓ ' if ready else '⚠ ' if group.get('blocked_files') else ''
             elif group.get('blocked_files'):
-                status, prefix = 'Содержит PDF/TIFF — они будут пропущены', '⚠ '
+                status, prefix = 'Содержит неподдерживаемые файлы — они будут пропущены', '⚠ '
             elif group.get('processed'):
                 status, prefix = 'Обработана ранее — включите, чтобы обработать повторно', '✓ '
             elif group.get('excluded'):
@@ -1229,7 +1216,7 @@ class ResizerPage(QWidget):
         if group.get('direction'):
             self.warning_banner.setText(f"RexResizer не поддерживает файлы направления: {names}")
         else:
-            self.warning_banner.setText(f"⚠ PDF/TIFF не обрабатываются. Уберите их из списка: {names}")
+            self.warning_banner.setText(f"⚠ неподдерживаемые файлы не обрабатываются. Уберите их из списка: {names}")
         self.warning_banner.show()
 
     def _on_folder_selected(self, row):
@@ -1492,21 +1479,7 @@ class ResizerPage(QWidget):
         self._update_direction_controls()
 
     def _articles_photo_keys(self):
-        if not self.workflow:
-            return {}
-        matches = {}
-        for job in self.workflow.jobs_for(WorkflowStage.ARTICLES_REVIEW):
-            for position in job.articles_state.get("positions", ()):
-                source = position.get("copied_file")
-                if position.get("status") != "Найден" or not source:
-                    continue
-                path = Path(source).resolve()
-                key = ((job.job_id, "articles"), str(path), position.get("photo_url"))
-                matches.setdefault(path, []).append(key)
-        return {
-            path: keys[0] for path, keys in matches.items()
-            if len(keys) == 1 and keys[0][2]
-        }
+        return articles_photo_keys(self.workflow)
 
     def _combo(self, values, current, color_category=None, initial_color=None, *, combo_type=CellComboBox):
         combo = combo_type()
@@ -1842,13 +1815,7 @@ class ResizerPage(QWidget):
             if pixmap is not None and pixmap.isNull():
                 return
             show_mockup(self._thumbnail, pixmap)
-            anchor = self._hover_button
-            position = anchor.mapToGlobal(anchor.rect().topRight())
-            bounds = anchor.screen().availableGeometry()
-            position.setX(max(bounds.left(), min(position.x() + t.ITEM_GAP, bounds.right() - self._thumbnail.width() + 1)))
-            position.setY(max(bounds.top(), min(position.y(), bounds.bottom() - self._thumbnail.height() + 1)))
-            self._thumbnail.move(position)
-            self._thumbnail.show()
+            show_thumbnail(self._thumbnail, self._hover_button, self._hover_button.rect())
 
     def _hover_ready(self, key, pixmap):
         if key == self._hover_key and self._thumbnail.isVisible():

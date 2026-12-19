@@ -96,6 +96,7 @@ class PrintCanvas(MugLayoutCanvas):
                 graphic.setPos(self.pages[index].pos() + QPointF(pos.x, pos.y))
                 graphic.setZValue(2)
                 graphic.setToolTip(pos.item.name)
+                graphic.setData(1, pos.item.path)
                 path = QPainterPath()
                 for contour in pos.outlines:
                     x, y = contour[0]

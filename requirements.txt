@@ -3,6 +3,8 @@ PyMuPDF
 pdfplumber
 PyYAML
 Pillow
+tifffile>=2024.2.12
+imagecodecs>=2024.1.1
 google-auth[requests]>=2.35,<3
 numpy>=1.26
 opencv-python-headless>=4.9

@@ -6,14 +6,19 @@
 | `design_tokens.py`, `theme.py` | Глобальные и семантические токены, темы Qt, роли виджетов, общие кнопки, поиск, пустые состояния, значки и панели команд. |
 | `workflow.py` | `WorkflowJob`, `DirectionRun`, этапы, назначения и SQLite repository. |
 | `workflow_service.py` | Предпросмотр и подтверждение направлений, передача файлов, регистрация папок магазинов. |
-| `directions.py`, `directions_settings.py` | Правила направлений и их редактор. |
+| `directions.py`, `directions_settings.py` | Правила направлений, общий черновик таблицы и линий, предварительная проверка. |
+| `route_table.py` | Магазины Trigu по площадкам, группировка, массовое назначение и вложенные маршруты категорий. |
+| `layout_hover.py` | Наведение в обеих раскладках, привязка фото к пронумерованному файлу Articles до и после ресайза. |
+| `resizer/mockup_preview.py`, `print_preview.py` | Загрузка и кэширование фото Trigu, позиционирование миниатюр и фоновое чтение локальных принтов. |
+| `final_comparison.py` | Сверка фотографий Trigu с исходными принтами Articles, фоновая загрузка миниатюр видимых строк. |
+| `ready_results.py` | Общий просмотр готовых файлов по поставкам и веткам. |
 | `file_operations.py` | Локальные файловые операции с журналом. |
 | `workspace_settings.py` | Общая рабочая папка и порядок правил. |
 | `parsing.py` | Разбор WB/Ozon PDF. |
 | `rexarticles_*` | Поиск принтов и настройки магазинов. |
 | `articles/` | Оригинальные parser, matcher, sources/indexer, Trigu, corrections, overrides, workers и настройки. |
 | `articles_page.py` | Встроенные ArticlesPage/ArticlesSettingsWidget и связь с SQLite workflow. |
-| `resizer/` | Встроенный RexResizer. `image_core.py` меняет размеры, `database.py` хранит настройки принтов по магазинам, `config_manager.py` хранит таблицы размеров для магазина, типа и расположения. |
+| `resizer/` | Встроенный RexResizer. `image_core.py` меняет размеры, `print_formats.py` обрабатывает страницы PDF через PyMuPDF и каналы TIFF через tifffile, imagecodecs и OpenCV. `database.py` хранит настройки принтов по магазинам, `config_manager.py` хранит таблицы размеров для магазина, типа и расположения. |
 | `print_layout.py` | Настройки раздела, фоновый расчёт, холст только для просмотра. |
 | `print_layout_engine.py` | Проверка габаритов, поиск размещений по альфа-каналу и проверка зазоров. `PrintSheet.height_px` задаёт высоту листа с нижним полем для предпросмотра и экспорта. `PrintResult.export_filenames` формирует имена с размерами для проверки замены и записи файлов. |
 | `mug_layout_*` | Автораскладка кружек для самостоятельной работы и направлений. |

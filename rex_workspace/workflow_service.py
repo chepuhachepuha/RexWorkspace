@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .directions import (
     DEFAULT_DIRECTION, MANUAL_LOCAL_FOLDER, PRINT_EXTENSIONS, READY_FOLDER, condition_values,
-    final_directory, print_layout_directory, working_directory,
+    final_directory, print_layout_directory, sheet_directory,
 )
 from .articles.core.logger import log_event, operation
 from .file_operations import LocalRouteExecutor
@@ -22,6 +22,12 @@ from .resizer.image_core import IMAGE_EXTENSIONS as RESIZER_EXTENSIONS
 from .workflow import DirectionRun, ExecutionPlan, PlannedAction, WorkflowArtifact, WorkflowJob, WorkflowRepository, WorkflowStage
 from .workspace_settings import WorkspaceSettings
 
+
+TOOL_STAGES = {
+    "resize": WorkflowStage.RESIZER_REVIEW,
+    "print": WorkflowStage.PRINT_LAYOUT_REVIEW,
+    "mug": WorkflowStage.MUG_LAYOUT_REVIEW,
+}
 
 ROUTE_STAGE_LABELS = {
     WorkflowStage.RESIZER_REVIEW: "RexResizer",
@@ -258,7 +264,13 @@ class WorkflowCoordinator:
         groups = {}
         final_review = job.stage == WorkflowStage.FINAL_REVIEW
         rules = (() if final_review else tuple(rule for rule in self.settings.directions if rule.enabled)) + (DEFAULT_DIRECTION,)
-        rules = sorted(rules, key=lambda rule: not condition_values(rule.category))
+        # Category overrides apply to individual items before the exact store row.
+        # Older, potentially broad rules still handle all other supplies.
+        rules = sorted(rules, key=lambda rule: (
+            not condition_values(rule.category), not rule.shop_pairs,
+        ))
+        rules = [rule for rule in rules if condition_values(rule.category) or rule.except_categories
+                 or rule.matches("", shop, marketplace)]
         for position in positions:
             category = position.get("category") or ""
             rule = next(rule for rule in rules if rule.matches(category, shop, marketplace))
@@ -271,18 +283,14 @@ class WorkflowCoordinator:
             if rule.key not in groups:
                 continue
             group = groups[rule.key]
-            stages = []
-            if rule.resize:
-                stages.append(WorkflowStage.RESIZER_REVIEW)
-            if rule.layout == "mug":
-                stages.append(WorkflowStage.MUG_LAYOUT_REVIEW)
-            if rule.layout == "manual":
-                stages.extend((WorkflowStage.MANUAL_SEND, WorkflowStage.MANUAL_WAIT))
-            stages.append(WorkflowStage.PRINT_LAYOUT_REVIEW if rule.layout == "print" else WorkflowStage.FINAL_REVIEW)
+            stages = [TOOL_STAGES[step] for step in rule.processing_stages if step in TOOL_STAGES]
+            if not rule.direct_sheets:
+                stages.append(WorkflowStage.FINAL_REVIEW)
             run = DirectionRun(
                 rule.key, rule.name,
                 sorted({item.get("category") or "Категория не указана" for item in group}, key=str.casefold),
                 len(group), [stage.value for stage in stages], str(root), "",
+                loose_files=rule.loose_files and not rule.direct_sheets,
                 files=[item["copied_file"] for item in group if item.get("copied_file")],
                 file_categories={
                     item["copied_file"]: item["category"]
@@ -298,35 +306,27 @@ class WorkflowCoordinator:
                 if final_review:
                     plan = ExecutionPlan.from_dict(job.execution_plan)
                     run.final_path = next((action.path for action in plan.final_actions if action.artifact_kind == "prints"), "")
-                elif rule.layout == "print":
-                    run.final_path = str(self._print_directory(job, root))
-                elif rule.layout == "manual_local":
-                    if job.print_folder:
-                        run.final_path = str(Path(job.print_folder).resolve() / MANUAL_LOCAL_FOLDER)
                 else:
                     effective_rule = replace(rule, final_folder=rule.final_folder_for(shop, marketplace), shop_destinations=())
                     effective_rule.validate(root)
-                    bases = {"final_path": final_directory(root, effective_rule.final_folder)}
-                    if rule.layout == "manual":
-                        bases.update(
-                            manual_inbox=working_directory(root, rule.manual_inbox),
-                            manual_outbox=working_directory(root, rule.manual_outbox),
-                        )
-                    candidate = folder_name
-                    suffix = 1
-                    while True:
-                        paths = {field: base / candidate for field, base in bases.items()}
-                        keys = {str(path.resolve()).casefold() for path in paths.values()}
-                        occupied = keys & reserved or any(path.exists() or path.is_symlink() for path in paths.values())
-                        if not occupied and not keys & used:
-                            break
-                        suffix += 1
-                        identifier = f" [{job.job_id[:8]}]" if occupied else ""
-                        counter = f" ({suffix})" if not occupied or suffix > 2 else ""
-                        candidate = folder_name + identifier + counter
-                    used.update(keys)
-                    for field, path in paths.items():
-                        setattr(run, field, str(path))
+                    directory = sheet_directory if rule.direct_sheets else final_directory
+                    base = directory(root, effective_rule.final_folder)
+                    if rule.direct_sheets or run.loose_files:
+                        run.final_path = str(base)
+                    else:
+                        candidate = base / folder_name
+                        suffix = 1
+                        while True:
+                            key = str(candidate.resolve()).casefold()
+                            occupied = key in reserved or candidate.exists() or candidate.is_symlink()
+                            if not occupied and key not in used:
+                                break
+                            suffix += 1
+                            identifier = f" [{job.job_id[:8]}]" if occupied else ""
+                            counter = f" ({suffix})" if not occupied or suffix > 2 else ""
+                            candidate = base / (folder_name + identifier + counter)
+                        used.add(key)
+                        run.final_path = str(candidate)
                 for stage, supported in (
                     (WorkflowStage.RESIZER_REVIEW, RESIZER_EXTENSIONS), (WorkflowStage.MUG_LAYOUT_REVIEW, MUG_EXTENSIONS),
                     (WorkflowStage.PRINT_LAYOUT_REVIEW, PRINT_EXTENSIONS),
@@ -379,15 +379,22 @@ class WorkflowCoordinator:
         self.repository.save_job(job)
 
     @staticmethod
-    def _print_directory(job: WorkflowJob, root: Path) -> Path:
+    def _print_directory(job: WorkflowJob, run: DirectionRun) -> Path:
+        # Revalidate the frozen route, even if settings changed after Articles.
+        root = Path(run.root)
+        ready = root / READY_FOLDER
+        target = Path(run.final_path)
+        if target.is_relative_to(ready):
+            return sheet_directory(root, str(target.relative_to(ready)))
+        # Previously confirmed runs used the workspace-level marketplace folder.
         marketplace = job.articles_state.get("trigu_marketplace")
         if not marketplace and job.articles_state.get("trigu_number"):
             marketplace = job.marketplace
         return print_layout_directory(root, marketplace or "")
 
     def tool_directory(self, job: WorkflowJob, run: DirectionRun, stage: WorkflowStage) -> Path:
-        if stage == WorkflowStage.PRINT_LAYOUT_REVIEW:
-            target = self._print_directory(job, Path(run.root))
+        if stage == WorkflowStage.PRINT_LAYOUT_REVIEW and WorkflowStage.FINAL_REVIEW.value not in run.stages:
+            target = self._print_directory(job, run)
             if run.stage != stage or target != Path(run.final_path):
                 raise ValueError("Проверьте маршрут раскладки принтов")
             return target
@@ -498,7 +505,11 @@ class WorkflowCoordinator:
                     run_for_copy = replace(run, root=str(source))
                 else:
                     run_for_copy = run
-                self._deliver_files(job, run_for_copy, run.final_path)
+                if run.loose_files:
+                    ready = Path(run.root).resolve() / READY_FOLDER
+                    if ready.is_symlink() or not Path(run.final_path).resolve().is_relative_to(ready):
+                        raise ValueError("Проверьте путь к папке готовых файлов")
+                run.files = self._deliver_files(job, run_for_copy, run.final_path)
             except Exception as error:
                 self._direction_error(job, run, error)
                 raise
@@ -513,16 +524,28 @@ class WorkflowCoordinator:
         stage = stage or run.stage
         manual_root = Path(run.manual_outbox) if run.manual_outbox and stage == WorkflowStage.FINAL_REVIEW else None
         operations = []
-        for source in map(Path, run.files):
+        loose = run.loose_files and stage == WorkflowStage.FINAL_REVIEW
+        for index, source in enumerate(map(Path, run.files), 1):
             if not source.is_file():
                 raise FileNotFoundError(f"Файл результата отсутствует: {source}")
             relative = source.parent.relative_to(manual_root) if manual_root and source.is_relative_to(manual_root) else Path()
-            target = self._checked_path(run, directory / relative)
-            self._checked_path(run, target / source.name)
+            target = self._checked_path(run, directory if loose else directory / relative)
+            output_name = self._loose_name(job, run, source, index) if loose else ""
+            self._checked_path(run, target / (output_name or source.name))
             operations.append((source, PlannedAction(
-                stage.value, "prints", "Локально", "Копировать", str(target), run.key,
+                stage.value, "prints", "Локально", "Копировать", str(target), run.key, output_name=output_name,
             )))
         return [result.destination_path for result in LocalRouteExecutor(self.repository).execute(job.job_id, operations)]
+
+    @staticmethod
+    def _loose_name(job: WorkflowJob, run: DirectionRun, source: Path, index: int) -> str:
+        # Stable names keep retries idempotent even when two supplies share a title.
+        token = sha256(f"{job.job_id}/{run.key}".encode()).hexdigest()[:8]
+        name = _safe_name(job.destination_folder_name)
+        stem = source.stem.removeprefix(name).lstrip(" _-")
+        suffix = f" [{token}-{index:03d}]{source.suffix}"
+        title = f"{name} - {stem}" if stem else name
+        return title.encode()[:255 - len(suffix.encode())].decode(errors="ignore").rstrip() + suffix
 
     def _advance(self, job: WorkflowJob, run: DirectionRun) -> None:
         previous_stage = run.stage.value

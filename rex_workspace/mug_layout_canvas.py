@@ -52,6 +52,7 @@ class PrintGraphic(QGraphicsItem):
         self.placement = placement
         self.setZValue(2)
         self.source = placement.item.path, placement.item.source_stamp
+        self.setData(1, placement.item.path)
 
     def boundingRect(self):
         return self.rect

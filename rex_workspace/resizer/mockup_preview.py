@@ -1,14 +1,34 @@
 """Workflow-scoped Trigu image previews with a memory-only cache."""
 
 from collections import OrderedDict
+from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QIODevice, QObject, QSize, Qt, QUrl, Signal
-from PySide6.QtGui import QImageReader, QPixmap
+from PySide6.QtGui import QGuiApplication, QImageReader, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import QLabel
 
 from .. import design_tokens as t
 from ..articles.core.logger import log_event
+from ..workflow import WorkflowStage
+
+
+def articles_photo_keys(workflow):
+    if not workflow:
+        return {}
+    matches = {}
+    for job in workflow.jobs_for(WorkflowStage.ARTICLES_REVIEW):
+        for position in job.articles_state.get("positions", ()):
+            source = position.get("copied_file")
+            if position.get("status") != "Найден" or not source:
+                continue
+            path = Path(source).resolve()
+            key = ((job.job_id, "articles"), str(path), position.get("photo_url"))
+            matches.setdefault(path, []).append(key)
+    return {
+        path: keys[0] for path, keys in matches.items()
+        if len(keys) == 1 and keys[0][2]
+    }
 
 
 class MockupImages(QObject):
@@ -102,3 +122,18 @@ def show_mockup(label, pixmap):
             label.size(), Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         ))
+
+
+def show_thumbnail(popup, widget, rect):
+    """Place a hover preview beside the target, including on secondary screens."""
+    origin = widget.mapToGlobal(rect.topLeft())
+    screen = QGuiApplication.screenAt(widget.mapToGlobal(rect.center())) or widget.screen()
+    bounds = screen.availableGeometry()
+    x = origin.x() + rect.width() + t.ITEM_GAP
+    if x + popup.width() > bounds.right() + 1:
+        x = origin.x() - popup.width() - t.ITEM_GAP
+    popup.move(
+        max(bounds.left(), min(x, bounds.right() - popup.width() + 1)),
+        max(bounds.top(), min(origin.y(), bounds.bottom() - popup.height() + 1)),
+    )
+    popup.show()

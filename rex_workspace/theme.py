@@ -493,6 +493,23 @@ def _stylesheet():
         background: {t.SURFACE}; border: 0; border-radius: {panel}px;
     }}
     QFrame#routeStageBlock, QFrame#softPanel {{ background: {t.SURFACE_ALT}; }}
+    QScrollArea#directionBoard {{ background: {t.INSET_SURFACE}; border-radius: {panel}px; }}
+    QFrame#directionLine, QFrame#processingStage {{
+        background: {t.SURFACE}; border: {b}px solid {t.DIVIDER}; border-radius: {panel}px;
+    }}
+    QFrame#directionEditor {{
+        background: {t.INSET_SURFACE}; border: {b}px solid {t.DIVIDER};
+        border-left: {t.NAV_INDICATOR}px solid {t.ACCENT}; border-radius: {control}px;
+    }}
+    QFrame#directionEditor QFrame#panel {{ background: transparent; }}
+    QLabel#stepCaption {{ color: {t.ACCENT}; font-size: {t.TYPE_CAPTION[0]}px; font-weight: {t.WEIGHT_STRONG}; }}
+    QPushButton#lineStep {{
+        background: {t.SURFACE_ALT}; border: {b}px solid {t.CONTROL_MARK}; border-radius: {control}px; padding: 0;
+    }}
+    QPushButton#lineStep:hover {{ background: {t.HOVER}; border-color: {t.ACCENT}; }}
+    QPushButton#lineStep:checked {{
+        background: {t.SELECTED}; border: {f}px solid {t.ACCENT};
+    }}
     QGroupBox {{
         background: {t.SURFACE}; border: {b}px solid transparent; border-radius: {panel}px;
         margin-top: {t.PANEL_INSET}px; padding-top: {t.ITEM_GAP}px; font-weight: {t.WEIGHT_STRONG};

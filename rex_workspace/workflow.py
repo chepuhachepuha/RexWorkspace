@@ -41,6 +41,7 @@ class PlannedAction:
     path: str
     node_key: str
     source_node: str = ""
+    output_name: str = ""
 
 
 @dataclass
@@ -88,6 +89,7 @@ class DirectionRun:
     file_categories: dict[str, str] = field(default_factory=dict)
     file_photos: dict[str, str] = field(default_factory=dict)
     optional_resize: bool = False
+    loose_files: bool = False
 
     @property
     def stage(self) -> WorkflowStage:

@@ -263,16 +263,119 @@ class ResizerIntegrationTests(unittest.TestCase):
                          self.root / OUTPUT_FOLDER_NAME / "Ручные" / "Поставка [WB]")
         self.assertTrue(second.is_file())
 
-    def test_unsupported_files_are_visible_and_can_be_removed_from_queue(self):
+    def test_tiff_and_pdf_in_folder_resize_and_preview(self):
+        import fitz
+        import numpy as np
+        import tifffile
+
         source = self.make_print("Поставка")
-        blocked = source.with_suffix(".tiff")
-        blocked.touch()
+        tiff = source.with_suffix(".tiff")
+        data = np.zeros((50, 100, 5), dtype=np.uint8)
+        data[:, 20:80] = [20, 30, 40, 50, 255]
+        tifffile.imwrite(tiff, data, photometric="separated", extrasamples=["unassalpha"], compression="lzw")
+        pdf = source.with_suffix(".pdf")
+        with fitz.open() as doc:
+            page = doc.new_page(width=100, height=50)
+            page.insert_image(page.rect, filename=str(source))
+            doc.save(pdf)
         self.page.add_paths([str(source.parent)])
-        self.assertEqual(self.page.table.item(1, 2).text(), "TIFF")
-        self.assertIn(blocked.name, self.page.warning_banner.text())
-        self.page.table.cellWidget(1, 8).click()
-        self.assertEqual(self.page.table.rowCount(), 1)
-        self.assertTrue(blocked.is_file())
+        self.assertEqual(self.page.table.rowCount(), 3)
+        for row in range(3):
+            self.page.table.item(row, 6).setText("2.54")
+        with patch.object(QMessageBox, "information"), patch.object(QMessageBox, "warning") as warning:
+            self.page.process_current.click()
+            self.assertTrue(self.page.worker.wait(5000))
+            self.app.processEvents()
+            warning.assert_not_called()
+        for path in (pdf, tiff):
+            output = path.parent / OUTPUT_FOLDER_NAME / f"{path.stem}_print_300dpi{path.suffix}"
+            dialog = ImagePreviewDialog(str(output), "ART", parent=self.page)
+            self.assertTrue(any(not label.pixmap().isNull() for label in dialog.findChildren(QLabel, "imagePreview")))
+            if path == pdf:
+                with fitz.open(output) as result:
+                    self.assertAlmostEqual(result[0].rect.width, 72)
+                    self.assertTrue(result[0].get_images()[0][1])
+                    self.assertEqual(result[0].get_pixmap(alpha=True).samples[3], 128)
+            else:
+                with tifffile.TiffFile(output) as result:
+                    frame = result.pages[0]
+                    self.assertEqual(frame.shape, (150, 300, 5))
+                    self.assertEqual(frame.tags[282].value, (300, 1))
+                    self.assertEqual(frame.extrasamples, (2,))
+                    self.assertEqual(frame.asarray()[70, 140].tolist(), [20, 30, 40, 50, 255])
+                    self.assertEqual(frame.asarray()[0, 0, 4], 0)
+
+    def test_document_pages_and_failed_overwrite(self):
+        import fitz
+
+        source, target = self.root / "pages.pdf", self.root / "output.pdf"
+        with fitz.open() as doc:
+            for width in (100, 200):
+                page = doc.new_page(width=width, height=100)
+                page.insert_text((10, 30), "Vector")
+            doc.save(source)
+        image_core.resize_to_cm(source, 2.54, None, target)
+        with fitz.open(target) as doc:
+            self.assertEqual([page.rect.height for page in doc], [72, 36])
+            self.assertTrue(all("Vector" in page.get_text() for page in doc))
+        previous = target.read_bytes()
+        source.write_bytes(b"invalid")
+        with self.assertRaises(Exception):
+            image_core.resize_to_cm(source, 2.54, None, target)
+        self.assertEqual(target.read_bytes(), previous)
+
+    def test_print_edges_are_solid_after_enlarging_and_reducing(self):
+        import cv2
+        import fitz
+        import numpy as np
+        import tifffile
+
+        pixels = np.zeros((100, 100, 4), np.uint8)
+        cv2.circle(pixels, (50, 50), 40, (190, 25, 60, 255), -1)
+        pixels[40:60, 40:60, 3] = 90
+        png = self.root / "print.png"
+        webp = png.with_suffix(".webp")
+        pdf = png.with_suffix(".pdf")
+        Image.fromarray(pixels).save(png)
+        Image.fromarray(pixels).save(webp, lossless=True)
+        with fitz.open() as doc:
+            page = doc.new_page(width=100, height=100)
+            page.insert_image(page.rect, filename=str(png))
+            doc.save(pdf, deflate=True)
+        for source in (png, webp, pdf):
+            for width in (0.508, 2.54):
+                with self.subTest(source=source.name, width=width):
+                    output = self.root / f"result{source.suffix}"
+                    image_core.resize_to_cm(source, width, None, output)
+                    if source == pdf:
+                        with fitz.open(output) as doc:
+                            _, mask, w, h = doc[0].get_images()[0][:4]
+                            self.assertEqual(doc.xref_stream(mask)[(h // 2) * w + w // 2], 90)
+                            pix = doc[0].get_pixmap(dpi=300, alpha=True)
+                            alpha = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 4)[:, :, 3]
+                    else:
+                        with Image.open(output) as result:
+                            alpha = np.asarray(result.getchannel("A"))
+                    edge = (alpha > 0) & (cv2.erode(alpha, None) == 0)
+                    self.assertTrue(edge.any())
+                    self.assertTrue(np.all(alpha[edge] == 255))
+                    self.assertEqual(alpha[0, 0], 0)
+                    self.assertAlmostEqual(int(alpha[alpha.shape[0] // 2, alpha.shape[1] // 2]), 90, delta=1)
+
+        for depth in (np.uint8, np.uint16):
+            for extra in ("unassalpha", "assocalpha"):
+                with self.subTest(depth=depth, extra=extra):
+                    ink = np.zeros((100, 100, 5), depth)
+                    maximum = np.iinfo(depth).max
+                    ink[:, :, 4] = (pixels[:, :, 3] > 0).astype(depth) * maximum
+                    ink[ink[:, :, 4] > 0, 0] = maximum // 2
+                    source = self.root / "print.tif"
+                    output = self.root / "result.tif"
+                    tifffile.imwrite(source, ink, photometric="separated", extrasamples=[extra])
+                    image_core.resize_to_cm(source, 2.54, None, output)
+                    result = tifffile.imread(output)
+                    self.assertEqual(set(np.unique(result[:, :, 4])), {0, maximum})
+                    self.assertTrue(np.allclose(result[result[:, :, 4] > 0, 0], maximum // 2, atol=1))
 
     def test_scope_and_repeat_use_original_sidebar_behavior(self):
         first = self.make_print("Первый")
