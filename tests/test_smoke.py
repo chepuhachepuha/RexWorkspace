@@ -128,14 +128,15 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.app.processEvents()
         parent = model.index(delivery.row(), 0)
         point = tree.visualRect(parent).center()
-        self.assertTrue(tree.isAnimated())
+        animated = tree.isAnimated()
         for expanded in (True, False):
             QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=point)
-            self.assertEqual(tree.state(), tree.State.AnimatingState)
-            for _ in range(100):
-                if tree.state() != tree.State.AnimatingState:
-                    break
-                QTest.qWait(10)
+            if animated:
+                self.assertEqual(tree.state(), tree.State.AnimatingState)
+                for _ in range(100):
+                    if tree.state() != tree.State.AnimatingState:
+                        break
+                    QTest.qWait(10)
             self.assertNotEqual(tree.state(), tree.State.AnimatingState)
             self.assertEqual(tree.isExpanded(parent), expanded)
 

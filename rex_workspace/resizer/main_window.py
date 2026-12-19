@@ -325,7 +325,7 @@ class _PrintTable(QTableWidget):
                 if width:
                     self.setColumnWidth(column, max(width, self.horizontalHeader().sectionSizeHint(column)))
         occupied = sum(self.columnWidth(i) for i in range(self.columnCount()) if i != 1)
-        self.setColumnWidth(1, max(t.RESIZER_FILE_MINIMUM, available - occupied))
+        self.setColumnWidth(1, max(t.RESIZER_FILE_MINIMUM, available - occupied - 2))
 
 
 class ResizerPage(QWidget):
