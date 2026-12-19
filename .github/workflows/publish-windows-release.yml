@@ -1,0 +1,50 @@
+name: Publish Windows release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+      source_run:
+        description: Successful build workflow run ID
+        required: true
+      source_sha:
+        description: Commit used to build the EXE
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: RexWorkspace-Windows-x64
+          run-id: ${{ inputs.source_run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: release
+      - name: Verify Windows executable
+        run: |
+          test -s release/RexWorkspace.exe
+          file release/RexWorkspace.exe | grep 'PE32+ executable'
+          sha256sum release/RexWorkspace.exe
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          Windows x64 standalone EXE.
+
+          New print layout tool, refreshed Workspace interface, and improvements to routing and RexResizer.
+          EOF
+          gh release create "$RELEASE_TAG" release/RexWorkspace.exe \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$SOURCE_SHA" \
+            --title "RexWorkspace $RELEASE_TAG" \
+            --notes-file release-notes.md
