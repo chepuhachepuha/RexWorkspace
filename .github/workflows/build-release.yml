@@ -25,12 +25,22 @@ jobs:
           python-version: '3.12'
           cache: pip
       - run: python -m pip install -r requirements.txt
-      - run: >-
+      - if: runner.os != 'Windows'
+        run: >-
           python -u -c "import faulthandler, os, sys, unittest;
           faulthandler.dump_traceback_later(600, exit=True);
           run=unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests', '-v'], exit=False);
           sys.stdout.flush(); sys.stderr.flush();
           os._exit(0 if run.result.wasSuccessful() else 1)"
+        env:
+          QT_QPA_PLATFORM: offscreen
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -u -c 'import faulthandler, os, sys, unittest; from pathlib import Path; faulthandler.dump_traceback_later(600, exit=True); run=unittest.main(module=None, argv=["unittest", "discover", "-s", "tests", "-v"], exit=False); Path("ci-test-result.txt").write_text("pass" if run.result.wasSuccessful() else "fail"); sys.stdout.flush(); sys.stderr.flush(); os._exit(0)'
+          if (-not (Test-Path ci-test-result.txt)) { throw "Windows tests did not finish" }
+          if ((Get-Content ci-test-result.txt) -ne "pass") { throw "Windows tests failed" }
+          exit 0
         env:
           QT_QPA_PLATFORM: offscreen
       - run: python main.py --smoke-test
