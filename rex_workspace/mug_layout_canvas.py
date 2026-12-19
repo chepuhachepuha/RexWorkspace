@@ -5,7 +5,7 @@ from math import ceil, floor, log2, sqrt
 
 from PySide6.QtCore import QEvent, QLineF, QObject, QPoint, QPointF, QRectF, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QImage, QPainter, QPainterPath, QPen, QPolygonF
-from PySide6.QtWidgets import QGraphicsItem, QGraphicsRectItem, QGraphicsScene, QGraphicsView, QMenu
+from PySide6.QtWidgets import QGraphicsItem, QGraphicsRectItem, QGraphicsSimpleTextItem, QGraphicsScene, QGraphicsView, QMenu
 
 from . import design_tokens as t
 from .mug_layout_engine import PRINT_HEIGHT_PX, PRINT_WIDTH_PX, manual_placement_error, normalize_image
@@ -157,20 +157,22 @@ class MugLayoutCanvas(QGraphicsView):
         self.prints.clear()
         self.active_index = index
         if result and result.sheets:
-            w, h = result.preset.width_px, result.preset.height_px
+            heights = [getattr(sheet, "height_px", result.preset.height_px) for sheet in result.sheets]
+            w, h = result.preset.width_px, max(heights)
             gap = max(w, h) * 0.09
             columns = ceil(sqrt(len(result.sheets) * h / w))
-            left, top, right, bottom = result.margins.content_rect(result.preset)
-            for sheet_index, sheet in enumerate(result.sheets):
+            left, top, right, _ = result.margins.content_rect(result.preset)
+            for sheet_index, height in enumerate(heights):
                 row, col = divmod(sheet_index, columns)
                 origin = QPointF(col * (w + gap), row * (h + gap))
-                page = QGraphicsRectItem(0, 0, w, h)
+                page = QGraphicsRectItem(0, 0, w, height)
                 page.setData(0, sheet_index)
                 page.setPos(origin)
-                page.setBrush(QColor(t.TEXT))
+                page.setBrush(QColor(t.PAPER))
                 self.scene().addItem(page)
                 self.pages.append(page)
                 self.page_bounds = self.page_bounds.united(page.sceneBoundingRect())
+                bottom = height - result.margins.bottom_px
                 guide = QGraphicsRectItem(left, top, right - left, bottom - top, page)
                 guide.setPen(outline(t.CONTROL_MARK))
                 number = self.scene().addSimpleText(str(sheet_index + 1))
@@ -233,6 +235,19 @@ class MugLayoutCanvas(QGraphicsView):
         else:
             self._request_previews()
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange and hasattr(self, "pages"):
+            self.setBackgroundBrush(QColor(t.INSET_SURFACE))
+            for index, page in enumerate(self.pages):
+                active = index == self.active_index
+                page.setPen(outline(t.ACCENT if active else t.DIVIDER, 2 if active else 1))
+                for guide in page.childItems():
+                    guide.setPen(outline(t.CONTROL_MARK))
+            for item in self.scene().items():
+                if isinstance(item, QGraphicsSimpleTextItem):
+                    item.setBrush(QColor(t.MUTED))
+
     def drawBackground(self, painter, rect):
         super().drawBackground(painter, rect)
         # Double the world-space pitch as the view zooms out to bound the dot count.
@@ -242,7 +257,7 @@ class MugLayoutCanvas(QGraphicsView):
             for y in range(ceil(rect.top() / pitch), floor(rect.bottom() / pitch) + 1)
             for x in range(ceil(rect.left() / pitch), floor(rect.right() / pitch) + 1)
         ])
-        painter.setPen(outline(t.CONTROL_MARK, 2))
+        painter.setPen(outline(t.DIVIDER, 2))
         painter.drawPoints(dots)
 
     def drawForeground(self, painter, rect):
@@ -250,7 +265,7 @@ class MugLayoutCanvas(QGraphicsView):
             index, snap_x, snap_y = self.snap_guides
             page = self.pages[index].sceneBoundingRect()
             center = page.center()
-            pen = outline(t.SELECTED)
+            pen = outline(t.ACCENT)
             pen.setStyle(Qt.PenStyle.DashLine)
             painter.setPen(pen)
             if snap_x:

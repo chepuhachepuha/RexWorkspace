@@ -89,6 +89,20 @@ class ResizerIntegrationTests(unittest.TestCase):
         self.assertEqual(self.page._make_data(source, "Переименован")["width"], "8.0")
         self.assertEqual(self.page._make_data(source, "Копия")["width"], "4")
 
+    def test_print_columns_fit_after_resizing_with_long_preset(self):
+        store = "Магазин с очень длинным названием пресета для печати"
+        self.add_store(store)
+        self.page.add_paths([str(self.make_print("Поставка"))])
+        self.window.show()
+        table = self.page.table
+        for size in (tokens.WINDOW_MINIMUM, tokens.WINDOW_DEFAULT, tokens.WINDOW_MINIMUM):
+            self.window.resize(*size)
+            self.app.processEvents()
+            self.assertGreaterEqual(table.columnWidth(1), tokens.RESIZER_FILE_MINIMUM)
+            self.assertLessEqual(table.columnWidth(3), tokens.RESIZER_TOOLBAR_STORE_WIDTH)
+            self.assertLessEqual(table.cellWidget(0, 3).height(), table.rowHeight(0))
+            self.assertEqual(table.horizontalScrollBar().maximum(), 0)
+
     def test_store_popup_fits_names_and_scrolls_only_for_tall_lists(self):
         stores = {
             f"Магазин {row} с длинным названием пресета для печати": {}
@@ -273,6 +287,31 @@ class ResizerIntegrationTests(unittest.TestCase):
         item.setCheckState(Qt.CheckState.Checked)
         self.assertTrue(group["force_reprocess"])
         self.assertFalse(group["processed"])
+
+    def test_rapid_switch_reuses_visible_editors_and_targets_current_supply(self):
+        self.add_store()
+        paths = [self.make_print(f"Поставка {i}", f"1. ART{i} [M].png") for i in range(3)]
+        self.page.add_paths([str(path.parent) for path in paths])
+        table = self.page.table
+        preview = table.cellWidget(0, 0)
+        with patch.object(database, "get_special_state", wraps=database.get_special_state) as reads:
+            for row in [0, 1, 2] * 8 + [1]:
+                self.page.folder_list.setCurrentRow(row)
+                self.assertIs(table.cellWidget(0, 0), preview)
+                self.assertEqual(table.item(0, 1).text(), paths[row].name)
+            reads.assert_not_called()
+        with patch.object(self.page, "show_image_preview") as show:
+            preview.click()
+            self.assertEqual(show.call_args.args[0], str(paths[1]))
+        table.cellWidget(0, 3).setCurrentText("Магазин")
+        table.item(0, 6).setText("8")
+        self.page.folder_list.setCurrentRow(0)
+        self.assertEqual(table.item(0, 6).text(), "")
+        self.page.folder_list.setCurrentRow(1)
+        self.assertEqual(table.item(0, 6).text(), "8")
+        table.cellWidget(0, 8).click()
+        self.assertEqual(table.rowCount(), 0)
+        self.assertTrue(all(path.exists() for path in paths))
 
     def test_automatic_defaults_write_output_without_article_history(self):
         source = self.make_print("Поставка")
@@ -556,6 +595,23 @@ class ResizerIntegrationTests(unittest.TestCase):
         editor = DatabaseWindow(self.page, store="Один")
         editor.list_prints.setCurrentCell(0, 0)
         self.assertEqual(editor.tbl_sizes.item(0, 0).text(), "M")
+        self.page.views.addWidget(editor)
+        self.page.views.setCurrentWidget(editor)
+        self.window.resize(*tokens.WINDOW_MINIMUM)
+        self.window.show()
+        self.app.processEvents()
+        sizes = editor.tbl_sizes
+        for column in (2, 3, 6):
+            self.assertLessEqual(sizes.cellWidget(0, column).height(), sizes.rowHeight(0))
+        self.assertEqual(sizes.horizontalScrollBar().maximum(), 0)
+        dialog.show()
+        self.addCleanup(dialog.close)
+        self.app.processEvents()
+        self.assertLessEqual(dialog.width(), dialog.screen().availableGeometry().width())
+        history = table.rect().translated(table.mapTo(dialog, table.rect().topLeft()))
+        for label in dialog.findChildren(QLabel, "imagePreview"):
+            preview = label.rect().translated(label.mapTo(dialog, label.rect().topLeft()))
+            self.assertFalse(preview.intersects(history))
 
     def test_parser_and_resize_edges_match_original(self):
         self.assertEqual(image_core.parse_filename("1. ART.png", ["Грудь"]), {

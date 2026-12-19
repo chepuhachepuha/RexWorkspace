@@ -12,10 +12,10 @@ from PySide6.QtCore import QEvent, Qt, QThread, Signal, QFileSystemWatcher, QTim
 from PySide6.QtGui import QColor, QDesktopServices, QPixmap
 from PIL import Image
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QGridLayout, QHeaderView, QHBoxLayout, QLabel,
+    QAbstractItemView, QDialog, QFileDialog, QHeaderView, QHBoxLayout, QLabel,
     QInputDialog, QMessageBox, QProgressBar, QPushButton,
     QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
-    QListWidget, QSizePolicy, QStackedWidget, QStyle,
+    QListWidget, QScrollArea, QSizePolicy, QStackedWidget, QStyle,
 )
 
 from . import config_manager
@@ -30,7 +30,7 @@ from .special_sizes import (
 from .. import design_tokens as t
 from ..directions import READY_FOLDER
 from ..articles.core.logger import current_operation_id, elapsed_ms, log_event, operation
-from ..theme import ActionBar, equip_icon, inset, set_ui
+from ..theme import ActionBar, CellComboBox, ElidedComboBox, EmptyState, StatusCell, StatusListItem, equip_icon, inset, set_ui
 from ..workflow import WorkflowStage
 
 BLOCKING_EXTENSIONS = {'.pdf', '.tif', '.tiff'}
@@ -38,7 +38,7 @@ OUTPUT_FOLDER_NAME = '!Измененные размеры'
 LEGACY_OUTPUT_FOLDER_NAME = 'Измененные размеры'
 
 
-class StorePresetComboBox(QComboBox):
+class StorePresetComboBox(CellComboBox):
     def showPopup(self):
         if not self.count():
             return
@@ -73,39 +73,53 @@ class StorePresetComboBox(QComboBox):
 
 
 class ImagePreviewDialog(QDialog):
-    MAX_WIDTH = 2 * t.RESIZER_PREVIEW_WIDTH + 280 + 2 * (t.DIALOG_INSET + t.PANEL_INSET)
-    INFO_WIDTH = 280
+    IMAGES_WIDTH = 2 * t.RESIZER_PREVIEW_WIDTH + t.PANEL_INSET
+    MAX_WIDTH = IMAGES_WIDTH + t.RESIZER_HISTORY_WIDTH + 2 * t.DIALOG_INSET + t.PANEL_INSET
 
     def __init__(self, image_path, base_name, history_scope="", parent=None, *, mockups=None, photo_key=None):
         super().__init__(parent)
         self.setWindowTitle(f"Предпросмотр: {Path(image_path).name}")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-        compact = self.screen().availableGeometry().width() < self.MAX_WIDTH
+        available = self.screen().availableGeometry()
+        compact = available.width() < self.MAX_WIDTH
 
         image_size, dpi = self._image_metadata(image_path)
         pixmap = QPixmap(image_path)
         image_width = image_height = t.RESIZER_PREVIEW_WIDTH
 
-        layout = QGridLayout(self)
+        layout = QVBoxLayout(self) if compact else QHBoxLayout(self)
         inset(layout, t.DIALOG_INSET)
         layout.setSpacing(t.PANEL_INSET)
+        previews = QWidget()
+        pair = QHBoxLayout(previews)
+        inset(pair, t.NONE)
+        pair.setSpacing(t.PANEL_INSET)
+        narrow = available.width() < self.IMAGES_WIDTH + 2 * t.DIALOG_INSET
+        if narrow:
+            viewport = QScrollArea()
+            viewport.setWidgetResizable(True)
+            viewport.setWidget(previews)
+            layout.addWidget(viewport)
+        else:
+            layout.addWidget(previews)
         self.photo_key = photo_key
         self.mockup_label = mockup_label(t.RESIZER_MOCKUP_SIZE, self)
-        layout.addWidget(self.mockup_label, 0, 0, Qt.AlignmentFlag.AlignTop)
+        pair.addWidget(self.mockup_label)
 
         image_label = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
         image_label.setObjectName("imagePreview")
         image_label.setFixedSize(image_width, image_height)
-        layout.addWidget(image_label, 0, 1, Qt.AlignmentFlag.AlignTop)
+        pair.addWidget(image_label)
 
         info_panel = QWidget()
         if not compact:
-            info_panel.setFixedWidth(self.INFO_WIDTH)
+            info_panel.setFixedWidth(t.RESIZER_HISTORY_WIDTH)
         info_layout = QVBoxLayout(info_panel)
         inset(info_layout, t.NONE)
         info_layout.setSpacing(t.LABEL_GAP)
         name_label = QLabel(f"<b>{Path(image_path).name}</b>")
         name_label.setWordWrap(True)
+        name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         info_layout.addWidget(name_label)
         dimensions = f"{image_size[0]} × {image_size[1]} px" if image_size else "не удалось определить"
         info_layout.addWidget(QLabel(f"Исходный размер: {dimensions}"))
@@ -129,29 +143,36 @@ class ImagePreviewDialog(QDialog):
             table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
             table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             table.verticalHeader().hide()
-            table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            table.horizontalHeader().setMinimumSectionSize(1)
-            table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+            header = table.horizontalHeader()
+            header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            header.setMinimumSectionSize(header.sectionSizeHint(3) + t.LABEL_GAP)
+            header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
             for size, values in history.items():
                 row = table.rowCount()
                 table.insertRow(row)
                 cells = [size, values.get("width"), values.get("height"), values.get("store"), values.get("type"), values.get("placement")]
                 for column, value in enumerate(cells):
                     item = QTableWidgetItem("" if value is None else str(value))
+                    item.setToolTip(item.text())
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     table.setItem(row, column, item)
             info_layout.addWidget(table, 1)
+        layout.addWidget(info_panel, 1)
+        self.ensurePolished()
+        width = min(available.width(), self.IMAGES_WIDTH + 2 * t.DIALOG_INSET if compact else self.MAX_WIDTH)
+        extra = 2 * t.DIALOG_INSET
+        if narrow:
+            extra += viewport.horizontalScrollBar().sizeHint().height()
         if compact:
-            layout.addWidget(info_panel, 1, 0, 1, 2)
-        else:
-            layout.addWidget(info_panel, 0, 2)
-        self.adjustSize()
-        base_height = self.height()
-        target = min(round(base_height * t.RESIZER_PREVIEW_HEIGHT_SCALE), self.screen().availableGeometry().height())
-        image_height += max(0, target - base_height)
+            info_height = info_layout.totalHeightForWidth(width - 2 * t.DIALOG_INSET)
+            extra += t.PANEL_INSET + max(info_height, info_panel.sizeHint().height())
+        target = min(round((image_height + extra) * t.RESIZER_PREVIEW_HEIGHT_SCALE), available.height())
+        image_height = max(t.RESIZER_MOCKUP_THUMBNAIL, target - extra)
         self.mockup_label.setFixedHeight(image_height)
         image_label.setFixedHeight(image_height)
-        self.resize(self.width(), target)
+        if narrow:
+            viewport.setFixedHeight(image_height + viewport.horizontalScrollBar().sizeHint().height())
+        self.resize(width, target)
         if mockups is not None and photo_key:
             mockups.ready.connect(self._mockup_ready)
             show_mockup(self.mockup_label, mockups.get(photo_key))
@@ -252,6 +273,61 @@ class Worker(QThread):
                 self.completed.emit(successes)
 
 
+class _PrintTable(QTableWidget):
+    labels = ("", "Файл", "Размер футболки", "Магазин", "Тип", "Расположение", "Ширина (см)", "Высота (см)", "")
+    short_labels = {2: "Размер", 6: "Ш, см", 7: "В, см"}
+
+    def __init__(self):
+        super().__init__(0, len(self.labels))
+        self.setObjectName("resizerTable")
+        self.setHorizontalHeaderLabels(self.labels)
+        self.setWordWrap(False)
+        self.verticalHeader().hide()
+        self.verticalHeader().setDefaultSectionSize(t.FIELD_HEIGHT)
+        header = self.horizontalHeader()
+        header.setMinimumSectionSize(t.DENSE_TARGET)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        self._compact = None
+
+    build_row = None
+
+    def cellWidget(self, row, column):
+        if self.build_row and 0 <= row < self.rowCount() and super().cellWidget(row, 0) is None:
+            self.build_row(row)
+            for index in (0, 3, 4, 5, 8):
+                widget = super().cellWidget(row, index)
+                if widget is not None:
+                    widget.setGeometry(self.visualRect(self.model().index(row, index)))
+        return super().cellWidget(row, column)
+
+    def paintEvent(self, event):
+        # Create editors only for rows entering the viewport.
+        if self.build_row:
+            first = max(0, self.rowAt(0))
+            last = self.rowAt(self.viewport().height() - 1)
+            for row in range(first, self.rowCount() if last < 0 else last + 1):
+                self.cellWidget(row, 0)
+        super().paintEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        available = self.viewport().width()
+        compact = available < sum(t.RESIZER_COLUMNS) + t.RESIZER_FILE_MINIMUM
+        if compact != self._compact:
+            self._compact = compact
+            for column, short in self.short_labels.items():
+                item = self.horizontalHeaderItem(column)
+                item.setText(short if compact else self.labels[column])
+                item.setToolTip(self.labels[column])
+            widths = t.RESIZER_COMPACT_COLUMNS if compact else t.RESIZER_COLUMNS
+            for column, width in enumerate(widths):
+                if width:
+                    self.setColumnWidth(column, max(width, self.horizontalHeader().sectionSizeHint(column)))
+        occupied = sum(self.columnWidth(i) for i in range(self.columnCount()) if i != 1)
+        self.setColumnWidth(1, max(t.RESIZER_FILE_MINIMUM, available - occupied))
+
+
 class ResizerPage(QWidget):
     def __init__(self, parent=None, *, workflow=None):
         super().__init__(parent)
@@ -265,6 +341,7 @@ class ResizerPage(QWidget):
         self._auto_candidate_paths = set()
         self.worker = None
         self._running_direction = None
+        self.mug_export_running = lambda key: False
         self._closing = False
         self.mockups = MockupImages(self)
         self.mockups.ready.connect(self._hover_ready)
@@ -306,7 +383,17 @@ class ResizerPage(QWidget):
         main = QVBoxLayout(self.work_area)
         inset(main, t.PAGE_INSET)
         main.setSpacing(t.ITEM_GAP)
+        header = QHBoxLayout()
+        title = QLabel("RexResizer")
+        title.setObjectName("pageTitle")
+        header.addWidget(title, 1)
+        self.add_folder = QPushButton("Добавить папку")
+        equip_icon(self.add_folder, "folder", "Добавить папку принтов")
+        self.add_folder.clicked.connect(self._import_folder)
+        header.addWidget(self.add_folder)
+        main.addLayout(header)
         top = ActionBar()
+        top.setObjectName("mainToolbar")
         top.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self.database_button = QPushButton("База принтов")
         equip_icon(self.database_button, "database", "База принтов")
@@ -320,8 +407,8 @@ class ResizerPage(QWidget):
         top.leading.addWidget(clear_button)
         main.addWidget(top)
 
-        self.global_store = QComboBox()
-        self.global_type = QComboBox()
+        self.global_store = ElidedComboBox()
+        self.global_type = ElidedComboBox()
         for caption, combo, width in (
             ("Магазин для всех:", self.global_store, t.RESIZER_TOOLBAR_STORE_WIDTH),
             ("Тип для всех:", self.global_type, t.RESIZER_TOOLBAR_TYPE_WIDTH),
@@ -329,7 +416,6 @@ class ResizerPage(QWidget):
             label = QLabel(caption)
             label.setBuddy(combo)
             combo.setFixedWidth(width)
-            combo.currentTextChanged.connect(combo.setToolTip)
             top.leading.addWidget(label)
             top.leading.addWidget(combo)
         self.global_store.currentTextChanged.connect(self.apply_global_store)
@@ -354,10 +440,7 @@ class ResizerPage(QWidget):
         self.warning_banner = QLabel()
         self.warning_banner.setWordWrap(True)
         self.warning_banner.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self.warning_banner.setStyleSheet(
-            f'background: {t.WARNING_SURFACE}; color: {t.WARNING}; '
-            f'border-radius: {t.RADIUS_CONTROL}px; padding: {t.ITEM_GAP}px;'
-        )
+        set_ui(self.warning_banner, role="message", tone="warning")
         self.warning_banner.hide()
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -365,12 +448,24 @@ class ResizerPage(QWidget):
         self.folder_panel = QWidget()
         side = QVBoxLayout(self.folder_panel)
         side.setContentsMargins(0, 0, t.ITEM_GAP, 0)
-        side.addWidget(QLabel("Папки"))
+        side.addWidget(QLabel("Поставки"))
         self.folder_list = QListWidget()
+        self.folder_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.folder_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.folder_list.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
         self.folder_list.currentRowChanged.connect(self._on_folder_selected)
         self.folder_list.itemChanged.connect(self._folder_check_changed)
         side.addWidget(self.folder_list)
+        self.bypass_toggle = set_ui(QPushButton(), role="secondary")
+        self.bypass_toggle.setCheckable(True)
+        self.bypass_toggle.toggled.connect(self._show_bypass)
+        self.bypass_list = QListWidget()
+        self.bypass_list.setAccessibleName("Поставки без ресайза")
+        self.bypass_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.bypass_list.itemChanged.connect(self._bypass_checked)
+        side.addWidget(self.bypass_toggle)
+        side.addWidget(self.bypass_list)
+        self._show_bypass(False)
         self.exclude_tag_button = QPushButton('Исключить [обозначение]')
         self.exclude_tag_button.setToolTip('Не загружать автоматически папки с таким обозначением в названии')
         self.exclude_tag_button.clicked.connect(self._exclude_selected_folder_tag)
@@ -381,21 +476,9 @@ class ResizerPage(QWidget):
         remove_folder.clicked.connect(self._remove_selected_folder)
         side.addWidget(remove_folder)
         splitter.addWidget(self.folder_panel)
-        self.table = QTableWidget(0, 9)
-        self.table.setObjectName("resizerTable")
-        self.table.setHorizontalHeaderLabels(["", "Файл", "Размер футболки", "Магазин", "Тип", "Расположение", "Ширина (см)", "Высота (см)", ""])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for column in range(2, self.table.columnCount()):
-            self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        self.table.setColumnWidth(2, self.table.horizontalHeader().sectionSizeHint(2))
-        self.table.horizontalHeader().setMinimumSectionSize(t.DENSE_TARGET)
-        self.table.verticalHeader().setFixedWidth(t.ICON_SIZE)
+        self.table = _PrintTable()
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        self.table.verticalHeader().setDefaultSectionSize(t.FIELD_HEIGHT)
         self.table.itemChanged.connect(self._on_item_changed)
         right_panel = QWidget()
         right = QVBoxLayout(right_panel)
@@ -403,13 +486,17 @@ class ResizerPage(QWidget):
         right.addWidget(self.warning_banner)
         self.special_warning = QLabel()
         self.special_warning.setWordWrap(True)
-        self.special_warning.setStyleSheet(self.warning_banner.styleSheet())
+        set_ui(self.special_warning, role="message", tone="warning")
         self.special_warning.hide()
         right.addWidget(self.special_warning)
         self.choose_special_anchor = set_ui(QPushButton("Выбрать исходный размер"), role="secondary")
         self.choose_special_anchor.clicked.connect(self._choose_special_anchor)
         self.choose_special_anchor.hide()
         right.addWidget(self.choose_special_anchor, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.table.setAccessibleName("Параметры принтов")
+        self.empty = EmptyState("resizer", "Добавьте принты",
+                                "Перетащите изображения сюда или добавьте папку с принтами.")
+        QVBoxLayout(self.table.viewport()).addWidget(self.empty)
         right.addWidget(self.table)
         splitter.addWidget(right_panel)
         splitter.setStretchFactor(1, 1)
@@ -445,6 +532,7 @@ class ResizerPage(QWidget):
         self.global_type.blockSignals(False)
         self.global_type.setToolTip(self.global_type.currentText())
 
+    @database.batch_read()
     def refresh_settings(self):
         self._closing = False
         self.watcher.blockSignals(False)
@@ -465,25 +553,47 @@ class ResizerPage(QWidget):
                         if data.get("trigu_shop") and not data.get("store_selected"):
                             preset = config_manager.preset_for_supply(data["supply_store"], data["trigu_shop"], config)
                             self._set_store(data, preset, config)
-        self._render()
         self._configure_auto_read()
-        self.refresh_directions()
+        if self.workflow:
+            self.refresh_directions()
+        else:
+            self._render()
 
+    @database.batch_read()
     def refresh_directions(self):
         if not self.workflow:
             return
-        jobs = self.workflow.directions_for(WorkflowStage.RESIZER_REVIEW)
+        jobs = []
+        bypass = []
+        for job in self.workflow.jobs_for(WorkflowStage.ROUTING):
+            for run in job.direction_runs:
+                if run.stage == WorkflowStage.RESIZER_REVIEW:
+                    jobs.append((job, run))
+                elif self.workflow.can_add_resize(run):
+                    bypass.append((job, run))
+        self.bypass_list.clear()
+        for job, run in sorted(bypass, key=lambda pair: pair[0].file_name.casefold()):
+            title = f"{job.file_name} · {run.name}"
+            item = StatusListItem(title)
+            item.setData(Qt.ItemDataRole.UserRole, (job.job_id, run.key))
+            item.setToolTip(f"{title}\n{', '.join(run.categories)}\n{run.final_path}\nОтметьте, чтобы добавить ресайз")
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            self.bypass_list.addItem(item)
+        if not bypass:
+            self.bypass_toggle.setChecked(False)
+        self._show_bypass(self.bypass_toggle.isChecked())
         wanted = {(job.job_id, run.key) for job, run in jobs}
         self.folder_groups[:] = [
             group for group in self.folder_groups
             if not group.get("direction") or group["direction"] in wanted
         ]
         existing = {group.get("direction") for group in self.folder_groups}
+        config = config_manager.load_config()
         for job, run in jobs:
             key = (job.job_id, run.key)
             if key in existing:
                 continue
-            config = config_manager.load_config()
             supply_store = job.store if job.store != "Не определён" else ""
             trigu_shop = job.articles_state.get("trigu_shop") or (
                 supply_store if job.articles_state.get("trigu_number") else ""
@@ -512,8 +622,30 @@ class ResizerPage(QWidget):
                 'name': f"{job.file_name} · {run.name}", 'files': files,
                 'blocked_files': [item['name'] for item in files if item.get('unsupported')],
             })
-        self._refresh_sidebar()
+        self._refresh_sidebar({(job.job_id, run.key): run for job, run in jobs})
         self._render()
+
+    def _show_bypass(self, expanded):
+        count = self.bypass_list.count()
+        self.bypass_toggle.setVisible(bool(count))
+        self.bypass_toggle.setText(f"{'▾' if expanded else '▸'} Без ресайза ({count})")
+        self.bypass_list.setVisible(bool(count) and expanded)
+
+    def _bypass_checked(self, item):
+        if item.checkState() == Qt.CheckState.Checked:
+            key = item.data(Qt.ItemDataRole.UserRole)
+            QTimer.singleShot(0, lambda: self._toggle_resize(key, True))
+
+    def _toggle_resize(self, key, enabled):
+        try:
+            if self._running_direction == key or self.mug_export_running(key):
+                raise ValueError("Дождитесь завершения обработки.")
+            self.workflow.set_optional_resize(*key, enabled)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "RexResizer", str(error))
+        self.refresh_directions()
+        if enabled:
+            self.select_direction(*key)
 
     def select_direction(self, job_id, key):
         group = next((group for group in self.folder_groups if group.get("direction") == (job_id, key)), None)
@@ -598,6 +730,11 @@ class ResizerPage(QWidget):
             event.acceptProposedAction()
         else:
             event.ignore()
+
+    def _import_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Добавить папку принтов")
+        if folder:
+            self.add_paths([folder])
 
     def add_paths(self, paths) -> bool:
         with operation("RESIZER", "Импорт папок и файлов") as diagnostic:
@@ -903,6 +1040,7 @@ class ResizerPage(QWidget):
             'unsupported': True, 'format': Path(path).suffix.lstrip('.').upper(),
         }
 
+    @database.batch_read()
     def _add_folders(self, folders, automatic=False, processed_paths=None):
         processed_paths = set(processed_paths or [])
         known = {group['path'] for group in self.folder_groups}
@@ -959,8 +1097,11 @@ class ResizerPage(QWidget):
         self._update_warning_banner()
 
     def _add_single_files(self, paths):
+        if not paths:
+            return
         existing = {data['path'] for data in self.single_files}
-        self.single_files.extend(self._make_data(os.path.abspath(path)) for path in paths if os.path.abspath(path) not in existing)
+        config = config_manager.load_config()
+        self.single_files.extend(self._make_data(os.path.abspath(path), config=config) for path in paths if os.path.abspath(path) not in existing)
         self._refresh_sidebar()
         self._render()
 
@@ -980,7 +1121,7 @@ class ResizerPage(QWidget):
         return cleaned or selected.group(1).strip()
 
     def _sidebar_visible(self):
-        return len(self.folder_groups) >= 2 or any(
+        return bool(self.bypass_list.count()) or len(self.folder_groups) >= 2 or any(
             group.get('automatic') or group.get('blocked_files') or group.get('processed') or group.get('direction')
             for group in self.folder_groups
         )
@@ -992,7 +1133,7 @@ class ResizerPage(QWidget):
             return self.single_files
         return self.single_files + [data for group in self.folder_groups for data in group['files']]
 
-    def _refresh_sidebar(self):
+    def _refresh_sidebar(self, runs=None):
         self.folder_groups.sort(key=lambda group: (
             1 if group.get('blocked_files') else 2 if group.get('processed') else 0,
             group['name'].casefold(),
@@ -1008,11 +1149,12 @@ class ResizerPage(QWidget):
             self.active_group = None
             self.folder_list.blockSignals(False)
             return
-        if self.active_group not in self.folder_groups and self.active_group != 'single':
-            self.active_group = self.folder_groups[0]
+        if self.active_group not in self.folder_groups and not (self.active_group == 'single' and self.single_files):
+            self.active_group = self.folder_groups[0] if self.folder_groups else ('single' if self.single_files else None)
         for group in self.folder_groups:
+            run = None
             if group.get('direction'):
-                run = self._direction_run(group['direction'])[1]
+                run = runs.get(group["direction"]) if runs is not None else self._direction_run(group['direction'])[1]
                 ready = bool(run and self.workflow.outputs_ready(run))
                 status = "Проверьте результат" if ready else "Ожидает ресайза"
                 if run and run.error:
@@ -1026,15 +1168,19 @@ class ResizerPage(QWidget):
                 status, prefix = 'Временно исключена', ''
             else:
                 status, prefix = 'Готова к обработке', ''
-            self.folder_list.addItem(prefix + group['name'])
-            item = self.folder_list.item(self.folder_list.count() - 1)
+            item = StatusListItem(prefix + group['name'])
+            self.folder_list.addItem(item)
             item.setData(Qt.ItemDataRole.UserRole, group['path'])
-            item.setToolTip(status)
-            if group.get('blocked_files') or group.get('direction'):
+            item.setToolTip(f"{group['name']}\n{status}")
+            if run and run.optional_resize and not run.tool_outputs:
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked)
+                item.setToolTip(item.toolTip() + "\nСнимите галочку, чтобы вернуть в «Без ресайза»")
+            elif group.get('blocked_files') or group.get('direction'):
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
                 item.setData(Qt.ItemDataRole.CheckStateRole, None)
                 if group.get('blocked_files'):
-                    item.setForeground(QColor(t.WARNING))
+                    item.tone = "WARNING"
             else:
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(
@@ -1042,19 +1188,27 @@ class ResizerPage(QWidget):
                     else Qt.CheckState.Checked
                 )
             if group.get('processed') and not group.get('blocked_files'):
-                item.setForeground(QColor(t.SUCCESS))
+                item.tone = "SUCCESS"
         if self.single_files:
             self.folder_list.addItem('Отдельные файлы')
-        selected = len(self.folder_groups) if self.active_group == 'single' else self.folder_groups.index(self.active_group)
+        selected = -1
+        if self.active_group == 'single':
+            selected = len(self.folder_groups)
+        elif self.active_group:
+            selected = self.folder_groups.index(self.active_group)
         self.folder_list.setCurrentRow(selected)
         self.folder_list.blockSignals(False)
         self._sync_exclude_tag_button()
         self._update_warning_banner()
 
     def _folder_check_changed(self, item):
-        path = item.data(Qt.ItemDataRole.UserRole)
-        group = next((value for value in self.folder_groups if value['path'] == path), None)
-        if not group:
+        row = self.folder_list.row(item)
+        if not 0 <= row < len(self.folder_groups):
+            return
+        group = self.folder_groups[row]
+        if key := group.get('direction'):
+            if item.checkState() == Qt.CheckState.Unchecked:
+                QTimer.singleShot(0, lambda: self._toggle_resize(key, False))
             return
         if group.get('processed') and item.checkState() == Qt.CheckState.Checked:
             group['processed'] = False
@@ -1082,7 +1236,7 @@ class ResizerPage(QWidget):
         if row < 0:
             return
         self.active_group = 'single' if self.single_files and row == len(self.folder_groups) else self.folder_groups[row]
-        self._render()
+        self._render(switching=True)
         self._sync_exclude_tag_button()
         self._update_warning_banner()
 
@@ -1115,9 +1269,11 @@ class ResizerPage(QWidget):
             self._remove_group(self.folder_groups[row])
 
     def _select_group(self, group):
-        self.active_group = group
-        self._refresh_sidebar()
-        self._render()
+        if self.folder_panel.isHidden():
+            self.active_group = group
+            self._render(switching=True)
+        else:
+            self.folder_list.setCurrentRow(self.folder_groups.index(group))
 
     def _remove_group(self, group):
         if group.get('direction'):
@@ -1150,15 +1306,20 @@ class ResizerPage(QWidget):
         self._refresh_watched_folders()
         self._update_warning_banner()
 
-    def _render(self):
+    def _render(self, *, switching=False):
         self._dismiss_mockup()
-        source_photos = self._articles_photo_keys()
-        self.mockups.retain_routes({
-            *(group["direction"] for group in self.folder_groups if group.get("direction")),
-            *(key[0] for key in source_photos.values()),
-        })
+        if not switching:
+            self._source_photos = self._articles_photo_keys() if self.single_files or any(
+                not group.get("direction") for group in self.folder_groups
+            ) else {}
+            self.mockups.retain_routes({
+                *(group["direction"] for group in self.folder_groups if group.get("direction")),
+                *(key[0] for key in self._source_photos.values()),
+            })
+        source_photos = getattr(self, "_source_photos", {})
         config = config_manager.load_config()
-        self._refresh_special_sizes(config)
+        if not switching:
+            self._refresh_special_sizes(config)
         colors = {}
         for category in ('types', 'placements'):
             saved_colors = config.get('value_colors', {}).get(category, {})
@@ -1167,15 +1328,43 @@ class ResizerPage(QWidget):
                 for name, color in saved_colors.items()
                 if config_manager.normalize_value_name(name) and color
             }
-        self.table.blockSignals(True)
-        self.table.setRowCount(0)
-        for row, data in enumerate(self._shown_files()):
-            self.table.insertRow(row)
-            photo_key = data.get("photo_key")
-            if photo_key is None and source_photos:
-                photo_key = source_photos.get(Path(data["path"]).resolve())
-            self._add_row(row, data, config, colors, photo_key)
-        self.table.blockSignals(False)
+        files = self._shown_files()
+        self.empty.setVisible(not files)
+        blocked = self.table.blockSignals(True)
+        updates = self.table.updatesEnabled()
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.build_row = None
+            unsupported = any(data.get("unsupported") for data in files)
+            reuse = switching and not unsupported and not getattr(self, "_has_unsupported", False)
+            self._has_unsupported = unsupported
+            if not reuse:
+                self.table.setRowCount(0)
+            else:
+                self.table.setCurrentCell(-1, -1)
+                self.table.scrollToTop()
+            self.table.setRowCount(len(files))
+            for row, data in enumerate(files):
+                if data.get("unsupported"):
+                    self._add_unsupported_row(row, data)
+                    continue
+                self._add_print_items(row, data)
+
+            def build_row(row):
+                data = files[row]
+                photo_key = data.get("photo_key")
+                if photo_key is None and source_photos:
+                    photo_key = source_photos.get(Path(data["path"]).resolve())
+                self._add_row(row, data, config, colors, photo_key)
+
+            if reuse:
+                for row in range(len(files)):
+                    if self.table.cellWidget(row, 0) is not None:
+                        build_row(row)
+            self.table.build_row = build_row
+        finally:
+            self.table.blockSignals(blocked)
+            self.table.setUpdatesEnabled(updates)
         self._update_special_warning()
         self._sync_global_type(config)
         self._update_direction_controls()
@@ -1319,10 +1508,8 @@ class ResizerPage(QWidget):
             if len(keys) == 1 and keys[0][2]
         }
 
-    def _combo(self, values, current, color_category=None, initial_color=None, *, combo_type=QComboBox):
+    def _combo(self, values, current, color_category=None, initial_color=None, *, combo_type=CellComboBox):
         combo = combo_type()
-        combo.setObjectName("resizerCellCombo")
-        combo.setProperty("resizerMainCell", True)
         combo.addItems(values)
         if current and combo.findText(current) < 0: combo.addItem(current)
         combo.setCurrentText(current)
@@ -1343,82 +1530,113 @@ class ResizerPage(QWidget):
         if not color:
             combo.setStyleSheet("")
             return
-        combo.setStyleSheet(
-            f"QComboBox {{ background-color: {color}; color: {t.ON_ACCENT}; }}"
-            f'QComboBox[keyboardFocus="true"] {{ background-color: {t.KEYBOARD_FOCUS}; color: {t.TEXT}; }}'
-        )
+        background = QColor(color)
+        channels = (background.redF(), background.greenF(), background.blueF())
+        linear = [v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in channels]
+        luminance = sum(value * weight for value, weight in zip(linear, (.2126, .7152, .0722)))
+        foreground = t.NEUTRAL[8] if luminance > .20 else t.NEUTRAL[100]
+        combo.setStyleSheet(f"QComboBox {{ background-color: {color}; color: {foreground}; }}")
 
-    def _add_row(self, row, data, config, colors, photo_key=None):
-        if data.get('unsupported'):
-            self._add_unsupported_row(row, data)
-            return
-        preview = QPushButton()
-        equip_icon(preview, "photo", "Предпросмотр", icon_only=True)
-        set_ui(preview, role="icon")
-        preview.setFixedSize(t.DENSE_TARGET, t.DENSE_TARGET)
-        preview.mockup_source = (data['path'], photo_key)
-        preview.photo_key = photo_key
-        preview.setToolTip("")
-        preview.installEventFilter(self)
-        preview.clicked.connect(lambda _, item=data: self.show_image_preview(
-            item['path'], item['base'], self._history_scope(item), photo_key=photo_key,
-        ))
-        self.table.setCellWidget(row, 0, preview)
+    def _add_print_items(self, row, data):
         filename = QTableWidgetItem(data["name"])
         filename.setToolTip(f'{data["name"]}\n{data["store"]}' if data["store"] else data["name"])
         self.table.setItem(row, 1, filename)
         size_item = QTableWidgetItem(data['size'])
         size_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         self.table.setItem(row, 2, size_item)
-        current_store = data["store"] if data["store"] in self.stores else ""
-        shop = self._combo(["", *self.stores], current_store, combo_type=StorePresetComboBox)
-        shop.setAccessibleName("Магазин")
-        shop.setToolTip(shop.currentText() or "Выберите магазин, чтобы применить его пресет")
-        shop.currentTextChanged.connect(lambda value, item=data: self._store_changed(item, value))
-        self.table.setCellWidget(row, 3, shop)
+        for column, axis in enumerate(AXES, start=6):
+            item = StatusCell(data[axis])
+            self.table.setItem(row, column, item)
+            self._set_dimension_warning(item, data)
 
+    def _add_row(self, row, data, config, colors, photo_key=None):
+        if data.get('unsupported'):
+            self._add_unsupported_row(row, data)
+            return
         store_config = config["stores"].get(data["store"], {})
         types = store_config.get("types", config_manager.DEFAULT_TYPES)
         places = store_config.get("placements", config_manager.DEFAULT_PLACEMENTS)
         display_type = SPECIAL_TYPE if data.get("special_active") else data["type"]
+        current_store = data["store"] if data["store"] in self.stores else ""
+        preview = QTableWidget.cellWidget(self.table, row, 0)
+        if preview is not None:
+            preview.print_data = data
+            preview.mockup_source = (data["path"], photo_key)
+            preview.photo_key = photo_key
+            for column, choices, current, category in (
+                (3, ["", *self.stores], current_store, None),
+                (4, types, display_type, "types"),
+                (5, places, data["placement"], "placements"),
+            ):
+                combo = self.table.cellWidget(row, column)
+                values = list(choices)
+                if current and current not in values:
+                    values.append(current)
+                blocked = combo.blockSignals(True)
+                if values != [combo.itemText(i) for i in range(combo.count())]:
+                    combo.clear()
+                    combo.addItems(values)
+                combo.setCurrentText(current)
+                combo.blockSignals(blocked)
+                if category:
+                    color = colors[category].get(config_manager.normalize_value_name(current))
+                    if combo.styleSheet() or color:
+                        self._set_combo_color(combo, color)
+                else:
+                    combo.setToolTip(current or "Выберите магазин, чтобы применить его пресет")
+            self.table.cellWidget(row, 8).setEnabled(not self._active_direction())
+            return
+        preview = QPushButton()
+        preview.print_data = data
+        equip_icon(preview, "photo", "Предпросмотр", icon_only=True)
+        set_ui(preview, role="icon", density="dense")
+        preview.mockup_source = (data['path'], photo_key)
+        preview.photo_key = photo_key
+        preview.setToolTip("")
+        preview.installEventFilter(self)
+        preview.clicked.connect(lambda _: self.show_image_preview(
+            preview.print_data["path"], preview.print_data["base"],
+            self._history_scope(preview.print_data), photo_key=preview.photo_key,
+        ))
+        self.table.setCellWidget(row, 0, preview)
+        shop = self._combo(["", *self.stores], current_store, combo_type=StorePresetComboBox)
+        shop.setAccessibleName("Магазин")
+        shop.setToolTip(shop.currentText() or "Выберите магазин, чтобы применить его пресет")
+        shop.currentTextChanged.connect(lambda value: self._store_changed(preview.print_data, value))
+        self.table.setCellWidget(row, 3, shop)
+
         type_color = colors['types'].get(config_manager.normalize_value_name(display_type))
         image_type = self._combo(types, display_type, 'types', type_color)
-        image_type.currentTextChanged.connect(lambda value, item=data: self._field_changed(item, 'type', value))
+        image_type.setAccessibleName("Тип принта")
+        image_type.currentTextChanged.connect(lambda value: self._field_changed(preview.print_data, 'type', value))
         self.table.setCellWidget(row, 4, image_type)
         placement_color = colors['placements'].get(config_manager.normalize_value_name(data['placement']))
         placement = self._combo(places, data['placement'], 'placements', placement_color)
-        placement.currentTextChanged.connect(lambda value, item=data: self._field_changed(item, 'placement', value))
+        placement.setAccessibleName("Расположение принта")
+        placement.currentTextChanged.connect(lambda value: self._field_changed(preview.print_data, 'placement', value))
         self.table.setCellWidget(row, 5, placement)
-        for column, axis in enumerate(AXES, start=6):
-            item = QTableWidgetItem(data[axis])
-            self.table.setItem(row, column, item)
-            self._set_dimension_warning(item, data)
         remove = QPushButton('×')
         set_ui(remove, role="destructive", density="dense")
-        remove.setFixedSize(t.DENSE_TARGET, t.DENSE_TARGET)
         remove.setAccessibleName("Удалить файл из списка")
         remove.setToolTip('Удалить файл из списка')
-        remove.clicked.connect(lambda _, item=data: self._remove_file(item))
+        remove.clicked.connect(lambda _: self._remove_file(preview.print_data))
         remove.setEnabled(not self._active_direction())
         self.table.setCellWidget(row, 8, remove)
 
     def _add_unsupported_row(self, row, data):
-        preview = QPushButton('—')
-        preview.setFixedSize(t.DENSE_TARGET, t.DENSE_TARGET)
+        preview = set_ui(QPushButton("—"), role="icon", density="dense")
         preview.setEnabled(False)
         self.table.setCellWidget(row, 0, preview)
         values = [data['name'], data.get('format', ''), '', '', '', '', '']
         for column, value in enumerate(values, start=1):
-            item = QTableWidgetItem(str(value))
+            item = StatusCell(str(value))
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            item.setForeground(QColor(t.WARNING))
-            item.setBackground(QColor(t.WARNING_SURFACE))
+            item.tone = "WARNING"
             if column == 2:
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.table.setItem(row, column, item)
         remove = QPushButton('×')
         set_ui(remove, role="destructive", density="dense")
-        remove.setFixedSize(t.DENSE_TARGET, t.DENSE_TARGET)
         remove.setAccessibleName("Убрать неподдерживаемый файл из списка")
         remove.setToolTip('Убрать неподдерживаемый файл из списка')
         remove.clicked.connect(lambda _, item=data: self._remove_file(item))
@@ -1531,17 +1749,19 @@ class ResizerPage(QWidget):
 
     def _update_special_cells(self):
         self.table.blockSignals(True)
+        colors = config_manager.get_value_colors("types")
         for row, data in enumerate(self._shown_files()):
             if data.get("unsupported"):
                 continue
-            combo = self.table.cellWidget(row, 4)
-            image_type = SPECIAL_TYPE if data["special_active"] else data["type"]
-            combo.blockSignals(True)
-            if combo.findText(image_type) < 0:
-                combo.addItem(image_type)
-            combo.setCurrentText(image_type)
-            combo.blockSignals(False)
-            self._apply_combo_color(combo, "types", image_type)
+            combo = QTableWidget.cellWidget(self.table, row, 4)
+            if combo is not None:
+                image_type = SPECIAL_TYPE if data["special_active"] else data["type"]
+                combo.blockSignals(True)
+                if combo.findText(image_type) < 0:
+                    combo.addItem(image_type)
+                combo.setCurrentText(image_type)
+                combo.blockSignals(False)
+                self._set_combo_color(combo, colors.get(config_manager.normalize_value_name(image_type)))
             for column, axis in enumerate(AXES, start=6):
                 item = self.table.item(row, column)
                 item.setText(data[axis])
@@ -1553,7 +1773,7 @@ class ResizerPage(QWidget):
     def _set_dimension_warning(item, data):
         issues = data.get("special_issues", ())
         item.setToolTip("\n".join(issues))
-        item.setBackground(QColor(t.WARNING_SURFACE) if issues else QColor())
+        item.tone = "WARNING" if issues else None
 
     def _remove_file(self, data):
         for group in self.folder_groups:
@@ -1790,6 +2010,7 @@ class ResizerPage(QWidget):
             self.progress.setMaximum(len(tasks))
             self.progress.setValue(0)
             self.progress.show()
+            self.add_folder.setEnabled(False)
             self.process_current.setEnabled(False)
             self.process_all.setEnabled(False)
             if self.worker is not None:
@@ -1815,6 +2036,7 @@ class ResizerPage(QWidget):
         if self._closing:
             return
         self.progress.hide()
+        self.add_folder.setEnabled(True)
         self.process_current.setEnabled(True)
         self.process_all.setEnabled(True)
         direction = self._running_direction

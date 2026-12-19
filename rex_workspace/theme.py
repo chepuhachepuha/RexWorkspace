@@ -2,14 +2,16 @@
 
 from functools import lru_cache
 from math import ceil
+import sys
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFontDatabase, QIcon, QPalette, QTextOption
+from PySide6.QtCore import QEvent, QObject, QRectF, QSettings, QSize, Qt, QTimer
+from PySide6.QtGui import QBrush, QColor, QFontDatabase, QFontInfo, QIcon, QIconEngine, QKeySequence, QPainter, QPalette, QPixmap, QShortcut, QTextOption
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QApplication, QBoxLayout, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QProxyStyle, QPushButton, QScrollArea, QSizePolicy, QStyle, QTextEdit, QWidget
+from PySide6.QtWidgets import QApplication, QBoxLayout, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QLineEdit, QListWidgetItem, QTableWidgetItem, QProxyStyle, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyleOptionComboBox, QStylePainter, QTextEdit, QVBoxLayout, QWidget
 
 from . import design_tokens as t
+from .app_paths import APP_DIR
 
 
 ASSETS = Path(__file__).with_name("assets")
@@ -28,6 +30,34 @@ def set_ui(widget, *, role=None, tone=None, density=None):
         style.polish(widget)
         widget.updateGeometry()
         widget.update()
+    return widget
+
+
+def label(text: str, name: str = "") -> QLabel:
+    widget = QLabel(text)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    if name:
+        widget.setObjectName(name)
+    widget.setWordWrap(True)
+    return widget
+
+
+def button(text: str, name: str = "secondaryButton") -> QPushButton:
+    widget = QPushButton(text)
+    widget.setObjectName(name)
+    widget.setCursor(Qt.CursorShape.PointingHandCursor)
+    roles = {
+        "primaryButton": "primary", "secondaryButton": "secondary",
+        "ghostButton": "ghost", "dangerButton": "destructive",
+        "dangerCompactButton": "destructive", "compactButton": "icon",
+        "articlesToolButton": "secondary", "articlesInlineButton": "tertiary",
+        "thumbnailButton": "icon",
+    }
+    set_ui(widget, role=roles.get(name, "secondary"))
+    if name in ("compactButton", "thumbnailButton", "dangerCompactButton"):
+        size = t.ICON_TARGET if name == "compactButton" else t.DENSE_TARGET
+        widget.setFixedSize(size, size)
+        set_ui(widget, density="dense" if size == t.DENSE_TARGET else "icon")
     return widget
 
 
@@ -70,19 +100,120 @@ def add_subpage_header(layout, title, on_back):
 
 
 @lru_cache
-def icon(asset):
-    return QIcon(str(ASSETS / f"{asset}.svg"))
+def _renderer(asset, color):
+    data = (ASSETS / f"{asset}.svg").read_bytes()
+    return QSvgRenderer(data.replace(b"<svg ", f'<svg fill="{color}" '.encode(), 1))
+
+
+class SymbolEngine(QIconEngine):
+    """Render the same vector at the device scale and current theme color."""
+
+    def __init__(self, asset):
+        super().__init__()
+        self.asset = asset
+
+    def clone(self):
+        return SymbolEngine(self.asset)
+
+    def paint(self, painter, rect, mode, state):
+        color = t.DISABLED_TEXT if mode == QIcon.Mode.Disabled else t.TEXT
+        _renderer(self.asset, color).render(painter, QRectF(rect))
+
+    def pixmap(self, size, mode, state):
+        result = QPixmap(size)
+        result.fill(Qt.GlobalColor.transparent)
+        with QPainter(result) as painter:
+            self.paint(painter, result.rect(), mode, state)
+        return result
+
+    def scaledPixmap(self, size, mode, state, scale):
+        result = self.pixmap(size, mode, state)
+        result.setDevicePixelRatio(scale)
+        return result
 
 
 @lru_cache
-def icon_renderer(asset):
-    return QSvgRenderer(str(ASSETS / f"{asset}.svg"))
+def icon(asset):
+    return QIcon(SymbolEngine(asset))
+
+
+class Symbol(QLabel):
+    def __init__(self, asset, size, parent=None):
+        super().__init__(parent)
+        self.asset = asset
+        self.logical_size = size
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.refresh()
+
+    def refresh(self):
+        size = QSize(self.logical_size, self.logical_size)
+        self.setPixmap(icon(self.asset).pixmap(size, self.devicePixelRatioF()))
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.DevicePixelRatioChange):
+            self.refresh()
+
+
+class StatusListItem(QListWidgetItem):
+    """Look up semantic brushes on demand so existing rows follow theme changes."""
+
+    tone = None
+
+    def data(self, role):
+        if role == Qt.ItemDataRole.ForegroundRole and self.tone:
+            return QBrush(QColor(getattr(t, self.tone)))
+        return super().data(role)
+
+
+class StatusCell(QTableWidgetItem):
+    tone = None
+
+    def data(self, role):
+        if self.tone:
+            if role == Qt.ItemDataRole.BackgroundRole:
+                return QBrush(QColor(getattr(t, self.tone + "_SURFACE")))
+            if role == Qt.ItemDataRole.ForegroundRole:
+                return QBrush(QColor(getattr(t, self.tone)))
+        return super().data(role)
+
+
+class SearchField(QLineEdit):
+    def __init__(self, prompt, parent=None):
+        super().__init__(parent)
+        self.setAccessibleName(prompt)
+        self.setPlaceholderText(prompt)
+        self.setClearButtonEnabled(True)
+        self.addAction(icon("search"), QLineEdit.ActionPosition.LeadingPosition)
+        find = QShortcut(QKeySequence.StandardKey.Find, self)
+        find.activated.connect(self.setFocus)
+        find.activated.connect(self.selectAll)
+
+
+class EmptyState(QWidget):
+    def __init__(self, asset, title, hint, action=None):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        inset(layout, t.PAGE_INSET)
+        layout.setSpacing(t.PANEL_INSET)
+        layout.addStretch()
+        layout.addWidget(Symbol(asset, t.EMPTY_ICON))
+        self.title = set_ui(QLabel(title), role="dialogTitle")
+        self.hint = QLabel(hint)
+        self.hint.setObjectName("muted")
+        for text in (self.title, self.hint):
+            text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            text.setWordWrap(True)
+            layout.addWidget(text)
+        if action:
+            layout.addWidget(action, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addStretch()
 
 
 def paint_icon(painter, asset, rect):
     box = QRectF(0, 0, t.ICON_SIZE, t.ICON_SIZE)
     box.moveCenter(rect.center())
-    icon_renderer(asset).render(painter, box)
+    _renderer(asset, t.TEXT).render(painter, box)
 
 
 class ContentHeightDialog(QDialog):
@@ -125,6 +256,34 @@ class WrappedText(QTextEdit):
             self.setFixedHeight(height)
 
 
+class ElidedComboBox(QComboBox):
+    """Shorten only the painted value, preserving the model and popup text."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.currentTextChanged.connect(self.setToolTip)
+
+    def paintEvent(self, event):
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        control = QStyle.ComplexControl.CC_ComboBox
+        field = self.style().subControlRect(control, option, QStyle.SubControl.SC_ComboBoxEditField, self)
+        space = field.width() - t.LABEL_GAP
+        if not option.currentIcon.isNull():
+            space -= option.iconSize.width() + t.LABEL_GAP
+        option.currentText = self.fontMetrics().elidedText(option.currentText, Qt.TextElideMode.ElideRight, max(0, space))
+        painter = QStylePainter(self)
+        painter.drawComplexControl(control, option)
+        painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, option)
+
+
+class CellComboBox(ElidedComboBox):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("resizerCellCombo")
+        self.setProperty("resizerMainCell", True)
+
+
 class ElidedButton(QPushButton):
     """A narrow navigation button that keeps its full accessible name."""
 
@@ -152,6 +311,7 @@ class ActionBar(QWidget):
         self.leading = self._add_group()
         self._layout.addStretch()
         self.trailing = self._add_group()
+        self.setMinimumHeight(t.TOOLBAR_HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
     def _add_group(self):
@@ -243,12 +403,40 @@ def dialog_actions(box):
     return box
 
 
+def reduced_motion():
+    if sys.platform == "darwin":
+        settings = QSettings("com.apple.universalaccess", "")
+        return settings.value("reduceMotion", False, type=bool)
+    if sys.platform == "win32":
+        import ctypes
+        enabled = ctypes.c_int()
+        if ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0):
+            return not enabled.value
+    return False
+
+
+def appearance_settings():
+    return QSettings(str(APP_DIR / "appearance.ini"), QSettings.Format.IniFormat)
+
+
+def choose_theme(mode):
+    appearance_settings().setValue("theme", mode)
+    apply_theme(QApplication.instance())
+
+
 def apply_theme(app):
     if not app.property("workspaceStyle"):
         base_style = app.style().objectName()
         app.setStyle(WorkspaceStyle(base_style))
         app.setProperty("workspaceStyle", True)
         app.installEventFilter(KeyboardFocusFill(app))
+        app.styleHints().colorSchemeChanged.connect(lambda _: apply_theme(app))
+    mode = appearance_settings().value("theme", "system")
+    dark = mode == "dark" or (mode == "system" and app.styleHints().colorScheme() != Qt.ColorScheme.Light)
+    if app.property("darkTheme") == dark:
+        return
+    app.setProperty("darkTheme", dark)
+    t.use_palette(dark)
     palette = app.palette()
     for role, color in {
         "Window": t.WINDOW, "Base": t.INSET_SURFACE, "AlternateBase": t.SURFACE,
@@ -263,9 +451,9 @@ def apply_theme(app):
     app.setPalette(palette)
     app.styleHints().setTabFocusBehavior(Qt.TabFocusBehavior.TabFocusAllControls)
     font = QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont)
-    font.setPixelSize(t.TYPE_BODY[0])
+    font.setPixelSize(max(t.TYPE_BODY[0], QFontInfo(font).pixelSize()))
     app.setFont(font)
-    app.setStyleSheet(APP_STYLE)
+    app.setStyleSheet(_stylesheet())
 
 
 def _stylesheet():
@@ -275,13 +463,13 @@ def _stylesheet():
     control, panel, small = t.RADIUS_CONTROL, t.RADIUS_PANEL, t.RADIUS_SMALL
     action_content = t.ACTION_HEIGHT - 2 * (y + b)
     field_padding = t.LABEL_GAP
-    field_content = t.FIELD_HEIGHT - 2 * (field_padding + f)
+    field_content = t.FIELD_HEIGHT - 2 * field_padding - b - f
     standard = f"""
     QWidget {{ outline: none; }}
     QMainWindow, QWidget#appRoot, QDialog {{ background: {t.WINDOW}; }}
     QFrame#sidebar, QWidget#settingsSidebar {{ background: {t.SURFACE}; }}
     QFrame#navDivider {{ background: {t.DIVIDER}; border: 0; }}
-    QLabel#brandMark {{ background: {t.ACCENT}; color: {t.ON_ACCENT}; border-radius: {panel}px;
+    QPushButton#brandMark {{ padding: 0; min-width: 0; min-height: {t.NAV_TARGET}px; border: 0; background: {t.ACCENT}; color: {t.ON_ACCENT}; border-radius: {panel}px;
         font-size: {t.TYPE_DIALOG[0]}px; font-weight: {t.WEIGHT_STRONG}; }}
     QLabel#pageTitle {{ font-size: {t.TYPE_PAGE[0]}px; min-height: {t.TYPE_PAGE[1]}px; font-weight: {t.WEIGHT_STRONG}; }}
     QLabel#dialogTitle, QLabel#detailTitle, QLabel#settingsTitle, QLabel[uiRole="dialogTitle"] {{
@@ -311,7 +499,7 @@ def _stylesheet():
     }}
     QGroupBox::title {{ subcontrol-origin: margin; left: {t.PANEL_INSET}px; padding: 0 {t.LABEL_GAP}px; }}
     QPushButton, QToolButton {{
-        color: {t.TEXT}; background: {t.SURFACE_ALT}; border: {b}px solid transparent;
+        color: {t.TEXT}; background: {t.SURFACE_ALT}; border: {b}px solid {t.DIVIDER};
         border-radius: {control}px; padding: {y}px {x}px;
         min-height: {action_content}px; font-weight: {t.WEIGHT_STRONG};
     }}
@@ -321,11 +509,11 @@ def _stylesheet():
     QPushButton:hover, QToolButton:hover {{ background: {t.HOVER}; }}
     QPushButton:pressed, QToolButton:pressed {{ background: {t.PRESSED}; }}
     QPushButton:checked, QToolButton:checked {{ background: {t.SELECTED}; }}
-    QAbstractButton[uiRole="primary"] {{ background: {t.ACCENT}; color: {t.ON_ACCENT}; }}
+    QAbstractButton[uiRole="primary"] {{ background: {t.ACCENT}; color: {t.ON_ACCENT}; border-color: transparent; }}
     QAbstractButton[uiRole="primary"]:hover {{ background: {t.ACCENT_HOVER}; }}
     QAbstractButton[uiRole="primary"]:pressed {{ background: {t.ACCENT_ACTIVE}; }}
     QAbstractButton[uiRole="tertiary"], QAbstractButton[uiRole="ghost"],
-    QPushButton#navButton, QPushButton[uiRole="icon"] {{ background: transparent; }}
+    QPushButton#navButton, QPushButton[uiRole="icon"] {{ background: transparent; border-color: transparent; }}
     QAbstractButton[uiRole="tertiary"] {{ color: {t.ACCENT}; }}
     QAbstractButton[uiRole="tertiary"]:hover, QAbstractButton[uiRole="ghost"]:hover,
     QPushButton#navButton:hover, QPushButton[uiRole="icon"]:hover {{ background: {t.HOVER}; }}
@@ -344,7 +532,15 @@ def _stylesheet():
         min-width: {t.DENSE_TARGET - 2 * b}px; min-height: {t.DENSE_TARGET - 2 * b}px; padding: 0;
     }}
     QPushButton[uiRole="icon"]:checked {{ background: {t.SELECTED}; }}
-    QPushButton#navButton:checked {{ background: {t.SELECTED}; }}
+    QPushButton#navButton:checked, QPushButton#deliveryQueueRow:checked {{
+        background: {t.SELECTED}; border-left: {t.NAV_INDICATOR}px solid {t.ACCENT};
+    }}
+    QPushButton#deliveryQueueRow {{ border-color: transparent; background: transparent; }}
+    QPushButton#deliveryQueueRow:hover:!checked {{ background: {t.HOVER}; }}
+    QLabel[uiRole="message"] {{ padding: {t.ITEM_GAP}px; border-radius: {control}px; }}
+    QCheckBox:hover, QRadioButton:hover {{ background: {t.HOVER}; }}
+    QCheckBox:pressed, QRadioButton:pressed {{ background: {t.PRESSED}; }}
+    QLineEdit:hover:!focus, QComboBox:hover:!focus {{ border-bottom-color: {t.TEXT}; }}
     QPushButton#deliveryQueueRow, QPushButton#supplyCard, QPushButton#subtypeHeader, QPushButton#storeHeader {{
         min-width: 0; text-align: left;
     }}
@@ -353,17 +549,34 @@ def _stylesheet():
         color: {t.DISABLED_TEXT}; background: {t.SURFACE}; border-color: transparent;
     }}
     QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateTimeEdit, QTextEdit, QPlainTextEdit {{
-        background: {t.SURFACE_ALT}; color: {t.TEXT}; border: {f}px solid transparent;
+        background: {t.SURFACE_ALT}; color: {t.TEXT}; border: {b}px solid {t.DIVIDER};
+        border-bottom: {f}px solid {t.CONTROL_MARK};
         border-radius: {control}px; padding: {field_padding}px {t.ITEM_GAP}px;
         min-height: {field_content}px; selection-background-color: {t.SELECTED}; selection-color: {t.TEXT};
     }}
-    QComboBox QLineEdit {{ border: 0; padding: 0; background: transparent; }}
+    QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus, QTextEdit:focus, QPlainTextEdit:focus {{
+        border-bottom-color: {t.ACCENT};
+    }}
+    QLineEdit[uiTone="danger"], QComboBox[uiTone="danger"] {{ border-bottom-color: {t.DANGER}; }}
+    QLineEdit QToolButton {{ min-width: 0; min-height: 0; padding: 0; border: 0; background: transparent; }}
+    QComboBox QLineEdit, QAbstractSpinBox QLineEdit {{ border: 0; padding: 0; min-height: 0; background: transparent; }}
     QTextEdit[uiRole="wrappedText"] {{ padding: 0; min-height: 0; background: transparent; border-color: transparent; }}
     QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
     QDateTimeEdit:disabled, QTextEdit:disabled, QPlainTextEdit:disabled {{ color: {t.DISABLED_TEXT}; background: {t.SURFACE}; }}
-    QComboBox {{ padding-right: {t.LARGE_GAP}px; }}
-    QComboBox::drop-down {{ border: 0; width: {t.LARGE_GAP}px; }}
-    QComboBox::down-arrow {{ image: url("{ASSETS / 'tree-chevron-down.svg'}"); width: {t.ICON_SIZE}px; height: {t.ICON_SIZE}px; }}
+    QComboBox {{ padding-right: {t.LABEL_GAP}px; }}
+    QDoubleSpinBox, QDateEdit {{ padding-right: {t.LARGE_GAP}px; }}
+    QComboBox::drop-down, QDateEdit::drop-down {{ border: 0; width: {t.LARGE_GAP}px; }}
+    QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
+        subcontrol-origin: padding; width: {t.LARGE_GAP}px; border: 0; background: transparent;
+    }}
+    QDoubleSpinBox::up-button {{ subcontrol-position: top right; }}
+    QDoubleSpinBox::down-button {{ subcontrol-position: bottom right; }}
+    QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{ background: {t.HOVER}; }}
+    QDoubleSpinBox::up-button:pressed, QDoubleSpinBox::down-button:pressed {{ background: {t.PRESSED}; }}
+    QDoubleSpinBox::up-arrow {{ image: url("{ASSETS / 'tree-chevron-up.svg'}"); width: {t.ICON_SIZE}px; height: {t.ICON_SIZE}px; }}
+    QPushButton::menu-indicator {{ image: url("{ASSETS / 'tree-chevron-down.svg'}");
+        width: {t.ICON_SIZE}px; height: {t.ICON_SIZE}px; subcontrol-position: center right; }}
+    QComboBox::down-arrow, QDateEdit::down-arrow, QDoubleSpinBox::down-arrow {{ image: url("{ASSETS / 'tree-chevron-down.svg'}"); width: {t.ICON_SIZE}px; height: {t.ICON_SIZE}px; }}
     QCheckBox, QRadioButton {{
         spacing: {t.ITEM_GAP}px; min-height: {t.DENSE_TARGET - 2 * f}px;
         border: {f}px solid transparent; border-radius: {small}px;
@@ -397,10 +610,15 @@ def _stylesheet():
     QAbstractItemView::item {{ padding: {t.LABEL_GAP}px {t.ITEM_GAP}px; min-height: {t.ROW_HEIGHT - 2 * t.LABEL_GAP}px; }}
     QAbstractItemView::item:selected {{ background: {t.SELECTED}; color: {t.TEXT}; }}
     QAbstractItemView::item:hover:!selected {{ background: {t.HOVER}; }}
+    QSplitter::handle {{ background: transparent; }}
+    QSplitter::handle:hover {{ background: {t.DIVIDER}; }}
+    QTableView > QWidget > QLineEdit {{ min-height: 0; padding: 0 {t.LABEL_GAP}px; }}
+    QTableCornerButton::section {{ background: {t.SURFACE_ALT}; border: 0; border-bottom: {b}px solid {t.DIVIDER}; }}
     QHeaderView {{ background: {t.WINDOW}; }}
+    QTableWidget#resizerTable QHeaderView::section, QTableWidget#supplyPicker QHeaderView::section {{ padding-left: {t.LABEL_GAP}px; padding-right: {t.LABEL_GAP}px; }}
     QHeaderView::section {{
         background: {t.SURFACE_ALT}; color: {t.MUTED}; border: 0;
-        border-bottom: {b}px solid transparent; padding: {t.LABEL_GAP}px {t.ITEM_GAP}px;
+        border-bottom: {b}px solid {t.DIVIDER}; padding: {t.LABEL_GAP}px {t.ITEM_GAP}px;
         font-weight: {t.WEIGHT_STRONG}; min-height: {t.ROW_HEIGHT - 2 * t.LABEL_GAP}px;
     }}
     QTabBar {{ background: {t.WINDOW}; }}
@@ -411,19 +629,21 @@ def _stylesheet():
         border-radius: {control}px; padding: {y}px {x}px; margin-right: {t.LABEL_GAP}px;
         min-height: {t.ACTION_HEIGHT - 2 * (y + f)}px;
     }}
-    QTabBar::tab:selected {{ background: {t.SELECTED}; color: {t.TEXT}; }}
+    QTabBar::tab:selected {{ color: {t.TEXT}; border-bottom-color: {t.ACCENT};
+        border-radius: 0; font-weight: {t.WEIGHT_STRONG}; }}
     QTabBar::tab:hover:!selected {{ background: {t.HOVER}; color: {t.TEXT}; }}
     QTabBar::tab:disabled {{ color: {t.DISABLED_TEXT}; }}
-    QMenu, QToolTip {{ background: {t.SURFACE_ALT}; color: {t.TEXT}; border: {b}px solid transparent; padding: {t.LABEL_GAP}px; }}
+    QMenu, QToolTip {{ background: {t.SURFACE_ALT}; color: {t.TEXT}; border: {b}px solid {t.DIVIDER}; padding: {t.LABEL_GAP}px; }}
     QMenu::item {{ padding: {t.LABEL_GAP}px {t.PANEL_INSET}px; min-height: {t.ROW_HEIGHT - 2 * t.LABEL_GAP}px; }}
     QMenu::item:selected {{ background: {t.SELECTED}; color: {t.TEXT}; }}
     QMenu::item:disabled {{ color: {t.DISABLED_TEXT}; }}
     QMenu::separator {{ background: {t.DIVIDER}; height: {b}px; margin: {t.LABEL_GAP}px; }}
     QProgressBar {{
-        background: {t.SURFACE_ALT}; color: {t.ON_ACCENT}; border: {b}px solid transparent;
+        background: {t.SURFACE_ALT}; color: {t.TEXT}; border: {b}px solid transparent;
         border-radius: {small}px; min-height: {t.PROGRESS_HEIGHT}px; text-align: center;
     }}
-    QProgressBar::chunk {{ background: {t.ACCENT}; border-radius: {small}px; }}
+    QProgressBar::chunk {{ background: {t.SELECTED}; border-radius: {small}px; border-bottom: {f}px solid {t.ACCENT}; }}
+    QProgressBar[uiDensity="track"]::chunk {{ background: {t.ACCENT}; border: 0; }}
     QProgressBar[uiDensity="track"] {{ min-height: {t.PROGRESS_TRACK}px; max-height: {t.PROGRESS_TRACK}px; border: 0; }}
     QSlider {{ border: {f}px solid transparent; }}
     QScrollBar:vertical {{ width: {t.PANEL_INSET}px; }}
@@ -444,21 +664,23 @@ def _stylesheet():
     QLabel#mugLayoutHoverPreview {{ padding: {t.ITEM_GAP}px; }}
     """
     dense = f"""
+    QTableWidget#resizerTable QPushButton[uiDensity="dense"] {{ margin: {t.LABEL_GAP}px 0; }}
+    QTableWidget#printSizesTable QPushButton[uiDensity="dense"] {{ margin: {t.LABEL_GAP}px; }}
     QTableWidget#resizerTable::item {{ padding-left: 0; padding-right: 0; }}
     QTableWidget#printSizesTable::item, QTableWidget#resizerPresetTable::item {{ padding: 0; }}
     QSplitter#resizerBodySplitter::handle {{ width: {t.RESIZER_SPLITTER_HANDLE}px; background: transparent; }}
     QSplitter#resizerBodySplitter::handle:hover {{ background: {t.DIVIDER}; border-radius: {small}px; }}
     QComboBox#resizerCellCombo, QComboBox#resizerPresetTarget, QLineEdit#resizerCellInput {{
-        background: {t.SURFACE_ALT}; border: {b}px solid transparent; border-radius: {control}px;
+        background: {t.SURFACE_ALT}; border: {b}px solid {t.DIVIDER}; border-radius: {control}px;
         min-height: {t.DENSE_TARGET - 2 * b}px; max-height: {t.DENSE_TARGET - 2 * b}px; padding: 0 {t.ITEM_GAP}px;
     }}
-    QComboBox#resizerCellCombo, QComboBox#resizerPresetTarget {{ padding-right: {t.PAGE_INSET}px; }}
+    QComboBox#resizerCellCombo, QComboBox#resizerPresetTarget {{ padding-right: {t.LABEL_GAP}px; }}
     QComboBox#resizerCellCombo::drop-down, QComboBox#resizerPresetTarget::drop-down {{ width: {t.PAGE_INSET}px; }}
     QComboBox#resizerCellCombo::down-arrow, QComboBox#resizerPresetTarget::down-arrow {{
         width: {t.DENSE_ARROW_SIZE}px; height: {t.DENSE_ARROW_SIZE}px;
     }}
     QComboBox#resizerCellCombo[resizerMainCell="true"], QLineEdit#resizerCellInput[resizerMainCell="true"] {{
-        margin-left: {t.RESIZER_EDITOR_INSET}px; margin-right: {t.RESIZER_EDITOR_INSET}px;
+        margin: {(t.FIELD_HEIGHT - t.DENSE_TARGET) // 2}px {t.RESIZER_EDITOR_INSET}px; padding-left: {t.LABEL_GAP}px;
     }}
     QLineEdit#resizerCellInput[resizerMainCell="true"] {{ padding-left: 0; padding-right: 0; }}
     """
@@ -481,13 +703,10 @@ def _stylesheet():
     QPushButton[sidebarItem="true"][selected="true"][keyboardFocus="true"],
     QPushButton#navButton[keyboardFocus="true"], QPushButton#navButton[keyboardFocus="true"]:checked,
     QTabBar[keyboardFocus="true"]::tab:selected {{
-        background: {t.KEYBOARD_FOCUS};
+        border-color: {t.FOCUS_RING};
     }}
-    QAbstractButton[uiRole="primary"][keyboardFocus="true"] {{ background: {t.ACCENT_HOVER}; }}
-    QAbstractItemView[keyboardFocus="true"] {{ background: {t.SURFACE_ALT}; }}
+    QAbstractButton[uiRole="primary"][keyboardFocus="true"] {{ border-color: {t.TEXT}; }}
+    QAbstractItemView[keyboardFocus="true"] {{ border-color: {t.FOCUS_RING}; }}
     QAbstractItemView[keyboardFocus="true"]::item:focus {{ background: {t.KEYBOARD_FOCUS}; }}
     """
     return standard + dense + tones + keyboard
-
-
-APP_STYLE = _stylesheet()

@@ -23,7 +23,7 @@ class ParseProgressDialog(ContentHeightDialog):
         self.errors = 0
         
         self.setWindowTitle("Парсинг поставок")
-        self.resize(450, 200)
+        self.resize(*t.PARSE_PROGRESS_SIZE)
         # Всегда поверх + modeless (не блокирует main window)
         self.setWindowFlags(
             Qt.Window | 

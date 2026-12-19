@@ -5,10 +5,10 @@ import sys
 import re
 from copy import deepcopy
 from rex_workspace import design_tokens as t
-from rex_workspace.theme import ContentHeightDialog, ElidedButton, WrappedText, dialog_actions, inset, scroll_content, set_ui
+from rex_workspace.theme import ContentHeightDialog, ElidedButton, WrappedText, button, dialog_actions, equip_icon, inset, scroll_content, set_ui
 
 from PySide6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QScrollArea, QWidget, QFrame, QLineEdit,
     QCheckBox, QFileDialog, QMessageBox, QGroupBox,
     QInputDialog, QSplitter, QTextEdit, QApplication, QProgressBar, QComboBox,
@@ -103,7 +103,7 @@ class SizeRangesDialog(QDialog):
     def __init__(self, ranges, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Диапазоны размеров")
-        self.resize(620, 360)
+        self.resize(*t.RANGES_SIZE)
         self.ranges = deepcopy(ranges or [])
         layout = QVBoxLayout(self)
         self.table = QTableWidget(0, 2)
@@ -304,7 +304,7 @@ class IndexProgressDialog(ContentHeightDialog):
         super().__init__(parent)
         self.setWindowTitle("Обновление индексов")
         self.setModal(True)
-        self.resize(560, 210)
+        self.resize(*t.INDEX_PROGRESS_SIZE)
 
         layout = QVBoxLayout(self)
         inset(layout, t.DIALOG_INSET)
@@ -367,7 +367,7 @@ class StoreSuffixExclusionsDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("Не подписывать магазины")
-        self.resize(520, 460)
+        self.resize(*t.SHOP_SELECTION_SIZE)
         self._checkboxes = {}
         selected = normalise_store_suffix_exclusions(selected_store_names)
 
@@ -429,7 +429,7 @@ class TriguProductImageStoresDialog(QDialog):
     def __init__(self, stores, display_name, selected_store_names, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Магазины для сохранения фото Trigu")
-        self.resize(520, 460)
+        self.resize(*t.SHOP_SELECTION_SIZE)
         self._checkboxes = {}
         layout = QVBoxLayout(self)
         hint = QLabel(
@@ -474,7 +474,7 @@ class AdditionalSourcesDialog(QDialog):
     def __init__(self, sources, known_sources, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Дополнительные источники")
-        self.resize(720, 430)
+        self.resize(*t.SOURCES_SIZE)
         self.sources = deepcopy(sources or [])
         self.known_sources = list(known_sources)
         layout = QVBoxLayout(self)
@@ -575,7 +575,7 @@ class SettingsWindow(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Настройки магазинов")
-        self.resize(980, 640)
+        self.resize(*t.ARTICLES_SETTINGS_SIZE)
         self.setObjectName("settingsWindow")
 
         self.stores = load_stores()
@@ -1585,10 +1585,7 @@ class SettingsWindow(QDialog):
 
         for supply_type in ("WB", "OZON"):
             if supply_type not in store_data:
-                add_button = QPushButton("+")
-                add_button.setProperty("compact", True)
-                add_button.setFixedSize(34, 30)
-                add_button.setToolTip(f"Добавить настройки {supply_type}")
+                add_button = equip_icon(button(f"Добавить {supply_type}"), "add", f"Добавить настройки {supply_type}")
                 add_button.clicked.connect(
                     lambda _checked=False, kind=supply_type: self.add_type_to_store(kind)
                 )
@@ -1636,34 +1633,30 @@ class SettingsWindow(QDialog):
 
         vars_dict = self.type_vars[store_name][supply_type]
 
-        group = QGroupBox(f"  {supply_type}  ")
-        group.setProperty("settingsCard", True)
+        group = QFrame()
+        group.setObjectName("panel")
 
-        group_layout = QVBoxLayout(group)
+        group_layout = QGridLayout(group)
         group_layout.setSpacing(t.ITEM_GAP)
+        group_layout.setColumnStretch(1, 1)
 
         # Заголовок с кнопкой удаления
         header_layout = QHBoxLayout()
         header_label = QLabel(f"Настройки {supply_type}")
+        header_label.setObjectName("sectionTitle")
         header_layout.addWidget(header_label)
         header_layout.addStretch()
 
-        delete_button = QPushButton("×")
-        set_ui(delete_button, role="destructive")
-        delete_button.setProperty("compact", True)
-        delete_button.setFixedSize(28, 26)
-        delete_button.setToolTip(f"Удалить тип {supply_type}")
+        delete_button = equip_icon(button("", "dangerCompactButton"), "trash", f"Удалить тип {supply_type}", icon_only=True)
         delete_button.clicked.connect(
             lambda checked, t=supply_type: self.remove_type_from_store(t)
         )
         header_layout.addWidget(delete_button)
 
-        group_layout.addLayout(header_layout)
+        group_layout.addLayout(header_layout, 0, 0, 1, 3)
 
-        source_layout = QHBoxLayout()
         source_label = QLabel("Где искать файлы:")
-        source_label.setFixedWidth(120)
-        source_layout.addWidget(source_label)
+        group_layout.addWidget(source_label, 1, 0)
         source_combo = QComboBox()
         source_combo.addItem("Локальная папка", "local")
         if vars_dict["source"] == "yandex":
@@ -1676,13 +1669,11 @@ class SettingsWindow(QDialog):
                 st, combo.currentData()
             )
         )
-        source_layout.addWidget(source_combo, 1)
-        group_layout.addLayout(source_layout)
+        source_label.setBuddy(source_combo)
+        group_layout.addWidget(source_combo, 1, 1, 1, 2)
 
-        matcher_layout = QHBoxLayout()
         matcher_label = QLabel("Алгоритм поиска:")
-        matcher_label.setFixedWidth(120)
-        matcher_layout.addWidget(matcher_label)
+        group_layout.addWidget(matcher_label, 2, 0)
         matcher_combo = QComboBox()
         for matcher_name, matcher_text in get_matcher_options():
             matcher_combo.addItem(matcher_text, matcher_name)
@@ -1697,47 +1688,38 @@ class SettingsWindow(QDialog):
                 self._on_matcher_changed(st, combo.currentData())
             )
         )
-        matcher_layout.addWidget(matcher_combo, 1)
-        group_layout.addLayout(matcher_layout)
+        matcher_label.setBuddy(matcher_combo)
+        group_layout.addWidget(matcher_combo, 2, 1, 1, 2)
 
-        ranges_layout = QHBoxLayout()
         ranges_label = QLabel("Размерные файлы:")
-        ranges_label.setFixedWidth(120)
-        ranges_layout.addWidget(ranges_label)
+        group_layout.addWidget(ranges_label, 3, 0)
         ranges_button = QPushButton(
             f"Диапазоны размеров… ({len(vars_dict.get('size_ranges', []))})"
         )
         ranges_button.clicked.connect(
             lambda _checked=False, st=supply_type: self._edit_size_ranges(st)
         )
-        ranges_layout.addWidget(ranges_button, 1)
-        group_layout.addLayout(ranges_layout)
+        ranges_label.setBuddy(ranges_button)
+        group_layout.addWidget(ranges_button, 3, 1, 1, 2)
 
         # Папка
-        folder_layout = QHBoxLayout()
         folder_label = QLabel("Папка с принтами:")
-        folder_label.setFixedWidth(120)
-        folder_layout.addWidget(folder_label)
+        group_layout.addWidget(folder_label, 4, 0)
 
         path_input = QLineEdit(vars_dict["path"])
         path_input.setReadOnly(True)
-        folder_layout.addWidget(path_input, 1)
+        folder_label.setBuddy(path_input)
+        group_layout.addWidget(path_input, 4, 1, 1, 1)
 
-        browse_button = QPushButton("...")
-        browse_button.setProperty("compact", True)
-        browse_button.setFixedSize(36, 28)
-        browse_button.setToolTip("Выбрать папку")
+        browse_button = equip_icon(button("", "compactButton"), "folder", "Выбрать папку", icon_only=True)
         browse_button.clicked.connect(
             lambda checked, st=supply_type: self.browse_folder(st)
         )
-        folder_layout.addWidget(browse_button)
+        group_layout.addWidget(browse_button, 4, 2)
 
-        group_layout.addLayout(folder_layout)
 
-        additional_layout = QHBoxLayout()
         additional_label = QLabel("Доп. источники:")
-        additional_label.setFixedWidth(120)
-        additional_layout.addWidget(additional_label)
+        group_layout.addWidget(additional_label, 5, 0)
         additional_button = QPushButton(
             f"Дополнительные источники… "
             f"({len(vars_dict.get('additional_sources', []))})"
@@ -1745,12 +1727,12 @@ class SettingsWindow(QDialog):
         additional_button.clicked.connect(
             lambda _checked=False, st=supply_type: self._edit_additional_sources(st)
         )
-        additional_layout.addWidget(additional_button, 1)
-        group_layout.addLayout(additional_layout)
+        additional_label.setBuddy(additional_button)
+        group_layout.addWidget(additional_button, 5, 1, 1, 2)
 
         separator = QWidget()
         separator.setFixedHeight(t.LABEL_GAP)
-        group_layout.addWidget(separator)
+        group_layout.addWidget(separator, 6, 0, 1, 3)
 
         # Настройки уточнения — ОДИН чекбокс
         png_only_checkbox = QCheckBox("Искать только PNG")
@@ -1763,10 +1745,10 @@ class SettingsWindow(QDialog):
         png_only_checkbox.toggled.connect(
             lambda checked, st=supply_type: self._on_png_only_toggled(st, checked)
         )
-        group_layout.addWidget(png_only_checkbox)
+        group_layout.addWidget(png_only_checkbox, 7, 0, 1, 3)
 
         override_title = QLabel("Настройки уточнения:")
-        group_layout.addWidget(override_title)
+        group_layout.addWidget(override_title, 8, 0, 1, 3)
 
         # ✅ Только один чекбокс — "Копировать и переименовывать"
         copy_checkbox = QCheckBox("Копировать и переименовывать при уточнении")
@@ -1780,34 +1762,24 @@ class SettingsWindow(QDialog):
         copy_checkbox.toggled.connect(
             lambda checked, st=supply_type: self._on_copy_toggled(st, checked)
         )
-        group_layout.addWidget(copy_checkbox)
+        group_layout.addWidget(copy_checkbox, 9, 0, 1, 3)
 
         # Путь для копирования показываем только в включённом режиме.
-        override_container = QWidget()
-        override_layout = QHBoxLayout(override_container)
-        override_layout.setContentsMargins(0, 0, 0, 0)
         override_label = QLabel("Путь для копирования:")
-        override_label.setFixedWidth(120)
-        override_layout.addWidget(override_label)
+        group_layout.addWidget(override_label, 10, 0)
 
         override_input = QLineEdit(vars_dict["override_path"])
         override_input.textChanged.connect(
             lambda text, st=supply_type: self._on_override_text_changed(st, text)
         )
-        override_layout.addWidget(override_input, 1)
+        override_label.setBuddy(override_input)
+        group_layout.addWidget(override_input, 10, 1)
 
-        override_browse = QPushButton("...")
-        override_browse.setProperty("compact", True)
-        override_browse.setFixedSize(36, 28)
-        override_browse.setToolTip("Выбрать папку")
+        override_browse = equip_icon(button("", "compactButton"), "folder", "Выбрать папку", icon_only=True)
         override_browse.clicked.connect(
             lambda checked, st=supply_type: self.browse_override_path(st)
         )
-        override_layout.addWidget(override_browse)
-
-        group_layout.addWidget(override_container)
-        override_container.setVisible(vars_dict["copy_on_override"])
-        copy_checkbox.toggled.connect(override_container.setVisible)
+        group_layout.addWidget(override_browse, 10, 2)
 
         # В облаке файл нельзя безопасно переименовать или скопировать на место:
         # при уточнении сохраняется только его облачный путь.
@@ -1815,9 +1787,9 @@ class SettingsWindow(QDialog):
         separator.setVisible(not is_cloud_source)
         override_title.setVisible(not is_cloud_source)
         copy_checkbox.setVisible(not is_cloud_source)
-        override_container.setVisible(
-            not is_cloud_source and vars_dict["copy_on_override"]
-        )
+        for widget in (override_label, override_input, override_browse):
+            widget.setVisible(not is_cloud_source and vars_dict["copy_on_override"])
+            copy_checkbox.toggled.connect(widget.setVisible)
 
         self.types_layout.addWidget(group)
 

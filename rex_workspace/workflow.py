@@ -22,6 +22,7 @@ class WorkflowStage(str, Enum):
     PDF_REVIEW = "pdf_review"
     ARTICLES_REVIEW = "articles_review"
     MUG_LAYOUT_REVIEW = "mug_layout_review"
+    PRINT_LAYOUT_REVIEW = "print_layout_review"
     RESIZER_REVIEW = "resizer_review"
     MANUAL_WAIT = "manual_wait"
     MANUAL_SEND = "manual_send"
@@ -86,6 +87,7 @@ class DirectionRun:
     error: str = ""
     file_categories: dict[str, str] = field(default_factory=dict)
     file_photos: dict[str, str] = field(default_factory=dict)
+    optional_resize: bool = False
 
     @property
     def stage(self) -> WorkflowStage:

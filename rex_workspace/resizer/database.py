@@ -2,7 +2,8 @@ import json
 import shutil
 import sqlite3
 import threading
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 
 from .storage import DATA_DIR
 from .special_sizes import Anchor, size_key
@@ -15,6 +16,7 @@ LEGACY_BACKUP_PATH = DATA_DIR / "history.json.backup"
 _INIT_LOCK = threading.Lock()
 _initialized_path = None
 OVERRIDE_FIELDS = frozenset(("width", "height", "type", "placement"))
+_history_reader = ContextVar("resizer_history_reader", default=None)
 
 
 def initialize_history():
@@ -207,9 +209,34 @@ def _get_override(connection, base_name, size_code, store):
     return matches[0] if len(matches) == 1 else None
 
 
+@contextmanager
+def batch_read():
+    """Reuse one read connection while resolving a batch on the UI thread."""
+    if _history_reader.get() is not None:
+        yield
+        return
+    with ExitStack() as stack:
+        connection = None
+
+        def reader():
+            nonlocal connection
+            if connection is None:
+                connection = stack.enter_context(_connect())
+            return connection
+
+        token = _history_reader.set(reader)
+        try:
+            yield
+        finally:
+            _history_reader.reset(token)
+
+
 def get_override(base_name: str, size_code: str, store_scope: str = "") -> dict | None:
     if not store_scope:
         return None
+    reader = _history_reader.get()
+    if reader is not None:
+        return _entry(_get_override(reader(), base_name, size_code, store_scope))
     with _connect() as connection:
         return _entry(_get_override(connection, base_name, size_code, store_scope))
 

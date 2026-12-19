@@ -9,8 +9,8 @@ from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
 
-from PySide6.QtCore import QEvent, QObject, QRunnable, QSize, Qt, QThreadPool, QUrl, Signal, QTimer
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap, QShortcut, QTextDocument, QTextOption
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QEvent, QObject, QRunnable, QSize, Qt, QThreadPool, QUrl, Signal, QTimer
+from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QShortcut, QTextDocument, QTextOption
 import fitz
 
 from PySide6.QtWidgets import (
@@ -32,7 +32,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -43,6 +42,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
+    QTableView,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -69,7 +69,7 @@ from .articles.gui.dialogs.log_window import LogWindow
 from .articles.core.trigu_catalog import TriguCatalog
 from .articles.gui.dialogs.load_supplies_dialog import LoadSuppliesDialog
 from .directions_settings import DirectionsSettings
-from .directions import condition_values
+from .directions import PRINT_EXTENSIONS, PRINT_LAYOUT_FOLDER, condition_values, print_layout_directory
 from .folder_names import suggested_name
 from .google_sheets import SheetsSettings
 from .counts_page import OrderCountsPage
@@ -80,6 +80,7 @@ from .mug_layout_engine import (
     CanvasPreset,
     LayoutResult,
     LayoutSheet,
+    PrintItem,
     analyze_prints,
     export_layout,
     move_placement,
@@ -87,6 +88,7 @@ from .mug_layout_engine import (
     validate_output_basename,
 )
 from .mug_layout_canvas import MugLayoutCanvas
+from .print_layout import PrintCanvas, PrintLayoutWorker, PrintPreferences, PrintPreferencesStore
 from .mug_layout_settings import MugLayoutPreferences, MugLayoutPreferencesStore, MugLayoutPresetStore
 from .rexarticles_engine import DeliverySearchResult, RexArticlesSearchService, apply_manual_override
 from .rexarticles_settings import load_config as load_rex_config, load_overrides, load_stores, migrate_legacy_settings, rebuild_local_index, save_overrides, save_stores
@@ -95,37 +97,13 @@ from .resizer.settings_window import ResizerSettingsWidget
 from .resizer.storage import prepare_data as prepare_resizer_data
 from .resizer.database import initialize_history as initialize_resizer_history
 from . import design_tokens as t
-from .theme import ActionBar, WrappedText, apply_theme, equip_icon, inset, scroll_content, set_ui
+from .theme import (
+    ActionBar, EmptyState, SearchField, StatusListItem, Symbol, WrappedText, appearance_settings,
+    apply_theme, button, choose_theme, equip_icon, icon, inset, label, scroll_content, set_ui,
+)
 from .workflow import DATABASE_FILE as WORKFLOW_DATABASE_FILE, ExecutionPlan, PlannedAction, WorkflowArtifact, WorkflowJob, WorkflowRepository, WorkflowStage
 from .workflow_service import ROUTE_STAGE_LABELS, WorkflowCoordinator, register_store, store_is_configured
-from .workspace_settings import WorkspaceSettings, cleanup_removed_yandex_state, load_workspace_settings, save_workspace_settings
-
-
-def label(text: str, name: str = "") -> QLabel:
-    widget = QLabel(text)
-    if name:
-        widget.setObjectName(name)
-    widget.setWordWrap(True)
-    return widget
-
-
-def button(text: str, name: str = "secondaryButton") -> QPushButton:
-    widget = QPushButton(text)
-    widget.setObjectName(name)
-    widget.setCursor(Qt.CursorShape.PointingHandCursor)
-    roles = {
-        "primaryButton": "primary", "secondaryButton": "secondary",
-        "ghostButton": "ghost", "dangerButton": "destructive",
-        "dangerCompactButton": "destructive", "compactButton": "icon",
-        "articlesToolButton": "secondary", "articlesInlineButton": "tertiary",
-        "thumbnailButton": "icon",
-    }
-    set_ui(widget, role=roles.get(name, "secondary"))
-    if name in ("compactButton", "thumbnailButton", "dangerCompactButton"):
-        size = t.ICON_TARGET if name == "compactButton" else t.DENSE_TARGET
-        widget.setFixedSize(size, size)
-        set_ui(widget, density="dense" if size == t.DENSE_TARGET else "icon")
-    return widget
+from .workspace_settings import APP_DIR, WorkspaceSettings, cleanup_removed_yandex_state, load_workspace_settings, save_workspace_settings
 
 
 def clear_layout(layout) -> None:
@@ -453,11 +431,13 @@ class RouteQueueRow(QPushButton):
             route_label.hide()
             layout.addWidget(metadata_label)
             self._wrapped_labels = ()
+            self._compact_labels = (name, metadata_label)
         else:
             layout.addWidget(status_label, 0, Qt.AlignmentFlag.AlignLeft)
             layout.addWidget(metadata_label)
             layout.addWidget(route_label)
             self._wrapped_labels = (name, metadata_label, route_label)
+            self._compact_labels = ()
         self.setAccessibleName(title)
         self.setAccessibleDescription(f"{metadata}. {route}. {status}")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -469,6 +449,10 @@ class RouteQueueRow(QPushButton):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         width = max(1, event.size().width() - 2 * t.PANEL_INSET)
+        for caption in self._compact_labels:
+            caption.setText(caption.fontMetrics().elidedText(
+                caption.toolTip(), Qt.TextElideMode.ElideRight, caption.width()
+            ))
         for caption in self._wrapped_labels:
             height = max(caption.fontMetrics().height(), caption.heightForWidth(width))
             if caption.minimumHeight() != height:
@@ -582,7 +566,7 @@ class DestinationEditorDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Назначение")
         self.deleted = False
-        self.setFixedWidth(440)
+        self.setMinimumWidth(t.FORM_WIDTH)
         root = QVBoxLayout(self)
         root.setContentsMargins(t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET)
         root.setSpacing(t.ITEM_GAP)
@@ -652,7 +636,7 @@ class StoreSetupDialog(QDialog):
     def __init__(self, store: str, marketplace: str, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Настройка нового магазина")
-        self.setFixedWidth(520)
+        self.setMinimumWidth(t.STORE_WIDTH)
         root = QVBoxLayout(self)
         root.setContentsMargins(t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET)
         root.setSpacing(t.ITEM_GAP)
@@ -747,7 +731,7 @@ class DeliveryReviewDialog(QDialog):
     def __init__(self, reviews, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Проверка отправки")
-        self.resize(880, 430)
+        self.resize(*t.REVIEW_SIZE)
         root = QVBoxLayout(self)
         root.setContentsMargins(t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET)
         root.addWidget(label("Проверка отправки", "dialogTitle"))
@@ -795,6 +779,13 @@ class RouteReviewPage(QWidget):
         root.setSpacing(t.SECTION_GAP)
         root.addWidget(label(title, "pageTitle"))
 
+        self.review_stack = QStackedWidget()
+        root.addWidget(self.review_stack, 1)
+        review = QWidget()
+        self.review_stack.addWidget(review)
+        body = QVBoxLayout(review)
+        inset(body, t.NONE)
+        body.setSpacing(t.SECTION_GAP)
         content = QHBoxLayout()
         content.setSpacing(t.PANEL_INSET)
         queue_panel = QFrame()
@@ -807,8 +798,15 @@ class RouteReviewPage(QWidget):
         queue_header.addWidget(label(queue_title, "sectionTitle"))
         queue_header.addStretch()
         self.queue_count = label("", "muted")
+        set_ui(self.queue_count, role="badge")
         queue_header.addWidget(self.queue_count)
         queue_layout.addLayout(queue_header)
+        self.queue_search = SearchField("Найти поставку", self)
+        self.queue_search.textChanged.connect(self._filter_queue)
+        self.queue_search.returnPressed.connect(self._open_match)
+        queue_layout.addWidget(self.queue_search)
+        self.no_matches = label("Совпадений нет. Измените запрос.", "muted")
+        queue_layout.addWidget(self.no_matches)
         self.queue_container = QWidget()
         self.queue_items_layout = QVBoxLayout(self.queue_container)
         self.queue_items_layout.setContentsMargins(0, 0, 0, 0)
@@ -821,6 +819,7 @@ class RouteReviewPage(QWidget):
         content.addWidget(queue_panel)
 
         destination_panel = QFrame()
+        self.destination_panel = destination_panel
         destination_panel.setObjectName("panel")
         destination_panel.setMinimumWidth(t.ROUTE_CENTER_MINIMUM)
         destination_layout = QVBoxLayout(destination_panel)
@@ -857,9 +856,11 @@ class RouteReviewPage(QWidget):
         self.manual_note = label("Ручные изменения действуют только для этой отправки.", "muted")
         detail_layout.addWidget(self.manual_note)
         content.addWidget(detail_panel)
-        root.addLayout(content, 1)
+        body.addLayout(content, 1)
 
-        footer = QHBoxLayout()
+        self.footer = QWidget()
+        footer = QHBoxLayout(self.footer)
+        inset(footer, t.NONE)
         self.footer_layout = footer
         self.footer_status = label("", "muted")
         footer.addWidget(self.footer_status)
@@ -868,7 +869,17 @@ class RouteReviewPage(QWidget):
         self.confirm_button.setObjectName("routeBatchConfirm")
         self.confirm_button.clicked.connect(self.open_review)
         footer.addWidget(self.confirm_button)
-        root.addLayout(footer)
+        body.addWidget(self.footer)
+        if isinstance(self, SuppliesPage):
+            self.start_import = button("Загрузить поставки", "primaryButton")
+            self.start_import.clicked.connect(self.load_requested)
+            empty = EmptyState("supplies", "Добавьте поставки",
+                               "Выберите поставки Trigu или перетащите сюда PDF и папки с ними.",
+                               self.start_import)
+        else:
+            empty = EmptyState("folder", "Нет результатов для отправки",
+                               "Здесь появятся файлы после завершения обработки.")
+        self.review_stack.addWidget(empty)
         self.rebuild_queue()
 
     def resizeEvent(self, event):
@@ -913,11 +924,8 @@ class RouteReviewPage(QWidget):
             row.clicked.connect(partial(self.select_delivery, index))
             self.queue_rows[index] = row
             self.queue_items_layout.addWidget(row)
-        if not self.items:
-            empty_message = "Добавьте PDF поставки" if isinstance(self, SuppliesPage) else "Нет результатов для отправки"
-            self.queue_items_layout.addWidget(label(empty_message, "muted"))
+        self.review_stack.setCurrentIndex(0 if self.items else 1)
         self.queue_items_layout.addStretch()
-        self.queue_count.setText(str(len(self.items)))
         if self.items:
             target = self.current_index if select_index is None else select_index
             self.select_delivery(max(0, min(target, len(self.items) - 1)))
@@ -926,12 +934,39 @@ class RouteReviewPage(QWidget):
             self.detail_title.clear()
             clear_layout(self.detail_fields)
             self.footer_status.clear()
+        self._filter_queue(self.queue_search.text())
         self._update_batch_state()
+
+    def _open_match(self):
+        for row in self.queue_rows.values():
+            if not row.isHidden():
+                row.click()
+                row.setFocus()
+                break
+
+    def _filter_queue(self, text):
+        query = text.strip().casefold()
+        count = 0
+        for row in self.queue_rows.values():
+            visible = query in (row.accessibleName() + " " + row.accessibleDescription()).casefold()
+            row.setVisible(visible)
+            count += int(visible)
+        self.queue_count.setText(f"{count} / {len(self.items)}" if query else str(count))
+        self.no_matches.setVisible(count == 0)
+        self._sync_selection_access()
+
+    def _sync_selection_access(self):
+        selected = self.queue_rows.get(self.current_index)
+        active = selected is not None and not selected.isHidden()
+        self.detail_panel.setEnabled(active)
+        self.destination_panel.setEnabled(active)
+        self.footer.setEnabled(active or not self.items)
 
     def select_delivery(self, index: int) -> None:
         if not self.items:
             return
         self.current_index = index
+        self._sync_selection_access()
         for row_index, row in self.queue_rows.items():
             row.setChecked(row_index == index)
         item = self.items[index]
@@ -1062,7 +1097,7 @@ class SuppliesPage(RouteReviewPage):
             self.remove_supply_button = button("Удалить", "ghostButton")
             self.remove_supply_button.clicked.connect(self.remove_current_supply)
             self.footer_layout.insertWidget(2, self.remove_supply_button)
-            self.stage_button = button("Открыть этап", "secondaryButton")
+            self.stage_button = button("Открыть этап", "primaryButton")
             self.stage_button.clicked.connect(self.open_current_stage)
             self.footer_layout.insertWidget(self.footer_layout.count() - 1, self.stage_button)
             self._update_batch_state()
@@ -1464,7 +1499,7 @@ class FinalProcessingPage(RouteReviewPage):
             title = root.takeAt(0).widget()
             header = QHBoxLayout()
             header.setSpacing(t.ITEM_GAP)
-            back = button("Назад")
+            back = equip_icon(button("Назад", "ghostButton"), "chevron-left", "Назад")
             back.clicked.connect(self.back_requested)
             header.addWidget(back)
             header.addWidget(title, 1)
@@ -1545,6 +1580,7 @@ class FinalProcessingPage(RouteReviewPage):
     def select_direction(self, job_id, key):
         for index, item in enumerate(self.items):
             if item.workflow_id == job_id and (item.source_node or "") == key:
+                self.queue_search.clear()
                 self.select_delivery(index)
                 break
 
@@ -1704,6 +1740,11 @@ class MugLayoutGroup:
     export_path: str = ""
     unsupported_paths: tuple[str, ...] = ()
 
+    @property
+    def print_count(self):
+        counts = getattr(self.result, "page_counts", {})
+        return sum(counts.get(path, 1) for path in self.paths) if counts else len(self.paths)
+
 
 @dataclass(frozen=True)
 class MugLayoutEdit:
@@ -1758,20 +1799,23 @@ class MugExportWorkerSignals(QObject):
 
 
 class MugExportWorker(QRunnable):
-    def __init__(self, tasks: list[tuple[LayoutResult, str, str]]):
+    def __init__(self, tasks, output_format="PNG", exporter=export_layout):
         super().__init__()
         self.tasks = tasks
+        self.output_format = output_format
+        self.exporter = exporter
         self.signals = MugExportWorkerSignals()
         self.parent_id = current_operation_id()
         self.queued_at = perf_counter()
 
     def run(self) -> None:
-        with operation("MUG", "Экспорт PNG", queued_at=self.queued_at, groups=len(self.tasks),
-                       parent_id=self.parent_id) as diagnostic:
+        tool = "MUG" if self.exporter is export_layout else "PRINT"
+        with operation(tool, f"Экспорт {self.output_format}", queued_at=self.queued_at,
+                       groups=len(self.tasks), parent_id=self.parent_id) as diagnostic:
             try:
                 outputs = []
                 for result, directory, base_name in self.tasks:
-                    outputs.extend(export_layout(result, directory, base_name))
+                    outputs.extend(self.exporter(result, directory, base_name))
             except Exception as error:
                 diagnostic.update(status="error", error=error, files=len(outputs))
                 self.signals.failed.emit(str(error))
@@ -1784,12 +1828,14 @@ class MugPresetDialog(QDialog):
     def __init__(self, preset: CanvasPreset | None = None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Пресет холста")
-        self.setFixedWidth(390)
+        self.setMinimumWidth(t.PRESET_WIDTH)
         root = QVBoxLayout(self)
         root.setContentsMargins(t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET)
         root.setSpacing(t.PANEL_INSET)
         root.addWidget(label("Пресет холста", "dialogTitle"))
         form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         form.setSpacing(t.ITEM_GAP)
         self.name = QLineEdit(preset.name if preset else "")
         self.name.setPlaceholderText("Например, Лист 30 × 40")
@@ -1832,7 +1878,7 @@ class MugCanvasSettingsDialog(QDialog):
         preferences = preferences or MugLayoutPreferences()
         self.setWindowTitle("Настройки холста")
         self.setModal(False)
-        self.setFixedWidth(440)
+        self.setMinimumWidth(t.FORM_WIDTH)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET, t.DIALOG_INSET)
@@ -1862,6 +1908,8 @@ class MugCanvasSettingsDialog(QDialog):
 
         root.addWidget(label("РАСКЛАДКА", "eyebrow"))
         gap_row = QFormLayout()
+        gap_row.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        gap_row.setSpacing(t.ITEM_GAP)
         self.gap = QDoubleSpinBox()
         self.gap.setRange(0.0, 50.0)
         self.gap.setDecimals(1)
@@ -1871,6 +1919,7 @@ class MugCanvasSettingsDialog(QDialog):
         self.gap.setValue(preferences.gap_mm)
         self.gap.valueChanged.connect(lambda _value: self.settings_changed.emit())
         gap_row.addRow("Зазор между принтами", self.gap)
+        self.layout_form = gap_row
         root.addLayout(gap_row)
 
         root.addWidget(label("ПОЛЯ ХОЛСТА", "eyebrow"))
@@ -2000,7 +2049,37 @@ class MugCanvasSettingsDialog(QDialog):
                 field.blockSignals(blocked)
 
 
+class PrintCanvasSettingsDialog(MugCanvasSettingsDialog):
+    def __init__(self, preset_store, parent, preferences):
+        super().__init__(preset_store, parent, preferences)
+        self.max_width = self._limit("Макс. ширина принта", preferences.max_width_cm)
+        self.max_height = self._limit("Макс. высота принта", preferences.max_height_cm)
+
+    def _limit(self, title, value):
+        control = QDoubleSpinBox()
+        control.setRange(0, 200)
+        control.setDecimals(2)
+        control.setSuffix(" см")
+        control.setSpecialValueText("По размеру листа")
+        control.setSingleStep(.1)
+        control.setValue(value)
+        control.setKeyboardTracking(False)
+        control.valueChanged.connect(lambda _value: self.settings_changed.emit())
+        self.layout_form.addRow(title, control)
+        return control
+
+
 class MugLayoutPage(QWidget):
+    TITLE = "Автораскладка принтов кружек"
+    IDLE_MESSAGE = "Рамка принта: 21,6 × 9,7 см · 300 ppi"
+    WORKFLOW_STAGE = WorkflowStage.MUG_LAYOUT_REVIEW
+    EXTENSIONS = MUG_IMAGE_EXTENSIONS
+    FILE_FILTER = "Изображения (*.png *.jpg *.jpeg)"
+    CANVAS = MugLayoutCanvas
+    SETTINGS = MugCanvasSettingsDialog
+    EDITABLE = True
+    OUTPUT_FORMATS = ("PNG",)
+
     LOOSE_GROUP_KEY = "__loose_files__"
 
     def __init__(self, preset_store: MugLayoutPresetStore | None = None, parent=None, preferences_store: MugLayoutPreferencesStore | None = None, workflow: WorkflowCoordinator | None = None):
@@ -2020,14 +2099,15 @@ class MugLayoutPage(QWidget):
         root.setContentsMargins(t.PAGE_INSET, t.SECTION_GAP, t.PAGE_INSET, t.PAGE_INSET)
         root.setSpacing(t.ITEM_GAP)
         header = QHBoxLayout()
-        page_title = label("Автораскладка принтов кружек", "pageTitle")
+        page_title = label(self.TITLE, "pageTitle")
         page_title.setWordWrap(False)
         header.addWidget(page_title)
         header.addStretch()
         self.canvas_settings_button = button("Настройки холста", "secondaryButton")
         self.canvas_settings_button.clicked.connect(self.show_canvas_settings)
         header.addWidget(self.canvas_settings_button)
-        self.summary = set_ui(label("Добавьте PNG или JPG", "tag"), tone="info")
+        self.summary = set_ui(label("", "tag"), tone="info")
+        self.summary.hide()
         header.addWidget(self.summary)
         root.addLayout(header)
 
@@ -2035,7 +2115,7 @@ class MugLayoutPage(QWidget):
         body.setSpacing(t.PANEL_INSET)
         controls = QFrame()
         controls.setObjectName("panel")
-        controls.setFixedWidth(340)
+        controls.setFixedWidth(t.MUG_CONTROLS_WIDTH)
         controls_layout = QVBoxLayout(controls)
         controls_layout.setContentsMargins(t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET, t.PANEL_INSET)
         controls_layout.setSpacing(t.LABEL_GAP)
@@ -2054,12 +2134,14 @@ class MugLayoutPage(QWidget):
         controls_layout.addLayout(group_actions)
         self.group_list = QListWidget()
         self.group_list.setObjectName("mugGroupList")
+        self.group_list.setAccessibleName("Папки поставки")
         self.group_list.setMinimumHeight(t.MUG_LIST_MINIMUM)
         self.group_list.currentItemChanged.connect(self._group_selected)
         controls_layout.addWidget(self.group_list, 1)
         controls_layout.addWidget(label("ПРИНТЫ В ПАПКЕ", "eyebrow"))
         self.print_list = QListWidget()
         self.print_list.setObjectName("mugPrintList")
+        self.print_list.setAccessibleName("Принты в папке")
         self.print_list.setMinimumHeight(t.MUG_LIST_MINIMUM)
         self.print_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.print_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
@@ -2068,12 +2150,14 @@ class MugLayoutPage(QWidget):
         controls_layout.addWidget(label("ИТОГОВОЕ ИМЯ", "eyebrow"))
         self.base_name = QLineEdit("Автораскладка")
         self.base_name.setAccessibleName("Итоговое имя")
+        self.base_name.setAccessibleName("Итоговое имя")
         self.base_name.setPlaceholderText("Автораскладка")
         self.base_name.textChanged.connect(self._base_name_changed)
         controls_layout.addWidget(self.base_name)
         controls_layout.addWidget(label("ПАПКА РЕЗУЛЬТАТА", "eyebrow"))
         output_row = QHBoxLayout()
         self.output_path = QLineEdit()
+        self.output_path.setAccessibleName("Папка результата")
         self.output_path.setAccessibleName("Папка результата")
         self.output_path.setReadOnly(True)
         self.output_path.setPlaceholderText("Выберите папку")
@@ -2083,10 +2167,23 @@ class MugLayoutPage(QWidget):
         self.choose_output_button.clicked.connect(self.choose_output)
         output_row.addWidget(self.choose_output_button)
         controls_layout.addLayout(output_row)
-        self.export_button = button("Экспортировать PNG", "primaryButton")
+        self.export_format = QComboBox()
+        self.export_format.setAccessibleName("Формат экспорта")
+        self.export_format.addItems(self.OUTPUT_FORMATS)
+        self.export_format.setCurrentText(getattr(self.preferences, "output_format", "PNG"))
+        self.export_button = button(f"Экспортировать {self.export_format.currentText()}", "primaryButton")
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self.export)
-        controls_layout.addWidget(self.export_button)
+        if len(self.OUTPUT_FORMATS) > 1:
+            export_row = QHBoxLayout()
+            export_row.addWidget(self.export_format)
+            export_row.addWidget(self.export_button, 1)
+            controls_layout.addLayout(export_row)
+            self.export_format.currentTextChanged.connect(self._format_changed)
+        else:
+            self.export_format.setParent(self)
+            self.export_format.hide()
+            controls_layout.addWidget(self.export_button)
         self.confirm_workflow_button = button("Подтвердить и продолжить", "primaryButton")
         self.confirm_workflow_button.clicked.connect(self.confirm_workflow_export)
         self.confirm_workflow_button.hide()
@@ -2110,8 +2207,9 @@ class MugLayoutPage(QWidget):
         preview_header.addWidget(recalculate)
         preview_header.addStretch()
         self.rotation_buttons = []
-        for angle, icon, title in ((-90, "mug-rotate-left", "Повернуть на 90° влево"),
-                                   (90, "mug-rotate-right", "Повернуть на 90° вправо")):
+        rotations = ((-90, "mug-rotate-left", "Повернуть на 90° влево"),
+                     (90, "mug-rotate-right", "Повернуть на 90° вправо"))
+        for angle, icon, title in rotations if self.EDITABLE else ():
             rotate = equip_icon(button("", "compactButton"), icon, title, icon_only=True)
             rotate.setEnabled(False)
             rotate.clicked.connect(lambda _checked=False, delta=angle: self.canvas.rotate_selection(delta))
@@ -2142,20 +2240,21 @@ class MugLayoutPage(QWidget):
         self.next_button.clicked.connect(lambda: self.change_sheet(1))
         preview_header.addWidget(self.next_button)
         preview_layout.addLayout(preview_header)
-        self.canvas = MugLayoutCanvas()
-        self.canvas.remove_requested.connect(self.remove_path_from_current_group)
-        self.canvas.solo_requested.connect(self.move_path_to_separate_sheet)
-        self.canvas.pose_requested.connect(self.commit_pose)
+        self.canvas = self.CANVAS()
+        if self.EDITABLE:
+            self.canvas.remove_requested.connect(self.remove_path_from_current_group)
+            self.canvas.solo_requested.connect(self.move_path_to_separate_sheet)
+            self.canvas.pose_requested.connect(self.commit_pose)
+            self.canvas.selection_changed.connect(self._canvas_selection_changed)
         self.canvas.active_changed.connect(self._canvas_sheet_selected)
-        self.canvas.selection_changed.connect(self._canvas_selection_changed)
         preview_layout.addWidget(self.canvas, 1)
-        self.status = label("Рамка принта: 21,6 × 9,7 см · 300 ppi", "muted")
+        self.status = label(self.IDLE_MESSAGE, "muted")
         self.canvas.feedback.connect(self._canvas_feedback)
         preview_layout.addWidget(self.status)
         body.addWidget(self.preview_panel, 1)
         root.addLayout(body, 1)
 
-        self.canvas_settings = MugCanvasSettingsDialog(self.preset_store, self, preferences=self.preferences)
+        self.canvas_settings = self.SETTINGS(self.preset_store, self, preferences=self.preferences)
         self.canvas_settings.confirm_repack = lambda: self._confirm_repack(self.groups)
         self.canvas_settings.settings_changed.connect(self._canvas_settings_changed)
         self.preset_combo = self.canvas_settings.preset_combo
@@ -2164,10 +2263,11 @@ class MugLayoutPage(QWidget):
         self.add_preset_button = self.canvas_settings.add_preset_button
         self.edit_preset_button = self.canvas_settings.edit_preset_button
         self.delete_preset_button = self.canvas_settings.delete_preset_button
-        self.undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
-        self.undo_shortcut.activated.connect(self.undo_print_edit)
-        self.redo_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
-        self.redo_shortcut.activated.connect(self.redo_print_edit)
+        if self.EDITABLE:
+            self.undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
+            self.undo_shortcut.activated.connect(self.undo_print_edit)
+            self.redo_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+            self.redo_shortcut.activated.connect(self.redo_print_edit)
         self.previous_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Left), self.preview_panel)
         self.previous_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.previous_shortcut.activated.connect(lambda: self.change_sheet(-1))
@@ -2183,19 +2283,20 @@ class MugLayoutPage(QWidget):
         if not self.workflow:
             return
         selected = self.current_group().key if self.current_group() else ""
-        jobs = self.workflow.directions_for(WorkflowStage.MUG_LAYOUT_REVIEW)
-        wanted = {f"workflow:{job.job_id}:{run.key}" for job, run in jobs}
-        self.groups[:] = [group for group in self.groups if not group.workflow_id or group.key in wanted]
+        jobs = self.workflow.directions_for(self.WORKFLOW_STAGE)
+        # A previously opened supply can return with resized source prints.
+        wanted = {f"workflow:{job.job_id}:{run.key}": str(Path(run.files[0]).parent) for job, run in jobs}
+        self.groups[:] = [group for group in self.groups if not group.workflow_id or wanted.get(group.key) == group.root_path]
         existing = {group.key for group in self.groups}
         for job, run in jobs:
             key = f"workflow:{job.job_id}:{run.key}"
             if key in existing:
                 continue
             candidates = list(map(Path, run.files))
-            supported = [path for path in candidates if path.suffix.casefold() in MUG_IMAGE_EXTENSIONS]
-            unsupported = tuple(str(path) for path in candidates if path.suffix.casefold() not in MUG_IMAGE_EXTENSIONS)
+            supported = [path for path in candidates if path.suffix.casefold() in self.EXTENSIONS]
+            unsupported = tuple(str(path) for path in candidates if path.suffix.casefold() not in self.EXTENSIONS)
             try:
-                export_path = str(self.workflow.tool_directory(job, run, WorkflowStage.MUG_LAYOUT_REVIEW))
+                export_path = str(self.workflow.tool_directory(job, run, self.WORKFLOW_STAGE))
             except (OSError, ValueError):
                 export_path = ""
             base_name = job.destination_folder_name
@@ -2242,6 +2343,10 @@ class MugLayoutPage(QWidget):
 
     def current_gap_mm(self) -> float:
         return self.canvas_settings.current_gap_mm()
+
+    def _format_changed(self, value):
+        self.export_button.setText(f"Экспортировать {value}")
+        self._save_preferences()
 
     def _save_preferences(self) -> None:
         preset = self.current_preset()
@@ -2292,7 +2397,7 @@ class MugLayoutPage(QWidget):
         self.canvas_settings.activateWindow()
 
     def choose_files(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, "Выберите принты", "", "Изображения (*.png *.jpg *.jpeg)")
+        paths, _ = QFileDialog.getOpenFileNames(self, "Выберите принты", "", self.FILE_FILTER)
         self.add_paths(paths)
 
     def choose_folder(self) -> None:
@@ -2305,7 +2410,7 @@ class MugLayoutPage(QWidget):
         return suggested_name(name, pdf=pdf, corrections=corrections)
 
     def add_paths(self, paths) -> int:
-        with operation("MUG", "Импорт принтов") as diagnostic:
+        with operation("MUG" if self.EDITABLE else "PRINT", "Импорт принтов") as diagnostic:
             added = 0
             select_key = ""
             imports = {}
@@ -2326,14 +2431,14 @@ class MugLayoutPage(QWidget):
                         self.groups.append(group)
                     try:
                         candidates = sorted(
-                            (item for item in path.rglob("*") if item.is_file() and item.suffix.casefold() in MUG_IMAGE_EXTENSIONS),
+                            (item for item in path.rglob("*") if item.is_file() and item.suffix.casefold() in self.EXTENSIONS),
                             key=lambda item: str(item).casefold(),
                         )
                     except OSError:
                         candidates = []
                     imports.setdefault(group.key, []).extend(candidates)
                     select_key = key
-                elif path.is_file() and path.suffix.casefold() in MUG_IMAGE_EXTENSIONS:
+                elif path.is_file() and path.suffix.casefold() in self.EXTENSIONS:
                     group = self._group(self.LOOSE_GROUP_KEY)
                     if group is None:
                         group = MugLayoutGroup(self.LOOSE_GROUP_KEY, "Отдельные файлы")
@@ -2400,18 +2505,18 @@ class MugLayoutPage(QWidget):
         for row, group in enumerate(self.groups):
             sheets = len(group.result.sheets) if group.result else 0
             errors = len(group.result.errors) if group.result else 0
-            state = "расчёт…" if group.calculating else f"принтов: {len(group.paths)} · листов: {sheets}"
+            state = "расчёт…" if group.calculating else f"принтов: {group.print_count} · листов: {sheets}"
             if errors:
                 state += f" · ошибок: {errors}"
             if group.workflow_id:
                 state = f"задание конвейера · {state}"
             if group.unsupported_paths:
                 state += f" · неподдерживаемых: {len(group.unsupported_paths)}"
-            item = QListWidgetItem(f"{group.title}\n{state}")
+            item = StatusListItem(f"{group.title}\n{state}")
             item.setData(Qt.ItemDataRole.UserRole, group.key)
             item.setToolTip(group.root_path or "Файлы, выбранные отдельно")
             if errors:
-                item.setForeground(QColor(t.DANGER))
+                item.tone = "DANGER"
             self.group_list.addItem(item)
             if group.key == selected_key:
                 selected_row = row
@@ -2429,15 +2534,20 @@ class MugLayoutPage(QWidget):
         self.base_name.setEnabled(group is not None)
         self.base_name.blockSignals(False)
         if group:
-            errors = {item.path: item.error for item in group.result.errors} if group.result else {}
+            errors = {}
+            for issue in group.result.errors if group.result else ():
+                errors.setdefault(issue.path, []).append(issue.error)
+            counts = getattr(group.result, "page_counts", {})
             for path in group.paths:
-                error = errors.get(path, "")
+                error = " · ".join(errors.get(path, ()))
                 suffix = " · отдельно" if path in group.forced_solo_paths else ""
-                item = QListWidgetItem(f"⚠ {Path(path).name}{suffix} · {error}" if error else f"{Path(path).name}{suffix}")
+                if counts.get(path, 1) > 1:
+                    suffix += f" · страниц: {counts[path]}"
+                item = StatusListItem(f"⚠ {Path(path).name}{suffix} · {error}" if error else f"{Path(path).name}{suffix}")
                 item.setData(Qt.ItemDataRole.UserRole, path)
-                item.setToolTip(path)
+                item.setToolTip(f"{path}\n{error}" if error else path)
                 if error:
-                    item.setForeground(QColor(t.DANGER))
+                    item.tone = "DANGER"
                 self.print_list.addItem(item)
         self._update_preview()
         self._update_summary_and_export()
@@ -2458,11 +2568,12 @@ class MugLayoutPage(QWidget):
         self.output_path.setToolTip(group.root_path if workflow_group else "")
         if workflow_group and group.unsupported_paths:
             files = ", ".join(Path(path).name for path in group.unsupported_paths)
-            self.status.setText(f"Для раскладки нужны PNG или JPG: {files}")
+            self.status.setText(f"Неподдерживаемые файлы: {files}")
 
     def _workflow_run(self, group):
         job = self.workflow.repository.get_job(group.workflow_id)
-        return next((run for run in job.direction_runs if run.key == group.source_node), None) if job else None
+        return next((run for run in job.direction_runs
+                     if run.key == group.source_node and run.stage == self.WORKFLOW_STAGE), None) if job else None
 
     def _open_workflow_export(self):
         group = self.current_group()
@@ -2472,7 +2583,7 @@ class MugLayoutPage(QWidget):
 
     def _invalidate_workflow_export(self, group):
         if group.workflow_id:
-            self.workflow.clear_tool_outputs(group.workflow_id, group.source_node, WorkflowStage.MUG_LAYOUT_REVIEW)
+            self.workflow.clear_tool_outputs(group.workflow_id, group.source_node, self.WORKFLOW_STAGE)
 
     def remove_selected_files(self) -> None:
         group = self.current_group()
@@ -2668,18 +2779,21 @@ class MugLayoutPage(QWidget):
                 continue
             generation = group.generation
             QTimer.singleShot(120, lambda key=group.key, value=generation: self._start_layout(key, value))
-        self.status.setText("Анализ прозрачности и подбор комбинаций…" if any(group.calculating for group in self.groups) else "Рамка принта: 21,6 × 9,7 см · 300 ppi")
+        self.status.setText("Анализ прозрачности и подбор комбинаций…" if any(group.calculating for group in self.groups) else self.IDLE_MESSAGE)
         self._refresh_group_list(group_key)
         self._update_summary_and_export()
+
+    def _layout_worker(self, group):
+        return MugLayoutWorker(
+            group.key, group.generation, list(group.paths), self.current_preset(), self.current_margins(),
+            self.current_gap_mm(), group.forced_solo_paths,
+        )
 
     def _start_layout(self, group_key: str, generation: int) -> None:
         group = self._group(group_key)
         if not group or generation != group.generation or not group.paths or not self.current_preset():
             return
-        worker = MugLayoutWorker(
-            group.key, generation, list(group.paths), self.current_preset(), self.current_margins(),
-            self.current_gap_mm(), group.forced_solo_paths,
-        )
+        worker = self._layout_worker(group)
         worker.signals.finished.connect(self._layout_finished)
         worker.signals.failed.connect(self._layout_failed)
         self._workers.append(worker)
@@ -2692,6 +2806,8 @@ class MugLayoutPage(QWidget):
             return
         group.result = result
         group.calculating = False
+        if result is None:
+            return
         group.preview_index = min(group.preview_index, max(0, len(result.sheets) - 1))
         self.status.setText("Экспорт заблокирован · исправьте отмеченные файлы" if result.errors else "Раскладка готова · рамки и поля не экспортируются")
         self._refresh_group_list(group.key if self.current_group() and self.current_group().key == group.key else "")
@@ -2791,12 +2907,14 @@ class MugLayoutPage(QWidget):
         return True
 
     def _update_summary_and_export(self) -> None:
-        total_prints = sum(len(group.paths) for group in self.groups)
+        total_prints = sum(group.print_count for group in self.groups)
         total_sheets = sum(len(group.result.sheets) for group in self.groups if group.result)
         total_errors = sum(len(group.result.errors) for group in self.groups if group.result)
         calculating = any(group.calculating for group in self.groups if not group.workflow_id)
         set_ui(self.summary, tone="danger" if total_errors else "success" if total_sheets else "info")
-        self.summary.setText(f"Папок: {len(self.groups)} · листов: {total_sheets} · принтов: {total_prints}" if self.groups else "Добавьте PNG или JPG")
+        self.summary.setVisible(bool(self.groups))
+        set_ui(self.load_button, role="secondary" if self.groups else "primary")
+        self.summary.setText(f"Папок: {len(self.groups)} · листов: {total_sheets} · принтов: {total_prints}")
         ready_groups = [group for group in self.groups if group.paths and not group.workflow_id]
         ready = bool(ready_groups) and not calculating and all(
             group.result and group.result.sheets and not group.result.errors and not group.unsupported_paths
@@ -2835,6 +2953,22 @@ class MugLayoutPage(QWidget):
             self.output_path.setText(selected)
             self._save_preferences()
 
+    def _export_worker(self, tasks):
+        return MugExportWorker(tasks)
+
+    def _standalone_export_directories(self, groups):
+        if not self.output_path.text():
+            self.choose_output()
+        if not self.output_path.text():
+            return []
+        return [Path(self.output_path.text()) / folder for folder in self._export_folder_names(groups)]
+
+    def _workflow_export_directory(self, job, run):
+        return self.workflow.tool_directory(job, run, self.WORKFLOW_STAGE) / uuid4().hex
+
+    def _export_filenames(self, result, base_name, output_format):
+        return [f"{base_name}_{index:03d}.{output_format.lower()}" for index in range(1, len(result.sheets) + 1)]
+
     def export(self) -> None:
         with operation("UI", "Запуск экспорта автораскладки") as diagnostic:
             if any(isinstance(worker, MugExportWorker) for worker in self._workers):
@@ -2854,31 +2988,35 @@ class MugLayoutPage(QWidget):
             if routed:
                 try:
                     run = self._workflow_run(current)
+                    if not run:
+                        raise ValueError("Направление уже перешло на другой этап")
                     job = self.workflow.repository.get_job(current.workflow_id)
                     validate_output_basename(current.base_name)
-                    directory = self.workflow.tool_directory(job, run, WorkflowStage.MUG_LAYOUT_REVIEW) / uuid4().hex
-                    current.export_path = str(directory.parent)
-                    self._invalidate_workflow_export(current)
+                    directories = [self._workflow_export_directory(job, run)]
                 except (OSError, ValueError) as error:
                     QMessageBox.warning(self, "Экспорт", str(error))
                     return
                 context = (current.key, current.generation, current.base_name)
-                self.output_path.setText(current.export_path)
-            elif not self.output_path.text():
-                self.choose_output()
-            if not self.output_path.text():
-                return
-            if not routed:
-                directory = Path(self.output_path.text())
-            folder_names = [""] if routed else self._export_folder_names(ready_groups)
+            else:
+                try:
+                    directories = self._standalone_export_directories(ready_groups)
+                except (OSError, ValueError) as error:
+                    QMessageBox.warning(self, "Экспорт", str(error))
+                    return
+                if not directories:
+                    return
+            output_format = self.export_format.currentText()
             tasks = []
             targets = []
-            for group, folder_name in zip(ready_groups, folder_names):
+            for group, target_directory in zip(ready_groups, directories, strict=True):
                 base_name = validate_output_basename(group.base_name)
-                target_directory = directory / folder_name
                 tasks.append((group.result, str(target_directory), base_name))
-                targets.extend(target_directory / f"{base_name}_{index:03d}.png" for index in range(1, len(group.result.sheets) + 1))
+                filenames = self._export_filenames(group.result, base_name, output_format)
+                targets.extend(target_directory / filename for filename in filenames)
             source_keys = {str(Path(path).resolve()).casefold() for group in self.groups for path in group.paths}
+            if len({str(path.resolve()).casefold() for path in targets}) != len(targets):
+                QMessageBox.warning(self, "Экспорт", "Совпадают имена выходных файлов. Измените итоговые имена.")
+                return
             if any(str(path.resolve()).casefold() in source_keys for path in targets):
                 QMessageBox.warning(self, "Экспорт", "Папка результата содержит один из исходных файлов под именем автораскладки.")
                 return
@@ -2892,10 +3030,17 @@ class MugLayoutPage(QWidget):
                     decision["status"] = "accepted" if answer == QMessageBox.StandardButton.Yes else "cancelled"
                 if answer != QMessageBox.StandardButton.Yes:
                     return
+            if routed:
+                try:
+                    self._invalidate_workflow_export(current)
+                except (OSError, ValueError) as error:
+                    QMessageBox.warning(self, "Экспорт", str(error))
+                    return
             self.export_button.setEnabled(False)
-            self.export_button.setText("Экспорт PNG…")
-            self.status.setText("Экспорт PNG…")
-            worker = MugExportWorker(tasks)
+            self.export_format.setEnabled(False)
+            self.export_button.setText(f"Экспорт {output_format}…")
+            self.status.setText(f"Экспорт {output_format}…")
+            worker = self._export_worker(tasks)
             self._export_context = context
             worker.signals.finished.connect(self._export_finished)
             worker.signals.failed.connect(self._export_failed)
@@ -2903,10 +3048,14 @@ class MugLayoutPage(QWidget):
             self._update_workflow_controls()
             self.thread_pool.start(worker)
 
+    def exporting_direction(self, key) -> bool:
+        return bool(self._export_context and self._export_context[0] == f"workflow:{key[0]}:{key[1]}")
+
     def _export_finished(self, outputs) -> None:
         context, self._export_context = self._export_context, None
         self._workers = [worker for worker in self._workers if not isinstance(worker, MugExportWorker)]
-        self.export_button.setText("Экспортировать PNG")
+        self.export_format.setEnabled(True)
+        self.export_button.setText(f"Экспортировать {self.export_format.currentText()}")
         self._update_summary_and_export()
         if context:
             key, generation, base_name = context
@@ -2917,7 +3066,7 @@ class MugLayoutPage(QWidget):
                 return
             try:
                 self.workflow.record_tool_outputs(
-                    group.workflow_id, group.source_node, WorkflowStage.MUG_LAYOUT_REVIEW, outputs,
+                    group.workflow_id, group.source_node, self.WORKFLOW_STAGE, outputs,
                 )
             except (OSError, ValueError) as error:
                 self._export_context = context
@@ -2932,7 +3081,7 @@ class MugLayoutPage(QWidget):
         if not self.workflow or not group or not group.workflow_id:
             return
         try:
-            self.workflow.confirm_tool(group.workflow_id, group.source_node, WorkflowStage.MUG_LAYOUT_REVIEW)
+            self.workflow.confirm_tool(group.workflow_id, group.source_node, self.WORKFLOW_STAGE)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Автораскладка", str(error))
             return
@@ -2944,10 +3093,11 @@ class MugLayoutPage(QWidget):
             group = self._group(context[0])
             if group and (group.generation, group.base_name) == context[1:]:
                 self.workflow.record_tool_error(
-                    group.workflow_id, group.source_node, WorkflowStage.MUG_LAYOUT_REVIEW, ValueError(error),
+                    group.workflow_id, group.source_node, self.WORKFLOW_STAGE, ValueError(error),
                 )
         self._workers = [worker for worker in self._workers if not isinstance(worker, MugExportWorker)]
-        self.export_button.setText("Экспортировать PNG")
+        self.export_format.setEnabled(True)
+        self.export_button.setText(f"Экспортировать {self.export_format.currentText()}")
         self._update_summary_and_export()
         self.status.setText("Ошибка экспорта")
         self._update_workflow_controls()
@@ -2964,9 +3114,165 @@ class MugLayoutPage(QWidget):
         return result
 
 
+class PrintLayoutPage(MugLayoutPage):
+    TITLE = "Раскладка принтов"
+    IDLE_MESSAGE = "PNG, TIFF, PDF, JPEG, WebP, BMP · 300 DPI"
+    WORKFLOW_STAGE = WorkflowStage.PRINT_LAYOUT_REVIEW
+    EXTENSIONS = PRINT_EXTENSIONS
+    FILE_FILTER = "Принты (" + " ".join(f"*{ext} *{ext.upper()}" for ext in EXTENSIONS) + ")"
+    CANVAS = PrintCanvas
+    SETTINGS = PrintCanvasSettingsDialog
+    EDITABLE = False
+    OUTPUT_FORMATS = ("PNG", "TIFF", "PDF")
+
+    def __init__(self, preset_store=None, parent=None, preferences_store=None, workflow=None):
+        self._settings = None if workflow else load_workspace_settings()
+        super().__init__(preset_store or MugLayoutPresetStore(APP_DIR / "print_layout_presets.json"),
+                         parent, preferences_store or PrintPreferencesStore(), workflow)
+        self.choose_output_button.hide()
+        self.confirm_workflow_button.setText("Подтвердить раскладку")
+        self.thread_pool = QThreadPool(self)
+        self.thread_pool.setMaxThreadCount(1)
+        self.print_list.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+        self.remove_action = self.print_list.addAction("Убрать из списка")
+        self.remove_action.setShortcut(QKeySequence.StandardKey.Delete)
+        self.remove_action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+        self.remove_action.triggered.connect(self.remove_selected_files)
+        self._update_workflow_controls()
+
+    def _working_root(self):
+        return (self.workflow.settings if self.workflow else self._settings).working_root
+
+    def _update_workflow_controls(self):
+        super()._update_workflow_controls()
+        group = self.current_group()
+        self.remove_action.setEnabled(bool(group and not group.workflow_id))
+        if not group or not group.workflow_id:
+            self.output_path.setText(str(self._working_root() / PRINT_LAYOUT_FOLDER))
+        self.output_path.setToolTip(self.output_path.text())
+
+    def _standalone_export_directories(self, groups):
+        return [print_layout_directory(self._working_root())] * len(groups)
+
+    def _workflow_export_directory(self, job, run):
+        return self.workflow.tool_directory(job, run, self.WORKFLOW_STAGE)
+
+    def _format_changed(self, value):
+        super()._format_changed(value)
+        group = self.current_group()
+        if group and group.workflow_id:
+            self._invalidate_workflow_export(group)
+            self._update_workflow_controls()
+
+    def remove_selected_files(self):
+        group = self.current_group()
+        selected = {item.data(Qt.ItemDataRole.UserRole) for item in self.print_list.selectedItems()}
+        if group and not group.workflow_id and selected:
+            group.paths = [path for path in group.paths if path not in selected]
+            self.schedule_layout(group.key)
+
+    def _save_preferences(self):
+        preset = self.current_preset()
+        self.preferences = PrintPreferences(
+            preset.key, self.current_gap_mm(), self.current_margins(), "",
+            self.canvas_settings.max_width.value(), self.canvas_settings.max_height.value(),
+            self.export_format.currentText(),
+        )
+        self.preferences_store.save(self.preferences)
+
+    def _canvas_settings_changed(self):
+        self._save_preferences()
+        self.schedule_layout()
+
+    def _layout_failed(self, group_key, generation, error):
+        group = self._group(group_key)
+        if group and generation == group.generation:
+            group.result = LayoutResult(self.current_preset(), (), tuple(
+                PrintItem(path, Path(path).name, error=error) for path in group.paths
+            ))
+            group.calculating = False
+            self._refresh_group_list()
+        super()._layout_failed(group_key, generation, error)
+
+    def _layout_worker(self, group):
+        return PrintLayoutWorker(group, self.current_preset(), self.preferences)
+
+    def _export_filenames(self, result, base_name, output_format):
+        return result.export_filenames(base_name, output_format)
+
+    def _export_worker(self, tasks):
+        from .print_layout_engine import export_layout as export_prints
+        fmt = self.export_format.currentText()
+        return MugExportWorker(tasks, fmt, partial(export_prints, output_format=fmt))
+
+    def cancel_calculations(self, key=""):
+        for worker in self._workers:
+            if isinstance(worker, PrintLayoutWorker) and (not key or worker.group_key == key):
+                worker.cancel.set()
+
+    def schedule_layout(self, group_key="", *, invalidate=True):
+        self.cancel_calculations(group_key)
+        super().schedule_layout(group_key, invalidate=invalidate)
+
+    def remove_current_group(self):
+        if group := self.current_group():
+            self.cancel_calculations(group.key)
+        super().remove_current_group()
+
+    def clear(self):
+        self.cancel_calculations()
+        super().clear()
+
+    def _update_preview(self):
+        super()._update_preview()
+        group = self.current_group()
+        if group and group.calculating:
+            self.status.setText("Анализ прозрачности и подбор комбинаций…")
+        elif group and group.result and group.result.errors:
+            self.status.setText("Экспорт заблокирован · исправьте отмеченные файлы")
+        elif group and group.result and group.result.sheets:
+            self.status.setText("Раскладка готова · исходный размер · 300 DPI")
+        else:
+            self.status.setText(self.IDLE_MESSAGE)
+
+
 class RoutePreviewDialog(DeliveryReviewDialog):
     def __init__(self, parent=None):
         super().__init__(DEMO_FINAL_RESULTS, parent)
+
+
+class HistoryModel(QAbstractTableModel):
+    headers = ("Поставка", "Магазин", "Маркетплейс", "Результат", "Завершено")
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.rows = []
+        self.visible_rows = []
+        self.query = ""
+
+    def update_rows(self, rows, query):
+        query = query.strip().casefold()
+        if self.rows == rows and self.query == query:
+            return
+        self.beginResetModel()
+        self.rows = rows
+        self.query = query
+        self.visible_rows = [row for row in rows if query in " ".join(row).casefold()] if query else rows
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.visible_rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.headers)
+
+    def headerData(self, section, orientation, role):
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
+            return self.headers[section]
+
+    def data(self, index, role):
+        if index.isValid() and role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            return self.visible_rows[index.row()][index.column()]
 
 
 class HistoryPage(QWidget):
@@ -2974,36 +3280,45 @@ class HistoryPage(QWidget):
         super().__init__(parent)
         self.workflow = workflow
         root = QVBoxLayout(self)
-        root.setContentsMargins(t.PAGE_INSET, t.SECTION_GAP, t.PAGE_INSET, t.PAGE_INSET)
+        inset(root, t.PAGE_INSET)
         root.setSpacing(t.ITEM_GAP)
-        root.addWidget(label("История", "pageTitle"))
-        panel = QFrame()
-        panel.setObjectName("panel")
-        panel_layout = QVBoxLayout(panel)
-        self.table = QTableWidget(0, 5)
-        table = self.table
-        table.setHorizontalHeaderLabels(("Поставка", "Магазин", "Маркетплейс", "Результат", "Завершено"))
-        table.verticalHeader().setVisible(False)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        table.setAlternatingRowColors(True)
-        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        panel_layout.addWidget(table)
-        self.empty_message = label("Завершённых поставок пока нет", "muted")
-        panel_layout.addWidget(self.empty_message)
-        root.addWidget(panel, 1)
-        self.refresh()
+        header = QHBoxLayout()
+        header.addWidget(label("История", "pageTitle"), 1)
+        self.search = SearchField("Найти в истории", self)
+        self.search.setMinimumWidth(t.SEARCH_WIDTH)
+        self.search.textChanged.connect(self._filter_rows)
+        header.addWidget(self.search)
+        root.addLayout(header)
+        self.table = QTableView()
+        self.model = HistoryModel(self.table)
+        self.table.setModel(self.model)
+        self.table.verticalHeader().hide()
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self.table.setAccessibleName("История поставок")
+        root.addWidget(self.table, 1)
+        self.empty_message = EmptyState("history", "Завершённых поставок пока нет",
+                                        "Здесь появятся результаты обработки и даты завершения.")
+        root.addWidget(self.empty_message, 1)
 
     def refresh(self) -> None:
-        if not self.workflow:
-            return
-        jobs = self.workflow.repository.completed_jobs()
-        self.empty_message.setVisible(not jobs)
-        self.table.setRowCount(len(jobs))
-        for row_index, job in enumerate(jobs):
+        jobs = self.workflow.repository.completed_jobs() if self.workflow else ()
+        rows = []
+        for job in jobs:
             result = "Завершено" if job.stage == WorkflowStage.COMPLETED else (job.error or "Ошибка")
-            values = (job.file_name, job.store, job.marketplace, result, job.updated_at.replace("T", " ")[:16])
-            for column, value in enumerate(values):
-                self.table.setItem(row_index, column, QTableWidgetItem(str(value)))
+            rows.append((job.file_name, job.store, job.marketplace, result, job.updated_at.replace("T", " ")[:16]))
+        self._filter_rows(self.search.text(), rows)
+
+    def _filter_rows(self, text, rows=None):
+        self.model.update_rows(self.model.rows if rows is None else rows, text)
+        self.table.setVisible(bool(self.model.visible_rows))
+        self.empty_message.setVisible(not self.model.visible_rows)
+        if self.model.rows:
+            self.empty_message.title.setText("Совпадений нет")
+            self.empty_message.hint.setText("Измените запрос или очистите поиск.")
+        else:
+            self.empty_message.title.setText("Завершённых поставок пока нет")
+            self.empty_message.hint.setText("Здесь появятся результаты обработки и даты завершения.")
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -3124,9 +3439,24 @@ class SettingsPage(QWidget):
         layout.setContentsMargins(t.SECTION_GAP, t.SECTION_GAP, t.SECTION_GAP, t.SECTION_GAP)
         layout.setSpacing(t.PANEL_INSET)
 
+        appearance = QHBoxLayout()
+        caption = label("Тема оформления", "sectionTitle")
+        appearance.addWidget(caption)
+        self.theme_choice = QComboBox()
+        caption.setBuddy(self.theme_choice)
+        self.theme_choice.addItem("Как в системе", "system")
+        self.theme_choice.addItem("Светлая", "light")
+        self.theme_choice.addItem("Тёмная", "dark")
+        mode = appearance_settings().value("theme", "system")
+        self.theme_choice.setCurrentIndex(max(0, self.theme_choice.findData(mode)))
+        self.theme_choice.currentIndexChanged.connect(lambda _: choose_theme(self.theme_choice.currentData()))
+        appearance.addWidget(self.theme_choice)
+        appearance.addStretch()
+        layout.addLayout(appearance)
+
         panel = QFrame()
         panel.setObjectName("softPanel")
-        panel.setMaximumWidth(820)
+        panel.setMaximumWidth(t.READING_WIDTH)
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(t.PAGE_INSET, t.SECTION_GAP, t.PAGE_INSET, t.PAGE_INSET)
         panel_layout.setSpacing(t.ITEM_GAP)
@@ -3137,6 +3467,7 @@ class SettingsPage(QWidget):
         self.working_parent_path = QLineEdit(self.workspace_settings.working_parent)
         self.working_parent_path.setObjectName("workingParentPath")
         self.working_parent_path.setReadOnly(True)
+        self.working_parent_path.setAccessibleName("Рабочий путь")
         parent_row.addWidget(self.working_parent_path, 1)
         choose = button("Выбрать папку", "secondaryButton")
         choose.clicked.connect(self._choose_working_parent)
@@ -3147,6 +3478,7 @@ class SettingsPage(QWidget):
         self.working_folder_path = QLineEdit(str(self.workspace_settings.working_root))
         self.working_folder_path.setObjectName("workingFolderPath")
         self.working_folder_path.setReadOnly(True)
+        self.working_folder_path.setAccessibleName("Итоговая рабочая папка")
         panel_layout.addWidget(self.working_folder_path)
 
         usage = QFrame()
@@ -3204,30 +3536,8 @@ class NavigationButton(QPushButton):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(t.ITEM_GAP)
-        asset_name = {
-            "Поставки": "supplies.svg",
-            "Маршруты поставок": "supplies.svg",
-            "RexArticles": "search.svg",
-            "RexResizer": "resizer.svg",
-            "Автораскладка принтов кружек": "mug-layout.svg",
-            "История": "history.svg",
-            "Настройки": "settings.svg",
-        }.get(title)
-        if asset_name:
-            self.icon_label = QLabel()
-            self.icon_label.setObjectName("navIcon")
-            source = QPixmap(str(Path(__file__).parent / "assets" / asset_name))
-            source = source.scaled(t.NAV_ICON_SIZE, t.NAV_ICON_SIZE, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            tinted = QPixmap(source.size())
-            tinted.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(tinted)
-            painter.drawPixmap(0, 0, source)
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
-            painter.fillRect(tinted.rect(), QColor(t.TEXT))
-            painter.end()
-            self.icon_label.setPixmap(tinted)
-        else:
-            self.icon_label = label(icon, "navIcon")
+        self.icon_label = Symbol(icon, t.NAV_ICON_SIZE)
+        self.icon_label.setObjectName("navIcon")
         self.icon_label.setFixedSize(t.NAV_TARGET, t.NAV_TARGET)
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title_label = label(title, "navText")
@@ -3242,14 +3552,17 @@ class Sidebar(QFrame):
     page_selected = Signal(int)
 
     NAVIGATION = (
-        ("▣", "Маршруты поставок"),
-        ("⌕", "RexArticles"),
-        ("↔", "RexResizer"),
-        ("∑", "Подсчет"),
-        ("▦", "Автораскладка принтов кружек"),
-        ("◷", "История"),
-        ("⚙", "Настройки"),
+        ("supplies", "Маршруты поставок"),
+        ("search", "RexArticles"),
+        ("resizer", "RexResizer"),
+        ("counts", "Подсчет"),
+        ("mug-layout", "Автораскладка принтов кружек"),
+        ("history", "История"),
+        ("settings", "Настройки"),
+        ("print-layout", "Раскладка принтов"),
     )
+    # Keep existing page IDs and keyboard shortcuts, group both layout tools together.
+    DISPLAY_ORDER = (0, 1, 2, 3, 4, 7, 5, 6)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -3259,58 +3572,52 @@ class Sidebar(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(t.ITEM_GAP, t.SECTION_GAP, t.ITEM_GAP, t.SECTION_GAP)
         layout.setSpacing(t.ITEM_GAP)
-        brand = QHBoxLayout()
-        mark = label("R", "brandMark")
+        mark = QPushButton("R")
+        mark.setObjectName("brandMark")
+        mark.setAccessibleName("Все разделы Rex Workspace")
+        mark.setToolTip("Все разделы Rex Workspace")
         mark.setFixedSize(t.NAV_TARGET, t.NAV_TARGET)
-        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        brand.addWidget(mark)
-        self.brand_title = label("Rex Workspace", "brand")
-        brand.addWidget(self.brand_title)
-        brand.addStretch()
-        layout.addLayout(brand)
-        layout.addSpacing(15)
-        self.work_caption = label("РАБОТА", "navCaption")
-        self.work_caption.setFixedHeight(14)
-        layout.addWidget(self.work_caption)
+        self.menu = QMenu(mark)
+        mark.clicked.connect(self._show_sections)
+        layout.addWidget(mark)
+        layout.addSpacing(t.SECTION_GAP)
         group = QButtonGroup(self)
         group.setExclusive(True)
-        self.buttons = []
+        self.buttons = [None] * len(self.NAVIGATION)
         self.navigation_dividers = []
-        for index, (icon, title) in enumerate(self.NAVIGATION):
+        for index in self.DISPLAY_ORDER:
+            asset, title = self.NAVIGATION[index]
             if index in (4, 5):
-                layout.addSpacing(6)
+                layout.addSpacing(t.LABEL_GAP)
                 divider = QFrame()
                 divider.setObjectName("navDivider")
-                divider.setFixedHeight(1)
+                divider.setFixedHeight(t.BORDER)
                 layout.addWidget(divider)
                 self.navigation_dividers.append(divider)
-                layout.addSpacing(6)
+                layout.addSpacing(t.LABEL_GAP)
             if index == 5:
-                self.system_caption = label("СИСТЕМА", "navCaption")
-                self.system_caption.setFixedHeight(0)
-                layout.addWidget(self.system_caption)
-            nav = NavigationButton(icon, title)
+                layout.addStretch()
+            nav = NavigationButton(asset, title)
+            key = QKeySequence(f"Ctrl+{index + 1}")
+            nav.setShortcut(key)
+            shortcut = key.toString(QKeySequence.SequenceFormat.NativeText)
+            action = self.menu.addAction(icon(asset), f"{title}\t{shortcut}")
+            action.triggered.connect(nav.click)
             nav.clicked.connect(partial(self.page_selected.emit, index))
             group.addButton(nav)
-            self.buttons.append(nav)
+            self.buttons[index] = nav
             layout.addWidget(nav)
         self.buttons[0].setChecked(True)
-        layout.addStretch()
-        self._animation = None
-        self.set_expanded(False, animate=False)
+        self.set_expanded(False)
+
+    def _show_sections(self):
+        mark = self.menu.parentWidget()
+        self.menu.popup(mark.mapToGlobal(mark.rect().topRight()))
 
     def set_expanded(self, expanded: bool, *, animate: bool = True) -> None:
-        self._expanded = False
-        self._set_content_visible(False)
         self.setFixedWidth(t.NAV_WIDTH)
-
-    def _set_content_visible(self, visible: bool) -> None:
-        self.brand_title.setVisible(visible)
-        # Captions keep their height while collapsed so navigation icons never jump.
-        self.work_caption.setText("РАБОТА" if visible else "")
-        self.system_caption.setText("СИСТЕМА" if visible else "")
         for nav in self.buttons:
-            nav.set_expanded(visible)
+            nav.set_expanded(False)
 
 
 class MainWindow(QMainWindow):
@@ -3348,12 +3655,17 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(MugLayoutPage(mug_preset_store, preferences_store=mug_preferences_store, workflow=self.workflow))
         self.pages.addWidget(HistoryPage(self.workflow))
         self.pages.addWidget(SettingsPage(self.workspace_settings, workflow=self.workflow))
+        self.print_layout_page = PrintLayoutPage(workflow=self.workflow)
+        self.pages.addWidget(self.print_layout_page)
         self.final_processing_page = FinalProcessingPage(self.workflow)
         self.pages.addWidget(self.final_processing_page)
         self.final_processing_page.back_requested.connect(self.sidebar.buttons[0].click)
         self.articles_page = self.pages.widget(1)
         self.resizer_page = self.pages.widget(2)
         self.mug_layout_page = self.pages.widget(4)
+        self.resizer_page.mug_export_running = lambda key: (
+            self.mug_layout_page.exporting_direction(key) or self.print_layout_page.exporting_direction(key)
+        )
         self.settings_page = self.pages.widget(6)
         self.order_counts_page.sheets_settings_changed.connect(self.settings_page.save_sheets_settings)
         self.articles_page.busy_changed.connect(lambda busy: self.settings_page.articles_settings.setEnabled(not busy))
@@ -3367,11 +3679,16 @@ class MainWindow(QMainWindow):
             self.articles_page.is_searching or self.articles_page.active_parse_workers
             or (self.resizer_page.worker and self.resizer_page.worker.isRunning())
             or self.resizer_page._running_direction
-            or any(isinstance(worker, MugExportWorker) for worker in self.mug_layout_page._workers)
+            or any(isinstance(worker, MugExportWorker) for page in (self.mug_layout_page, self.print_layout_page)
+                   for worker in page._workers)
         )
         self.articles_page.imported.connect(self.pages.widget(0).refresh_workflow_jobs)
         self.articles_page.load_button.hide()
         self.sidebar.page_selected.connect(self._navigate)
+        open_supplies = QShortcut(QKeySequence.StandardKey.Open, self.pages.widget(0))
+        open_supplies.activated.connect(self._load_supplies_from_routes)
+        preferences = QShortcut(QKeySequence("Ctrl+,"), self)
+        preferences.activated.connect(self.sidebar.buttons[6].click)
         self.pages.currentChanged.connect(self._refresh_page)
         self.settings_page.settings_changed.connect(self._workspace_settings_changed)
         layout.addWidget(self.sidebar)
@@ -3383,7 +3700,7 @@ class MainWindow(QMainWindow):
         margin = t.SECTION_GAP if available < t.COMPACT_BREAKPOINT else t.PAGE_INSET
         for layout in (
             self.articles_page.work_area.layout(), self.resizer_page.work_area.layout(),
-            self.mug_layout_page.layout(), self.order_counts_page.layout(),
+            self.mug_layout_page.layout(), self.print_layout_page.layout(), self.order_counts_page.layout(),
             self.pages.widget(5).layout(), self.settings_page.layout(),
         ):
             inset(layout, margin)
@@ -3392,6 +3709,7 @@ class MainWindow(QMainWindow):
         sheets_changed = self.workspace_settings.google_sheets != settings.google_sheets
         self.workspace_settings = settings
         self.workflow.settings = settings
+        self.print_layout_page._update_workflow_controls()
         if sheets_changed:
             self.order_counts_page.connect_book()
         self.articles_page._sync_output_folder()
@@ -3408,6 +3726,7 @@ class MainWindow(QMainWindow):
             WorkflowStage.ARTICLES_REVIEW.value: 1,
             WorkflowStage.RESIZER_REVIEW.value: 2,
             WorkflowStage.MUG_LAYOUT_REVIEW.value: 4,
+            WorkflowStage.PRINT_LAYOUT_REVIEW.value: 7,
         }.get(stage)
         if index is not None:
             self.sidebar.buttons[index].click()
@@ -3423,6 +3742,7 @@ class MainWindow(QMainWindow):
             pass
         self.articles_page.stop_workers()
         self.resizer_page.stop_worker()
+        self.print_layout_page.cancel_calculations()
         super().closeEvent(event)
 
     def _navigate(self, index: int) -> None:
@@ -3441,19 +3761,18 @@ class MainWindow(QMainWindow):
             refresh()
         elif page is self.resizer_page:
             page.refresh_settings()
-        elif isinstance(page, HistoryPage):
-            page.refresh()
 
     def dragEnterEvent(self, event) -> None:
-        if self.pages.currentIndex() not in (0, 1, 2, 4):
+        if self.pages.currentIndex() not in (0, 1, 2, 4, 7):
             event.ignore()
             return
         if event.mimeData().hasUrls():
             paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
             if self.pages.currentIndex() == 2:
                 valid = any(Path(path).is_dir() or Path(path).suffix.casefold() in IMAGE_EXTENSIONS | BLOCKING_EXTENSIONS for path in paths)
-            elif self.pages.currentIndex() == 4:
-                valid = any(Path(path).is_dir() or Path(path).suffix.casefold() in MUG_IMAGE_EXTENSIONS for path in paths)
+            elif isinstance(self.pages.currentWidget(), MugLayoutPage):
+                extensions = self.pages.currentWidget().EXTENSIONS
+                valid = any(Path(path).is_dir() or Path(path).suffix.casefold() in extensions for path in paths)
             else:
                 valid = any(Path(path).is_dir() or Path(path).suffix.casefold() == ".pdf" for path in paths)
             if valid:
@@ -3462,7 +3781,7 @@ class MainWindow(QMainWindow):
         event.ignore()
 
     def dropEvent(self, event) -> None:
-        if self.pages.currentIndex() not in (0, 1, 2, 4):
+        if self.pages.currentIndex() not in (0, 1, 2, 4, 7):
             event.ignore()
             return
         paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
@@ -3472,8 +3791,8 @@ class MainWindow(QMainWindow):
             else:
                 event.ignore()
             return
-        if self.pages.currentIndex() == 4:
-            if self.mug_layout_page.add_paths(paths):
+        if isinstance(self.pages.currentWidget(), MugLayoutPage):
+            if self.pages.currentWidget().add_paths(paths):
                 event.acceptProposedAction()
             else:
                 event.ignore()
@@ -3517,6 +3836,7 @@ class MainWindow(QMainWindow):
         self.articles_page.refresh_workflow_jobs()
         self.resizer_page.refresh_directions()
         self.mug_layout_page.refresh_workflow_jobs()
+        self.print_layout_page.refresh_workflow_jobs()
         self.final_processing_page.refresh_workflow_jobs()
 
 
@@ -3548,7 +3868,8 @@ def run(*, smoke_test: bool = False) -> int:
             last_tick = perf_counter()
             if delay >= 500:
                 log_event("UI", "Задержка событий Qt", level="WARNING", delay_ms=round(delay, 1),
-                          page=Sidebar.NAVIGATION[window.pages.currentIndex()][1])
+                          page="Финальная обработка" if window.pages.currentWidget() is window.final_processing_page
+                          else Sidebar.NAVIGATION[window.pages.currentIndex()][1])
 
         monitor = QTimer(window)
         monitor.setInterval(1000)

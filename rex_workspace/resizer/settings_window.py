@@ -4,12 +4,12 @@ from PySide6.QtWidgets import (QVBoxLayout, QHBoxLayout, QPushButton,
                              QComboBox, QHeaderView, QTableWidget, QTableWidgetItem,
                              QLineEdit, QLabel, QSplitter, QWidget, QScrollArea,
                              QMessageBox, QInputDialog, QTabWidget, QCheckBox,
-                             QGroupBox, QFileDialog)
+                             QGridLayout, QGroupBox, QFileDialog, QSizePolicy)
 from PySide6.QtCore import Qt
 from . import config_manager
 from .special_sizes import size_deltas, size_key
 from .. import design_tokens as t
-from ..theme import equip_icon, inset, set_ui
+from ..theme import ElidedButton, equip_icon, inset, set_ui
 
 class ResizerSettingsWidget(QWidget):
     def __init__(self, parent=None, *, trigu_shops=None):
@@ -43,10 +43,13 @@ class ResizerSettingsWidget(QWidget):
         self.right_panel = QWidget()
         right_layout = QVBoxLayout(self.right_panel)
         self.lbl_info = QLabel("Выберите пресет магазина")
+        self.lbl_info.setWordWrap(True)
+        self.lbl_info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         right_layout.addWidget(self.lbl_info)
 
         self.cfg_container = QWidget()
         cfg_layout = QVBoxLayout(self.cfg_container)
+        inset(cfg_layout, t.NONE)
 
         self.btn_del_store = QPushButton("Удалить пресет")
         set_ui(self.btn_del_store, role="destructive")
@@ -63,49 +66,55 @@ class ResizerSettingsWidget(QWidget):
         cfg_layout.addLayout(preset_actions)
 
         # === ТИП ===
-        row_type = QHBoxLayout()
-        row_type.addWidget(QLabel("Тип:"))
+        fields = QGridLayout()
+        fields.setColumnStretch(1, 1)
+        cfg_layout.addLayout(fields)
+        type_label = QLabel("Тип:")
         self.cmb_type = QComboBox()
-        row_type.addWidget(self.cmb_type, 1)
+        type_label.setBuddy(self.cmb_type)
+        fields.addWidget(type_label, 0, 0)
+        fields.addWidget(self.cmb_type, 0, 1)
         self.btn_del_type = QPushButton("🗑")
         equip_icon(self.btn_del_type, "trash", "Удалить выбранный тип", icon_only=True)
         set_ui(self.btn_del_type, role="icon")
         self.btn_del_type.setToolTip("Удалить выбранный тип")
         self.btn_del_type.clicked.connect(self.remove_type)
-        row_type.addWidget(self.btn_del_type)
+        fields.addWidget(self.btn_del_type, 0, 2)
         self.btn_add_type = QPushButton("➕")
         equip_icon(self.btn_add_type, "add", "Добавить тип", icon_only=True)
         set_ui(self.btn_add_type, role="icon")
         self.btn_add_type.setToolTip("Добавить тип")
         self.btn_add_type.clicked.connect(lambda: self.quick_add("type", self.cmb_type))
-        row_type.addWidget(self.btn_add_type)
-        cfg_layout.addLayout(row_type)
+        fields.addWidget(self.btn_add_type, 0, 3)
 
         # === РАСПОЛОЖЕНИЕ (теперь привязано к магазину) ===
-        row_place = QHBoxLayout()
-        row_place.addWidget(QLabel("Расположение:"))
+        place_label = QLabel("Расположение:")
         self.cmb_place = QComboBox()
-        row_place.addWidget(self.cmb_place, 1)
+        place_label.setBuddy(self.cmb_place)
+        fields.addWidget(place_label, 1, 0)
+        fields.addWidget(self.cmb_place, 1, 1)
         self.btn_del_place = QPushButton("🗑")
         equip_icon(self.btn_del_place, "trash", "Удалить выбранное расположение", icon_only=True)
         set_ui(self.btn_del_place, role="icon")
         self.btn_del_place.setToolTip("Удалить выбранное расположение")
         self.btn_del_place.clicked.connect(self.remove_placement)
-        row_place.addWidget(self.btn_del_place)
+        fields.addWidget(self.btn_del_place, 1, 2)
         self.btn_add_place = QPushButton("➕")
         equip_icon(self.btn_add_place, "add", "Добавить расположение", icon_only=True)
         set_ui(self.btn_add_place, role="icon")
         self.btn_add_place.setToolTip("Добавить расположение")
         self.btn_add_place.clicked.connect(lambda: self.quick_add("placement", self.cmb_place))
-        row_place.addWidget(self.btn_add_place)
-        cfg_layout.addLayout(row_place)
+        fields.addWidget(self.btn_add_place, 1, 3)
 
         self.tbl_sizes = QTableWidget(0, 5)
         self.tbl_sizes.setHorizontalHeaderLabels(
             ("Размер футболки", "Ширина (см)", "Высота (см)", "Δ ширины (см)", "Δ высоты (см)")
         )
         self.tbl_sizes.itemChanged.connect(self._update_size_deltas)
-        self.tbl_sizes.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        header = self.tbl_sizes.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_sizes.verticalHeader().hide()
         cfg_layout.addWidget(self.tbl_sizes, 1)
 
         table_actions = QHBoxLayout()
@@ -118,14 +127,13 @@ class ResizerSettingsWidget(QWidget):
         self.btn_save.clicked.connect(self.save_current_preset)
         table_actions.addWidget(add_size)
         table_actions.addWidget(delete_size)
-        self.btn_move_size_up = set_ui(QPushButton("↑"), role="secondary")
-        self.btn_move_size_down = set_ui(QPushButton("↓"), role="secondary")
+        self.btn_move_size_up = set_ui(QPushButton(), role="icon")
+        self.btn_move_size_down = set_ui(QPushButton(), role="icon")
         for button, step, title in (
             (self.btn_move_size_up, -1, "Переместить размер выше"),
             (self.btn_move_size_down, 1, "Переместить размер ниже"),
         ):
-            button.setAccessibleName(title)
-            button.setToolTip(title)
+            equip_icon(button, "arrow-up" if step < 0 else "arrow-down", title, icon_only=True)
             button.clicked.connect(lambda _, offset=step: self.move_size_row(offset))
             table_actions.addWidget(button)
         self.tbl_sizes.currentCellChanged.connect(self._update_move_actions)
@@ -141,8 +149,8 @@ class ResizerSettingsWidget(QWidget):
 
         main_split.addWidget(left_panel)
         main_split.addWidget(self.right_panel)
-        main_split.setStretchFactor(0, 1)
-        main_split.setStretchFactor(1, 2)
+        main_split.setStretchFactor(1, 1)
+        main_split.setSizes([t.RESIZER_SPLIT, t.WINDOW_DEFAULT[0] - t.RESIZER_SPLIT])
 
         stores_tab = QWidget()
         stores_layout = QVBoxLayout(stores_tab)
@@ -338,7 +346,8 @@ class ResizerSettingsWidget(QWidget):
             item = self.stores_layout.takeAt(0)
             if item.widget(): item.widget().deleteLater()
         for store in config_manager.get_stores():
-            btn = QPushButton(store)
+            btn = ElidedButton(store)
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             set_ui(btn, role="secondary")
             btn.clicked.connect(lambda _, s=store: self.select_store(s))
             self.stores_layout.insertWidget(0, btn)

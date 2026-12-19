@@ -26,43 +26,35 @@ from .order_counts import (
     CountSheet, TEMPLATES, address, coordinates, normalize, intersects, load_supplies, template_name,
     parse_input, addition, keyword_map, mug_exception, rule_categories, with_categories,
 )
-from .theme import WrappedText, equip_icon, inset, set_ui
+from .theme import EmptyState, SearchField, WrappedText, button, equip_icon, inset, label, set_ui
 from .workspace_settings import _atomic_json_write
-
-
-def button(title, name="secondaryButton"):
-    widget = QPushButton(title)
-    widget.setObjectName(name)
-    role = {"primaryButton": "primary", "ghostButton": "ghost"}.get(name, "secondary")
-    return set_ui(widget, role=role)
-
-
-def label(title, name=""):
-    widget = QLabel(title)
-    widget.setObjectName(name)
-    widget.setTextFormat(Qt.TextFormat.PlainText)
-    widget.setWordWrap(True)
-    return widget
 
 
 class SheetsSettingsDialog(QDialog):
     def __init__(self, settings: SheetsSettings, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Google Sheets")
+        self.setMinimumWidth(t.FORM_WIDTH)
         self.settings = settings
         root = QVBoxLayout(self)
         inset(root, t.DIALOG_INSET)
         root.setSpacing(t.ITEM_GAP)
         form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         form.setSpacing(t.ITEM_GAP)
         self.spreadsheet = QLineEdit(settings.spreadsheet_id)
         self.credentials = QLineEdit(settings.credentials_path)
         self.credentials.setReadOnly(True)
+        self.credentials.setAccessibleName("Файл сервисного аккаунта")
+        for field in (self.spreadsheet, self.credentials):
+            field.textChanged.connect(self._clear_validation)
         form.addRow("Ссылка или ID таблицы", self.spreadsheet)
         key_row = QHBoxLayout()
         key_row.setSpacing(t.ITEM_GAP)
         key_row.addWidget(self.credentials, 1)
         choose = button("Выбрать JSON")
+        choose.setMinimumWidth(choose.sizeHint().width())
         choose.clicked.connect(self._choose_credentials)
         key_row.addWidget(choose)
         key_label = label("Сервисный аккаунт")
@@ -85,19 +77,31 @@ class SheetsSettingsDialog(QDialog):
         actions.addWidget(save)
         root.addLayout(actions)
 
+    def _clear_validation(self):
+        self.error.hide()
+        for field in (self.spreadsheet, self.credentials):
+            set_ui(field, tone="")
+            field.setAccessibleDescription("")
+
     def _choose_credentials(self):
         path, _ = QFileDialog.getOpenFileName(self, "Файл сервисного аккаунта", "", "JSON (*.json)")
         if path:
             self.credentials.setText(path)
 
     def accept(self):
+        self._clear_validation()
+        field = self.spreadsheet
         try:
             settings = SheetsSettings(
                 spreadsheet_id_from(self.spreadsheet.text()), self.settings.worksheet, self.credentials.text(),
             )
             if not settings.configured:
+                field = self.credentials
                 raise ValueError("Выберите файл сервисного аккаунта.")
         except ValueError as error:
+            set_ui(field, tone="danger")
+            field.setAccessibleDescription(str(error))
+            field.setFocus()
             self.error.setText(str(error))
             self.error.show()
             return
@@ -111,6 +115,7 @@ class Form(QDialog):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.form = QFormLayout(self)
+        self.form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         inset(self.form, t.DIALOG_INSET)
         self.form.setSpacing(t.ITEM_GAP)
         self.setMinimumWidth(t.ROUTE_CENTER_MINIMUM + t.ACTION_MIN_WIDTH)
@@ -197,8 +202,7 @@ class CategoryList(QWidget):
         inset(layout, t.NONE)
         layout.setSpacing(t.LABEL_GAP)
         row = QHBoxLayout()
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("Поиск или новая категория")
+        self.search = SearchField("Поиск или новая категория", self)
         self.search.setMinimumWidth(t.ROUTE_COLUMNS_COMPACT[1])
         row.addWidget(self.search)
         add = button("Добавить")
@@ -469,13 +473,16 @@ class OrderCountsPage(QWidget):
         self.compact_actions = (
             (self.reload, "Обновить", "retry"), (self.configure, "Google Sheets", "settings"),
             (self.bind_mode, "Привязка", "edit"), (self.rules, "Правила", "supplies"),
-            (self.merge, "Объединить", "mug-view-single"), (self.split, "Разделить", "mug-view-tiles"),
+            (self.merge, "Объединить", "merge"), (self.split, "Разделить", "split"),
         )
         self.action_widths = {}
         self.add.setAccessibleName("Добавить из Trigu")
         self.add.setToolTip("Добавить из Trigu")
-        self.welcome = label("Подключите Google Sheets, чтобы открыть листы и настроить привязки.", "sectionTitle")
-        self.welcome.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.connect_button = button("Подключить Google Sheets", "primaryButton")
+        self.connect_button.clicked.connect(self.configure_book)
+        self.welcome = EmptyState("counts", "Подсчет поставок",
+                                  "Подключите таблицу, чтобы открыть листы и настроить привязки.",
+                                  self.connect_button)
         self.root.addWidget(self.welcome, 1)
         self.body = QSplitter()
         self.root.addWidget(self.body, 1)
@@ -525,7 +532,8 @@ class OrderCountsPage(QWidget):
         for icon, direction, dr, dc in (("←", "влево", 0, -1), ("↑", "вверх", -1, 0),
                                         ("↓", "вниз", 1, 0), ("→", "вправо", 0, 1)):
             control = self.command(tools, icon, partial(self.move_bindings, dr, dc))
-            control.setAccessibleName(f"Сдвинуть привязки {direction}")
+            asset = {"←": "left", "↑": "up", "→": "right", "↓": "down"}[icon]
+            equip_icon(control, "arrow-" + asset, f"Сдвинуть привязки {direction}", icon_only=True)
             control.setToolTip(f"Сдвинуть {direction} · Alt+{icon}")
             set_ui(control, role="icon", density="icon")
             control.setFixedSize(t.ICON_TARGET, t.ICON_TARGET)
@@ -543,8 +551,9 @@ class OrderCountsPage(QWidget):
             ("↶", "Отменить", self.undo, "Z"), ("↷", "Повторить", self.redo, "Shift+Z"),
         ):
             control = self.command(entry, icon, action)
-            control.setAccessibleName(title)
-            control.setToolTip(f"{title} · Ctrl+{sequence}")
+            equip_icon(control, "undo" if sequence == "Z" else "redo", title, icon_only=True)
+            shortcut_text = QKeySequence("Ctrl+" + sequence).toString(QKeySequence.SequenceFormat.NativeText)
+            control.setToolTip(f"{title} · {shortcut_text}")
             set_ui(control, role="icon", density="icon")
             control.setFixedSize(t.ICON_TARGET, t.ICON_TARGET)
             shortcut = QShortcut(self)
@@ -624,10 +633,24 @@ class OrderCountsPage(QWidget):
 
     def enable_actions(self):
         ready = self.worker is None
+        for control in (self.bind_mode, self.rules, self.color_button, self.merge, self.split,
+                        self.zoom, self.new, self.add, self.shift, self.save):
+            control.setVisible(self.model is not None)
+        self.reload.setVisible(self.settings.configured or self.model is not None)
+        self.configure.setVisible(self.settings.configured or self.model is not None)
         self.welcome.setVisible(self.model is None)
         self.body.setVisible(self.model is not None)
         self.body.setEnabled(ready and self.model is not None)
         self.configure.setEnabled(ready)
+        self.connect_button.setEnabled(ready)
+        self.connect_button.setVisible(ready and not self.settings.configured)
+        if self.model is None:
+            if not ready:
+                self.welcome.hint.setText(self.status.text())
+            elif self.settings.configured:
+                self.welcome.hint.setText("Нажмите «Обновить» или проверьте настройки Google Sheets.")
+            else:
+                self.welcome.hint.setText("Подключите таблицу, чтобы открыть листы и настроить привязки.")
         self.reload.setEnabled(ready and self.settings.configured)
         self.new.setEnabled(ready and bool(self.tabs))
         self.save.setEnabled(ready and self.dirty)

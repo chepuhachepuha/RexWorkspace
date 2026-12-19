@@ -16,7 +16,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QAction, QDesktopServices
 from rex_workspace import design_tokens as t
-from rex_workspace.theme import dialog_actions, ActionBar, equip_icon, icon, inset, set_ui
+from rex_workspace.theme import EmptyState, dialog_actions, ActionBar, equip_icon, icon, inset, set_ui
 
 from rex_workspace.articles.core.paths import get_data_path
 from rex_workspace.articles.core.json_storage import atomic_write_json
@@ -983,8 +983,10 @@ class MainWindow(QMainWindow):
         self.tree_view.clicked.connect(self.on_tree_clicked)
 
         layout.addWidget(self.tree_view, stretch=1)
-        self.empty_message = set_ui(QLabel("Загрузите PDF или выберите поставки Trigu"), role="caption")
-        layout.addWidget(self.empty_message)
+        self.tree_view.setAccessibleName("Поставки и артикулы")
+        self.empty_message = EmptyState("search", "Очередь поиска пуста",
+                                        "Перетащите PDF сюда или добавьте поставки через «Маршруты поставок».")
+        QVBoxLayout(self.tree_view.viewport()).addWidget(self.empty_message)
         self.search_summary = QLabel()
         self.search_summary.setObjectName("warningText")
         self.search_summary.setWordWrap(True)

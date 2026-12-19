@@ -7,10 +7,13 @@ from pathlib import Path
 LAYOUT_OPTIONS = {
     "none": "Без раскладки",
     "mug": "Автораскладка кружек",
+    "print": "Раскладка принтов",
     "manual": "Ручная раскладка",
     "manual_local": "Ручная раскладка в папке поставки",
 }
 READY_FOLDER = "!READY"
+PRINT_LAYOUT_FOLDER = "!РУЧНАЯ"
+PRINT_EXTENSIONS = (".png", ".tif", ".tiff", ".pdf", ".jpg", ".jpeg", ".webp", ".bmp")
 MANUAL_LOCAL_FOLDER = "!НАДО РАССТАВИТЬ ВРУЧНУЮ"
 
 
@@ -40,6 +43,17 @@ def ready_relative_path(value: str) -> str:
         rest = path.parts[1:]
         return "/".join(rest)
     return value.strip()
+
+
+def print_layout_directory(root: Path, marketplace: str = "") -> Path:
+    platform = marketplace.strip().upper()
+    relative = Path(PRINT_LAYOUT_FOLDER)
+    if platform in {"WB", "OZON"}:
+        relative /= platform
+    target = working_directory(root, str(relative))
+    if target != root.resolve() / relative or (target.exists() and not target.is_dir()):
+        raise ValueError(f"Папка раскладки принтов недоступна: {root / relative}")
+    return target
 
 
 def final_directory(root: Path, relative: str) -> Path:
@@ -95,7 +109,7 @@ class Direction:
         ) and self.final_folder_for(shop, marketplace) is not None
 
     def final_folder_for(self, shop: str, marketplace: str = "") -> str | None:
-        if self.layout == "manual_local":
+        if self.layout in {"manual_local", "print"}:
             return self.final_folder
         default = self.final_folder if (
             (not self.default_shops or _includes(self.default_shops, shop))
@@ -114,6 +128,9 @@ class Direction:
         if Path(self.key).name != self.key or self.key in {"", ".", ".."}:
             raise ValueError("Недопустимый идентификатор направления")
         if self.layout == "manual_local":
+            return
+        if self.layout == "print":
+            print_layout_directory(root)
             return
         final_paths = {final_directory(root, self.final_folder)}
         assigned = {}

@@ -1,8 +1,9 @@
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
-                             QTableWidget, QTableWidgetItem, QComboBox,
+                             QTableWidget, QTableWidgetItem, QComboBox, QHeaderView,
                              QLabel, QMessageBox)
 from PySide6.QtCore import Qt
 from . import config_manager
+from .. import design_tokens as t
 from ..theme import set_ui
 from . import prints_manager
 
@@ -12,7 +13,7 @@ class PrintSpecsDialog(QDialog):
         self.store = store
         self.print_name = print_name
         self.setWindowTitle(f"Спецификации: {print_name}")
-        self.resize(500, 400)
+        self.resize(*t.PRINT_SPECS_SIZE)
         self.init_ui()
         self.load_data()
 
@@ -33,7 +34,7 @@ class PrintSpecsDialog(QDialog):
         row_type = QHBoxLayout()
         row_type.addWidget(QLabel("Тип:"))
         self.cmb_type = QComboBox()
-        self.cmb_type.addItems(config_manager.get_types())
+        self.cmb_type.addItems(config_manager.get_store_types(self.store))
         row_type.addWidget(self.cmb_type, 1)
         layout.addLayout(row_type)
 
@@ -46,19 +47,19 @@ class PrintSpecsDialog(QDialog):
 
         self.tbl_sizes = QTableWidget(0, 3)
         self.tbl_sizes.setHorizontalHeaderLabels(["Размер футболки", "Ширина (см)", "Высота (см)"])
-        self.tbl_sizes.horizontalHeader().setStretchLastSection(True)
+        self.tbl_sizes.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.tbl_sizes)
 
         btns = QHBoxLayout()
-        btn_add = QPushButton("➕ Добавить размер")
+        btn_add = QPushButton("Добавить размер")
         btn_add.clicked.connect(lambda: self.add_row())
-        btn_del = QPushButton("🗑 Удалить выбранную")
+        btn_del = QPushButton("Удалить размер")
         btn_del.clicked.connect(self.delete_row)
         btns.addWidget(btn_add)
         btns.addWidget(btn_del)
         layout.addLayout(btns)
 
-        self.btn_save = QPushButton("💾 Сохранить")
+        self.btn_save = QPushButton("Сохранить")
         set_ui(self.btn_save, role="primary")
         self.btn_save.clicked.connect(self.save_data)
         layout.addWidget(self.btn_save)

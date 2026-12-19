@@ -1,8 +1,7 @@
 import json
-from pathlib import Path
 from .storage import DATA_DIR
 
-PRINTS_DB_PATH = Path(get_app_data_dir()) / "prints_db.json"
+PRINTS_DB_PATH = DATA_DIR / "prints_db.json"
 
 def load_db() -> dict:
     if PRINTS_DB_PATH.exists():

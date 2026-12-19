@@ -8,7 +8,10 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
-from .directions import DEFAULT_DIRECTION, MANUAL_LOCAL_FOLDER, READY_FOLDER, condition_values, final_directory, working_directory
+from .directions import (
+    DEFAULT_DIRECTION, MANUAL_LOCAL_FOLDER, PRINT_EXTENSIONS, READY_FOLDER, condition_values,
+    final_directory, print_layout_directory, working_directory,
+)
 from .articles.core.logger import log_event, operation
 from .file_operations import LocalRouteExecutor
 from .folder_names import learn_words, suggested_name
@@ -23,6 +26,7 @@ from .workspace_settings import WorkspaceSettings
 ROUTE_STAGE_LABELS = {
     WorkflowStage.RESIZER_REVIEW: "RexResizer",
     WorkflowStage.MUG_LAYOUT_REVIEW: "Автораскладка кружек",
+    WorkflowStage.PRINT_LAYOUT_REVIEW: "Раскладка принтов",
     WorkflowStage.MANUAL_SEND: "Передача в ручную раскладку",
     WorkflowStage.MANUAL_WAIT: "Ожидает ручную раскладку",
     WorkflowStage.FINAL_REVIEW: "Финальная обработка",
@@ -274,7 +278,7 @@ class WorkflowCoordinator:
                 stages.append(WorkflowStage.MUG_LAYOUT_REVIEW)
             if rule.layout == "manual":
                 stages.extend((WorkflowStage.MANUAL_SEND, WorkflowStage.MANUAL_WAIT))
-            stages.append(WorkflowStage.FINAL_REVIEW)
+            stages.append(WorkflowStage.PRINT_LAYOUT_REVIEW if rule.layout == "print" else WorkflowStage.FINAL_REVIEW)
             run = DirectionRun(
                 rule.key, rule.name,
                 sorted({item.get("category") or "Категория не указана" for item in group}, key=str.casefold),
@@ -294,6 +298,8 @@ class WorkflowCoordinator:
                 if final_review:
                     plan = ExecutionPlan.from_dict(job.execution_plan)
                     run.final_path = next((action.path for action in plan.final_actions if action.artifact_kind == "prints"), "")
+                elif rule.layout == "print":
+                    run.final_path = str(self._print_directory(job, root))
                 elif rule.layout == "manual_local":
                     if job.print_folder:
                         run.final_path = str(Path(job.print_folder).resolve() / MANUAL_LOCAL_FOLDER)
@@ -323,6 +329,7 @@ class WorkflowCoordinator:
                         setattr(run, field, str(path))
                 for stage, supported in (
                     (WorkflowStage.RESIZER_REVIEW, RESIZER_EXTENSIONS), (WorkflowStage.MUG_LAYOUT_REVIEW, MUG_EXTENSIONS),
+                    (WorkflowStage.PRINT_LAYOUT_REVIEW, PRINT_EXTENSIONS),
                 ):
                     if stage not in stages:
                         continue
@@ -342,7 +349,48 @@ class WorkflowCoordinator:
             if run.stage in stages
         ]
 
+    @staticmethod
+    def can_add_resize(run: DirectionRun) -> bool:
+        return (
+            run.stage_index == 0 and not run.tool_outputs and bool(run.files)
+            and WorkflowStage.RESIZER_REVIEW.value not in run.stages
+            and run.stage in (WorkflowStage.MUG_LAYOUT_REVIEW, WorkflowStage.PRINT_LAYOUT_REVIEW,
+                              WorkflowStage.MANUAL_SEND, WorkflowStage.FINAL_REVIEW)
+        )
+
+    def set_optional_resize(self, job_id: str, key: str, enabled: bool) -> None:
+        job = self.repository.get_job(job_id)
+        run = next((r for r in job.direction_runs if r.key == key), None) if job else None
+        if not run or job.stage != WorkflowStage.ROUTING or run.stage_index or run.tool_outputs:
+            raise ValueError("Направление уже обработано или недоступно.")
+        if enabled:
+            if not self.can_add_resize(run):
+                raise ValueError("Нельзя добавить ресайз на этом этапе.")
+            for path in run.files:
+                if Path(path).suffix.casefold() not in RESIZER_EXTENSIONS or not self._checked_path(run, path).is_file():
+                    raise ValueError(f"Файл недоступен для ресайза: {Path(path).name}")
+            run.stages.insert(0, WorkflowStage.RESIZER_REVIEW.value)
+        else:
+            if not run.optional_resize or run.stage != WorkflowStage.RESIZER_REVIEW:
+                raise ValueError("Ресайз обязателен для этого направления.")
+            run.stages.pop(0)
+        run.optional_resize = enabled
+        run.error = ""
+        self.repository.save_job(job)
+
+    @staticmethod
+    def _print_directory(job: WorkflowJob, root: Path) -> Path:
+        marketplace = job.articles_state.get("trigu_marketplace")
+        if not marketplace and job.articles_state.get("trigu_number"):
+            marketplace = job.marketplace
+        return print_layout_directory(root, marketplace or "")
+
     def tool_directory(self, job: WorkflowJob, run: DirectionRun, stage: WorkflowStage) -> Path:
+        if stage == WorkflowStage.PRINT_LAYOUT_REVIEW:
+            target = self._print_directory(job, Path(run.root))
+            if run.stage != stage or target != Path(run.final_path):
+                raise ValueError("Проверьте маршрут раскладки принтов")
+            return target
         path = Path(run.root) / ".rex-workflow" / job.job_id / run.key / stage.value
         return self._checked_path(run, path)
 
@@ -388,7 +436,9 @@ class WorkflowCoordinator:
         directory = self.tool_directory(job, run, stage).resolve()
         paths = {self._checked_path(run, path).resolve() for path in files}
         if not paths or (stage == WorkflowStage.RESIZER_REVIEW and len(paths) != len(run.files)) or any(
-            not path.is_file() or not path.is_relative_to(directory) for path in paths
+            not path.is_file() or not path.is_relative_to(directory)
+            or (stage == WorkflowStage.PRINT_LAYOUT_REVIEW and path.parent != directory)
+            for path in paths
         ):
             raise ValueError("Проверьте файлы результата: обработка завершена не полностью")
         run.tool_outputs = {str(path): self._snapshot_file(path) for path in sorted(paths)}

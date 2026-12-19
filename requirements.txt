@@ -4,3 +4,5 @@ pdfplumber
 PyYAML
 Pillow
 google-auth[requests]>=2.35,<3
+numpy>=1.26
+opencv-python-headless>=4.9

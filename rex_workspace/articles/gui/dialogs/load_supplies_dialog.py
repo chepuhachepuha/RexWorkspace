@@ -1,20 +1,19 @@
 """Choose deliveries from Trigu or load PDF files locally."""
 from __future__ import annotations
 
-import re
 from dataclasses import replace
 from time import perf_counter
 
 from rex_workspace import design_tokens as t
-from rex_workspace.theme import add_subpage_header, dialog_actions, inset, set_ui
+from rex_workspace.theme import ElidedComboBox, SearchField, StatusCell, add_subpage_header, dialog_actions, inset, set_ui
 
 from PySide6.QtCore import QEvent, Qt, Signal
-from PySide6.QtGui import QColor, QKeySequence, QShortcut, QStandardItem, QStandardItemModel
+from PySide6.QtGui import QKeySequence, QShortcut, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QMessageBox,
     QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
     QWidget, QApplication, QComboBox, QHeaderView, QListWidget, QListWidgetItem, QSplitter,
-    QLineEdit, QStyle, QStyleOptionButton, QFrame, QListView,
+    QStyle, QStyleOptionButton, QFrame, QListView,
 )
 
 from rex_workspace.articles.core.trigu_catalog import TriguCatalog
@@ -25,8 +24,8 @@ from rex_workspace.articles.core.trigu_api import (
 )
 
 
-FILTER_COMBO_WIDTH = 144
-SUPPLY_SEARCH_WIDTH = 208
+FILTER_COMBO_WIDTH = t.FILTER_WIDTH
+SUPPLY_SEARCH_WIDTH = t.SEARCH_WIDTH
 
 
 class _SelectionHeader(QHeaderView):
@@ -249,11 +248,12 @@ class LoadSuppliesDialog(QDialog):
             self.setWindowFlags(Qt.WindowType.Widget)
         self.setWindowTitle("Загрузить поставки")
         if not embedded:
-            self.resize(1200, 680)
-            self.setMinimumSize(1000, 600)
+            self.resize(*t.IMPORT_SIZE)
+            self.setMinimumSize(*t.IMPORT_MINIMUM)
         self.selected_supplies = []
         self.local_files = []
         self._supplies = []
+        self._visible = set()
         self._selected_numbers = set()
         self._processed_numbers = load_processed_supply_numbers()
         self._updating_table = False
@@ -289,15 +289,15 @@ class LoadSuppliesDialog(QDialog):
             block_layout.addWidget(widget)
             filters.addWidget(block)
 
-        self.shop_filter = QComboBox()
+        self.shop_filter = ElidedComboBox()
         self.shop_filter.setFixedWidth(FILTER_COMBO_WIDTH)
         self.shop_filter.currentTextChanged.connect(self._apply_filters)
         add_filter("Магазин", self.shop_filter)
-        self.status_filter = QComboBox()
+        self.status_filter = ElidedComboBox()
         self.status_filter.setFixedWidth(FILTER_COMBO_WIDTH)
         self.status_filter.currentTextChanged.connect(self._apply_filters)
         add_filter("Статус", self.status_filter)
-        self.category_filter = _CategoryFilterCombo()
+        self.category_filter = _CategoryFilterCombo(empty_text="Все")
         self.category_filter.setFixedWidth(FILTER_COMBO_WIDTH)
         self.category_filter.selection_changed.connect(self._apply_filters)
         add_filter("Категория", self.category_filter)
@@ -308,9 +308,7 @@ class LoadSuppliesDialog(QDialog):
         self.marketplace_filter.addItem("Ozon", "OZON")
         self.marketplace_filter.currentIndexChanged.connect(self._apply_filters)
         add_filter("Площадка", self.marketplace_filter)
-        self.name_search = QLineEdit()
-        self.name_search.setPlaceholderText("Поиск по названию поставки")
-        self.name_search.setClearButtonEnabled(True)
+        self.name_search = SearchField("Название поставки", trigu_tab)
         self.name_search.setFixedWidth(SUPPLY_SEARCH_WIDTH)
         self.name_search.textChanged.connect(self._apply_filters)
         add_filter("Поиск", self.name_search)
@@ -328,6 +326,9 @@ class LoadSuppliesDialog(QDialog):
         trigu_layout.addLayout(filters, 0)
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self.table = QTableWidget(0, 7)
+        self.table.setAccessibleName("Поставки Trigu")
+        self.table.setObjectName("supplyPicker")
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setHorizontalHeaderLabels([
             "", "Номер", "Название", "Магазин", "Площадка", "Статус",
             "Позиций",
@@ -398,8 +399,7 @@ class LoadSuppliesDialog(QDialog):
             actions |= QDialogButtonBox.StandardButton.Cancel
         buttons = QDialogButtonBox(actions)
         dialog_actions(buttons)
-        if embedded:
-            buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Загрузить")
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Загрузить")
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -427,7 +427,9 @@ class LoadSuppliesDialog(QDialog):
             self._selected_numbers.clear()
             self._catalog_key = catalog.key
         self._message = catalog.message
-        self.refresh_button.setEnabled(catalog.worker is None)
+        loading = catalog.worker is not None
+        self.refresh_button.setEnabled(not loading)
+        self.refresh_button.setText("Загрузка…" if loading else "Обновить")
         if self._supplies is catalog.rows:
             self._update_status()
             return
@@ -456,6 +458,8 @@ class LoadSuppliesDialog(QDialog):
 
     def _update_status(self):
         count = f"Показано активных поставок: {self.table.rowCount()}"
+        if self._supplies and not self.table.rowCount():
+            count = "Нет совпадений. Измените фильтры или запрос."
         self.trigu_status.setText(f"{count} · {self._message}" if self._message else count)
 
     def reject(self):
@@ -524,13 +528,6 @@ class LoadSuppliesDialog(QDialog):
             "done": "Завершена",
         }.get(status.status, status.status_label or status.status)
 
-    @staticmethod
-    def _matches_name_query(name, query):
-        """Match all entered words in any order against a supply name."""
-        words = [word for word in re.split(r"[\s+]+", str(query).casefold()) if word]
-        name = str(name or "").casefold()
-        return all(word in name for word in words)
-
     @classmethod
     def _supply_values(cls, item):
         return [
@@ -550,7 +547,7 @@ class LoadSuppliesDialog(QDialog):
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         header.resizeSection(0, t.ICON_TARGET)
-        bounds = ((72, 92), (120, 240), (88, 116), (88, 96), (88, 116), (72, 80))
+        bounds = t.IMPORT_COLUMN_BOUNDS
         for column, (values, (minimum, maximum)) in enumerate(zip(values_by_column, bounds), start=1):
             width = max(metrics.horizontalAdvance(value) for value in values) + t.LARGE_GAP
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
@@ -575,6 +572,7 @@ class LoadSuppliesDialog(QDialog):
         categories = self.category_filter.selected_categories()
         marketplace = self.marketplace_filter.currentData() or ""
         name_query = self.name_search.text()
+        words = name_query.casefold().replace("+", " ").split()
         items = self._sort_supplies([
             item for item in self._supplies
             if item.shop.casefold() not in excluded
@@ -584,12 +582,32 @@ class LoadSuppliesDialog(QDialog):
                 str(value).casefold() in categories for value in item.categories
             ))
             and (not marketplace or item.marketplace.upper() == marketplace)
-            and self._matches_name_query(item.name, name_query)
+            and (not words or self._matches_words(item.name, words))
         ])
-        self._updating_table = True
+        self._visible = {item.number for item in items}
+        previous = self.table.blockSignals(True)
+        try:
+            self._populate_rows(items)
+        finally:
+            self.table.blockSignals(previous)
+        self._sync_header_checkbox()
+        self._refresh_selected_list()
+        self._update_status()
+        duration = elapsed_ms(started)
+        if duration >= 100:
+            log_event("UI", "Медленное обновление фильтров Trigu", level="WARNING", duration_ms=duration,
+                      visible=len(items), total=len(self._supplies), name_filter=bool(name_query))
+
+    @staticmethod
+    def _matches_words(name, words):
+        folded = str(name or "").casefold()
+        return all(word in folded for word in words)
+
+    def _populate_rows(self, items):
         self.table.setRowCount(len(items))
         for row, item in enumerate(items):
-            checkbox = QTableWidgetItem()
+            processed = item.number.upper() in self._processed_numbers
+            checkbox = StatusCell() if processed else QTableWidgetItem()
             checkbox.setData(Qt.ItemDataRole.UserRole, item.number)
             checkbox.setFlags(
                 Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
@@ -600,27 +618,19 @@ class LoadSuppliesDialog(QDialog):
                 else Qt.CheckState.Unchecked
             )
             checkbox.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if item.number.upper() in self._processed_numbers:
-                checkbox.setBackground(QColor(t.SUCCESS_SURFACE))
+            if processed:
+                checkbox.tone = "SUCCESS"
                 checkbox.setToolTip("Поставка уже была обработана")
             self.table.setItem(row, 0, checkbox)
             values = self._supply_values(item)
             for column, value in enumerate(values, start=1):
-                cell = QTableWidgetItem(value)
+                cell = StatusCell(value) if processed else QTableWidgetItem(value)
                 cell.setData(Qt.ItemDataRole.UserRole, item.number)
-                cell.setToolTip(cell.text())
-                if item.number.upper() in self._processed_numbers:
-                    cell.setBackground(QColor(t.SUCCESS_SURFACE))
+                cell.setToolTip(value)
+                if processed:
+                    cell.tone = "SUCCESS"
                     cell.setToolTip("Поставка уже была обработана")
                 self.table.setItem(row, column, cell)
-        self._updating_table = False
-        self._sync_header_checkbox()
-        self._refresh_selected_list()
-        self._update_status()
-        duration = elapsed_ms(started)
-        if duration >= 100:
-            log_event("UI", "Медленное обновление фильтров Trigu", level="WARNING", duration_ms=duration,
-                      visible=len(items), total=len(self._supplies), name_filter=bool(name_query))
 
     def _on_sort_changed(self, column, order):
         self._sort_column = column
@@ -639,7 +649,9 @@ class LoadSuppliesDialog(QDialog):
             groups.setdefault(marketplace, []).append(supply)
 
         def value(item):
-            value_column = max(0, self._sort_column - 1)
+            if self._sort_column <= 1:
+                return str(item.number).casefold()
+            value_column = self._sort_column - 1
             if value_column == 5:
                 return item.items_count
             return str(self._supply_values(item)[value_column]).casefold()
@@ -672,11 +684,7 @@ class LoadSuppliesDialog(QDialog):
         self._refresh_selected_list()
 
     def _visible_numbers(self):
-        return {
-            self._visible_number(row)
-            for row in range(self.table.rowCount())
-            if self._visible_number(row)
-        }
+        return self._visible
 
     def _sync_header_checkbox(self):
         visible = self._visible_numbers()

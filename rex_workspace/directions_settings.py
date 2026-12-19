@@ -11,7 +11,10 @@ from PySide6.QtWidgets import (
 )
 
 from . import design_tokens as t
-from .directions import Direction, LAYOUT_OPTIONS, MANUAL_LOCAL_FOLDER, READY_FOLDER, ShopDestination, condition_values, ready_relative_path
+from .directions import (
+    Direction, LAYOUT_OPTIONS, MANUAL_LOCAL_FOLDER, PRINT_LAYOUT_FOLDER, READY_FOLDER,
+    ShopDestination, condition_values, ready_relative_path,
+)
 from .direction_nodes import DirectionCanvas, DirectionNode, show_selection
 from .articles.gui.dialogs.load_supplies_dialog import _CategoryFilterCombo
 from .theme import inset, scroll_content, set_ui
@@ -263,7 +266,11 @@ class DirectionDialog(QDialog):
 
     def _toggle_manual(self):
         manual = self.layout_mode.currentData() == "manual"
-        local = self.layout_mode.currentData() == "manual_local"
+        prints = self.layout_mode.currentData() == "print"
+        local = self.layout_mode.currentData() == "manual_local" or prints
+        self.local_path.setText(
+            f"{PRINT_LAYOUT_FOLDER}\nПоставки Trigu сохраняются в подпапки WB и OZON." if prints else MANUAL_LOCAL_FOLDER
+        )
         for widget in self.manual_fields:
             widget.setVisible(manual)
         for widget in (*self.ready_controls, self.default_markets, self.default_shops):
@@ -347,6 +354,7 @@ class DirectionCheckDialog(QDialog):
                 path = {
                     WorkflowStage.MANUAL_SEND: run.manual_inbox,
                     WorkflowStage.MANUAL_WAIT: run.manual_outbox,
+                    WorkflowStage.PRINT_LAYOUT_REVIEW: run.final_path,
                     WorkflowStage.FINAL_REVIEW: run.final_path,
                 }.get(stage)
                 if path:
@@ -426,8 +434,8 @@ class DirectionsSettings(QWidget):
             steps = ["RexResizer"] if rule.resize else []
             if rule.layout != "none":
                 steps.append(LAYOUT_OPTIONS.get(rule.layout, rule.layout))
-            steps.append(MANUAL_LOCAL_FOLDER if rule.layout == "manual_local"
-                         else f"{READY_FOLDER}/{ready_relative_path(rule.final_folder)}")
+            fixed_paths = {"manual_local": MANUAL_LOCAL_FOLDER, "print": PRINT_LAYOUT_FOLDER}
+            steps.append(fixed_paths.get(rule.layout, f"{READY_FOLDER}/{ready_relative_path(rule.final_folder)}"))
             title = f"{rule.name} · {conditions or 'Все поставки'}"
             if rule.except_categories:
                 title += f"\nКроме категорий · {', '.join(rule.except_categories)}"
@@ -436,7 +444,7 @@ class DirectionsSettings(QWidget):
             rows = [title, " → ".join(steps)]
             rows.extend(
                 f"{', '.join((*branch.shops, *branch.marketplaces))} → {READY_FOLDER}/{ready_relative_path(branch.final_folder)}"
-                for branch in rule.shop_destinations
+                for branch in rule.shop_destinations if rule.layout not in fixed_paths
             )
             self.list.addItem("\n".join(rows))
             self.list.item(self.list.count() - 1).setToolTip(self.list.item(self.list.count() - 1).text())

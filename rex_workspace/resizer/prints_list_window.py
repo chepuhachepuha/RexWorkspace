@@ -1,7 +1,9 @@
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
-                             QTableWidget, QTableWidgetItem, QLineEdit,
+                             QHeaderView, QTableWidget, QTableWidgetItem,
                              QLabel, QMessageBox, QInputDialog)
 from PySide6.QtCore import Qt
+from .. import design_tokens as t
+from ..theme import SearchField
 from . import config_manager
 from . import prints_manager
 from .print_specs_window import PrintSpecsDialog
@@ -11,7 +13,7 @@ class PrintsListDialog(QDialog):
         super().__init__(parent)
         self.store = store
         self.setWindowTitle(f"База принтов: {store}")
-        self.resize(700, 500)
+        self.resize(*t.PRINT_LIST_SIZE)
         self.init_ui()
         self.refresh_table()
 
@@ -20,8 +22,8 @@ class PrintsListDialog(QDialog):
 
         # Поиск
         search_bar = QHBoxLayout()
-        search_bar.addWidget(QLabel("🔍 Поиск принта:"))
-        self.search_input = QLineEdit()
+        search_bar.addWidget(QLabel("Поиск принта"))
+        self.search_input = SearchField("Поиск по названию принта", self)
         self.search_input.setPlaceholderText("Введите название...")
         self.search_input.textChanged.connect(self.filter_table)
         search_bar.addWidget(self.search_input, 1)
@@ -30,18 +32,18 @@ class PrintsListDialog(QDialog):
         # Таблица
         self.table = QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels(["Название принта", "Тип", "Расположение"])
-        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.doubleClicked.connect(self.open_specs)
         layout.addWidget(self.table)
 
         # Кнопки
         btns = QHBoxLayout()
-        btn_add = QPushButton("➕ Добавить принт")
+        btn_add = QPushButton("Добавить принт")
         btn_add.clicked.connect(self.add_print)
-        btn_edit = QPushButton("✏️ Изменить размеры")
+        btn_edit = QPushButton("Изменить размеры")
         btn_edit.clicked.connect(self.open_specs)
-        btn_del = QPushButton("🗑 Удалить")
+        btn_del = QPushButton("Удалить")
         btn_del.clicked.connect(self.delete_print)
         btns.addWidget(btn_add)
         btns.addWidget(btn_edit)

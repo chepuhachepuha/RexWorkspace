@@ -78,10 +78,15 @@ class WorkspaceSmokeTests(unittest.TestCase):
         self.state_directory.cleanup()
 
     def test_all_primary_pages_exist(self):
-        self.assertEqual(self.window.pages.count(), 8)
-        self.assertEqual(len(self.window.sidebar.buttons), 7)
+        self.assertEqual(self.window.pages.count(), 9)
+        self.assertEqual(len(self.window.sidebar.buttons), 8)
         self.assertEqual(self.window.sidebar.NAVIGATION[4][1], "Автораскладка принтов кружек")
         self.assertEqual(len(self.window.sidebar.navigation_dividers), 2)
+        sidebar = self.window.sidebar
+        self.assertEqual(sidebar.layout().indexOf(sidebar.buttons[7]), sidebar.layout().indexOf(sidebar.buttons[4]) + 1)
+        sidebar.buttons[7].click()
+        self.assertIs(self.window.pages.currentWidget(), self.window.print_layout_page)
+        self.assertEqual(sidebar.buttons[7].toolTip(), "Раскладка принтов")
 
     def test_default_page_is_pdf_route_review(self):
         supplies = self.window.pages.widget(0)
@@ -196,6 +201,9 @@ class WorkspaceSmokeTests(unittest.TestCase):
         dialog.hide()
 
     def test_design_token_contrasts_for_text_and_controls(self):
+        self._check_contrast()
+
+    def _check_contrast(self):
         def luminance(color):
             channels = [int(color[offset:offset + 2], 16) / 255 for offset in (1, 3, 5)]
             linear = [channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
@@ -216,6 +224,57 @@ class WorkspaceSmokeTests(unittest.TestCase):
             with self.subTest(foreground=foreground, background=background):
                 low, high = sorted((luminance(foreground), luminance(background)))
                 self.assertGreaterEqual((high + 0.05) / (low + 0.05), minimum)
+
+    def test_theme_changes_live_without_replacing_the_current_page(self):
+        from rex_workspace import theme
+
+        self.window.show()
+        self.window.sidebar.buttons[6].click()
+        settings = self.window.settings_page
+        try:
+            with patch.object(theme, "APP_DIR", Path(self.state_directory.name)):
+                choice = settings.theme_choice
+                modes = ("dark", "light") if choice.currentData() == "light" else ("light", "dark")
+                for mode in modes:
+                    choice.setCurrentIndex(choice.findData(mode))
+                    self.app.processEvents()
+                    self.assertEqual(theme.appearance_settings().value("theme"), mode)
+                    self.assertIs(self.window.pages.currentWidget(), settings)
+                    self.assertEqual(self.app.property("darkTheme"), mode == "dark")
+                    self._check_contrast()
+        finally:
+            theme.apply_theme(self.app)
+
+    def test_queue_search_blocks_actions_on_a_hidden_selection(self):
+        page = self.window.pages.widget(0)
+        self.window.show()
+        page.items = list(DEMO_DELIVERIES)
+        page.rebuild_queue()
+        self.app.processEvents()
+        page.queue_search.setText(page.items[1].file_name)
+        self.assertFalse(page.remove_supply_button.isEnabled())
+        self.assertFalse(page.detail_panel.isEnabled())
+        QTest.keyClick(page.queue_search, Qt.Key.Key_Return)
+        self.assertEqual(page.current_index, 1)
+        self.assertTrue(page.remove_supply_button.isEnabled())
+        page.queue_search.clear()
+        self.assertEqual(page.current_index, 1)
+
+    def test_history_search_survives_navigation_and_refresh(self):
+        job = WorkflowJob.create("Тест.pdf", "WB", "Печать", [])
+        job.stage = WorkflowStage.COMPLETED
+        self.window.workflow_repository.save_job(job)
+        self.window.show()
+        self.window.sidebar.buttons[5].click()
+        page = self.window.pages.currentWidget()
+        page.search.setText("нет совпадений")
+        self.assertTrue(page.empty_message.isVisible())
+        self.window.sidebar.buttons[0].click()
+        self.window.sidebar.buttons[5].click()
+        self.assertEqual(page.model.rowCount(), 0)
+        page.search.setText("ПЕЧАТЬ")
+        self.assertEqual(page.model.rowCount(), 1)
+        self.assertEqual(page.model.index(0, 0).data(), "Тест.pdf")
 
     def test_navigation_switches_page(self):
         self.window.sidebar.buttons[2].click()

@@ -24,7 +24,7 @@ class LogWindow(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Логи программы")
-        self.resize(900, 600)
+        self.resize(*t.LOG_SIZE)
         self.setObjectName("logWindow")
         self.log_file = get_log_file_path()
         self._today_path = self.log_file

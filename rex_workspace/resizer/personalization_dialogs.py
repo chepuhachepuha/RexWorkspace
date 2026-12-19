@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 
 from . import config_manager
 from .. import design_tokens as t
-from ..theme import inset
+from ..theme import CellComboBox, dialog_actions, inset
 
 
 PASTEL_COLORS = [
@@ -31,13 +31,14 @@ class TriguPresetsDialog(QDialog):
     def __init__(self, shops, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Пресеты для магазинов Trigu")
-        self.resize(560, 440)
+        self.resize(*t.PRESET_LINK_SIZE)
         layout = QVBoxLayout(self)
         inset(layout, t.DIALOG_INSET)
         config = config_manager.load_config()
         saved = config_manager.get_trigu_preset_links(config)
         by_name = {config_manager.normalize_value_name(shop): shop for shop in [*sorted(shops), *saved]}
         table = QTableWidget(0, 2)
+        table.verticalHeader().setDefaultSectionSize(t.FIELD_HEIGHT)
         table.setHorizontalHeaderLabels(["Магазин Trigu", "Пресет Resizer"])
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         layout.addWidget(table)
@@ -46,9 +47,10 @@ class TriguPresetsDialog(QDialog):
             row = table.rowCount()
             table.insertRow(row)
             item = QTableWidgetItem(shop)
+            item.setToolTip(shop)
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             table.setItem(row, 0, item)
-            combo = QComboBox()
+            combo = CellComboBox()
             combo.setAccessibleName(f"Пресет для {shop}")
             combo.addItem("Автоматически по названию", "")
             for preset in config["stores"]:
@@ -59,6 +61,7 @@ class TriguPresetsDialog(QDialog):
         if not self.assignments:
             layout.addWidget(QLabel("Загрузите поставки из Trigu, чтобы появились магазины."))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        dialog_actions(buttons)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -72,7 +75,7 @@ class ValueColorsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Цветовая маркировка")
-        self.resize(560, 500)
+        self.resize(*t.COLORS_SIZE)
         layout = QVBoxLayout(self)
         title = QLabel("Цвета типов и расположений")
         title.setObjectName("sectionTitle")
@@ -102,6 +105,7 @@ class ValueColorsDialog(QDialog):
         tabs.addTab(self.placement_table, "Расположения")
         layout.addWidget(tabs, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        dialog_actions(buttons)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -110,12 +114,13 @@ class ValueColorsDialog(QDialog):
 
     @staticmethod
     def _color_icon(color):
-        pixmap = QPixmap(18, 18)
+        pixmap = QPixmap(t.ICON_SIZE, t.ICON_SIZE)
         pixmap.fill(QColor(color) if color else QColor(0, 0, 0, 0))
         return QIcon(pixmap)
 
     def _make_table(self, category, values=None, saved=None):
         table = QTableWidget(0, 2)
+        table.verticalHeader().setDefaultSectionSize(t.FIELD_HEIGHT)
         table.setHorizontalHeaderLabels(["Значение", "Цвет"])
         table.verticalHeader().hide()
         table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
@@ -140,7 +145,7 @@ class ValueColorsDialog(QDialog):
             item = QTableWidgetItem(value)
             item.setData(Qt.ItemDataRole.UserRole, config_manager.normalize_value_name(value))
             table.setItem(row, 0, item)
-            combo = QComboBox()
+            combo = CellComboBox()
             combo.setIconSize(QSize(18, 18))
             for name, color in PASTEL_COLORS:
                 combo.addItem(self._color_icon(color), name, color)
@@ -179,7 +184,7 @@ class StoreAliasesDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Связки обозначений магазинов")
-        self.resize(620, 440)
+        self.resize(*t.ALIASES_SIZE)
         layout = QVBoxLayout(self)
         title = QLabel("Как обозначения из названий папок связаны с магазинами")
         title.setObjectName("sectionTitle")
@@ -191,6 +196,7 @@ class StoreAliasesDialog(QDialog):
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self.table = QTableWidget(0, 2)
+        self.table.verticalHeader().setDefaultSectionSize(t.FIELD_HEIGHT)
         self.table.setHorizontalHeaderLabels(["Обозначение в папке", "Назначить магазин"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -211,6 +217,7 @@ class StoreAliasesDialog(QDialog):
         controls.addStretch()
         layout.addLayout(controls)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        dialog_actions(buttons)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -223,7 +230,7 @@ class StoreAliasesDialog(QDialog):
         row = self.table.rowCount()
         self.table.insertRow(row)
         self.table.setItem(row, 0, QTableWidgetItem(label))
-        combo = QComboBox()
+        combo = CellComboBox()
         combo.addItems(config_manager.get_stores())
         if store and combo.findText(store) < 0:
             combo.addItem(store)
@@ -269,7 +276,7 @@ class ExcludedFolderTagsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Исключённые обозначения папок")
-        self.resize(430, 420)
+        self.resize(*t.EXCLUSIONS_SIZE)
         layout = QVBoxLayout(self)
         title = QLabel("Какие обозначения в [скобках] не загружать")
         title.setObjectName("sectionTitle")
@@ -297,6 +304,7 @@ class ExcludedFolderTagsDialog(QDialog):
             )
         layout.addWidget(self.tags, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        dialog_actions(buttons)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -314,7 +322,7 @@ class RouteRuleDialog(QDialog):
     def __init__(self, store, current=None, used_types=None, allow_all=True, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Правило маршрутизации")
-        self.resize(470, 500)
+        self.resize(*t.RULE_SIZE)
         self.store = store
         self.current = current or {"mode": "specific", "types": [], "folder": ""}
         self.used_types = set(used_types or [])
@@ -354,6 +362,7 @@ class RouteRuleDialog(QDialog):
         self.preview.setObjectName("muted")
         layout.addWidget(self.preview)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        dialog_actions(buttons)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -396,7 +405,7 @@ class StoreRoutesDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Пути обработанных папок")
-        self.resize(720, 520)
+        self.resize(*t.STORE_ROUTES_SIZE)
         stores = config_manager.get_stores()
         self.routes = {store: config_manager.get_store_output_routes(store) for store in stores}
         layout = QVBoxLayout(self)
@@ -443,6 +452,7 @@ class StoreRoutesDialog(QDialog):
         controls.addStretch()
         layout.addLayout(controls)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        dialog_actions(buttons)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)

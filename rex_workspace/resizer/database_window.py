@@ -2,12 +2,12 @@ import sqlite3
 from math import isfinite
 
 from PySide6.QtWidgets import (QVBoxLayout, QHBoxLayout, QPushButton,
-                             QTableWidget, QTableWidgetItem, QComboBox,
-                             QLineEdit, QLabel, QSplitter, QWidget, QInputDialog)
+                             QTableWidget, QTableWidgetItem,
+                             QHeaderView, QLabel, QSplitter, QWidget, QInputDialog, QSizePolicy)
 from PySide6.QtCore import Qt, Signal
 from .. import design_tokens as t
 from . import config_manager
-from ..theme import add_subpage_header, inset, set_ui
+from ..theme import CellComboBox, ElidedComboBox, SearchField, add_subpage_header, equip_icon, inset, set_ui
 from . import database
 
 class DatabaseWindow(QWidget):
@@ -37,7 +37,8 @@ class DatabaseWindow(QWidget):
         store_row = QHBoxLayout()
         store_label = QLabel("Магазин")
         store_row.addWidget(store_label)
-        self.cmb_store_filter = QComboBox()
+        self.cmb_store_filter = ElidedComboBox()
+        self.cmb_store_filter.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.cmb_store_filter.addItem("Выберите магазин", "")
         config = config_manager.load_config()
         stores = {store: store for store in database.get_history_stores()}
@@ -49,12 +50,12 @@ class DatabaseWindow(QWidget):
         store_row.addWidget(self.cmb_store_filter, 1)
         left_layout.addLayout(store_row)
 
-        self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Поиск по названию принта")
+        self.search_input = SearchField("Поиск по названию принта", self)
         self.search_input.textChanged.connect(self.filter_list)
         left_layout.addWidget(self.search_input)
 
         self.list_prints = QTableWidget(0, 1)
+        self.list_prints.verticalHeader().hide()
         self.list_prints.setHorizontalHeaderLabels(["Название принта"])
         self.list_prints.horizontalHeader().setStretchLastSection(True)
         self.list_prints.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -70,6 +71,8 @@ class DatabaseWindow(QWidget):
         inset(right_layout, t.NONE)
 
         self.lbl_title = QLabel("Выберите принт слева для редактирования")
+        self.lbl_title.setWordWrap(True)
+        self.lbl_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         right_layout.addWidget(self.lbl_title)
 
         self.editor_container = QWidget()
@@ -77,8 +80,19 @@ class DatabaseWindow(QWidget):
         inset(editor_layout, t.NONE)
 
         self.tbl_sizes = QTableWidget(0, 7)
-        self.tbl_sizes.setHorizontalHeaderLabels(["Размер", "Магазин", "Тип", "Расположение", "Ширина", "Высота", "🗑"])
-        self.tbl_sizes.horizontalHeader().setStretchLastSection(True)
+        self.tbl_sizes.setObjectName("printSizesTable")
+        self.tbl_sizes.setWordWrap(False)
+        self.tbl_sizes.setHorizontalHeaderLabels(["Размер", "Магазин", "Тип", "Расположение", "Ширина", "Высота", ""])
+        self.tbl_sizes.verticalHeader().hide()
+        self.tbl_sizes.verticalHeader().setDefaultSectionSize(t.FIELD_HEIGHT)
+        header = self.tbl_sizes.horizontalHeader()
+        header.ensurePolished()
+        header.setMinimumSectionSize(t.ICON_TARGET)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for column, minimum in ((0, t.ACTION_MIN_WIDTH), (2, t.RESIZER_TOOLBAR_TYPE_WIDTH),
+                                (3, t.FILTER_WIDTH), (4, t.ACTION_MIN_WIDTH), (5, t.ACTION_MIN_WIDTH)):
+            header.resizeSection(column, max(minimum, header.sectionSizeHint(column) + t.ITEM_GAP))
+        header.resizeSection(6, t.ICON_TARGET)
         editor_layout.addWidget(self.tbl_sizes)
 
         # Кнопки управления
@@ -100,8 +114,8 @@ class DatabaseWindow(QWidget):
 
         main_split.addWidget(left_panel)
         main_split.addWidget(right_panel)
-        main_split.setStretchFactor(0, 1)
-        main_split.setStretchFactor(1, 2)
+        main_split.setStretchFactor(1, 1)
+        main_split.setSizes([t.RESIZER_SPLIT, t.WINDOW_DEFAULT[0] - t.RESIZER_SPLIT])
 
         layout.addWidget(main_split, 1)
         self.save_status = QLabel()
@@ -122,6 +136,7 @@ class DatabaseWindow(QWidget):
         for row, name in enumerate(database.get_all_base_names(store)):
             self.list_prints.insertRow(row)
             item = QTableWidgetItem(name)
+            item.setToolTip(name)
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.list_prints.setItem(row, 0, item)
             if name == previous:
@@ -160,18 +175,20 @@ class DatabaseWindow(QWidget):
         row = self.tbl_sizes.rowCount()
         self.tbl_sizes.insertRow(row)
         size_item = QTableWidgetItem(size)
+        size_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         size_item.setData(Qt.ItemDataRole.UserRole, data)
         self.tbl_sizes.setItem(row, 0, size_item)
 
         preset = config_manager.preset_for_supply(store, store, config_manager.load_config())
         store_item = QTableWidgetItem(self.cmb_store_filter.currentText())
+        store_item.setToolTip(store_item.text())
         store_item.setFlags(store_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         self.tbl_sizes.setItem(row, 1, store_item)
         for column, field, choices in (
             (2, "type", config_manager.get_store_types(preset)),
             (3, "placement", config_manager.get_store_placements(preset)),
         ):
-            combo = QComboBox()
+            combo = CellComboBox()
             current = data.get(field, "") if field in fields else ""
             combo.addItems([""] + choices)
             if current and combo.findText(current) < 0:
@@ -183,8 +200,8 @@ class DatabaseWindow(QWidget):
             item = QTableWidgetItem("" if value is None else str(value))
             item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.tbl_sizes.setItem(row, column, item)
-        remove = set_ui(QPushButton("×"), role="destructive", density="dense")
-        remove.setAccessibleName("Удалить размер")
+        remove = set_ui(QPushButton(), role="destructive", density="dense")
+        equip_icon(remove, "trash", "Удалить размер", icon_only=True)
         remove.clicked.connect(lambda: self.delete_size_row(remove))
         self.tbl_sizes.setCellWidget(row, 6, remove)
 

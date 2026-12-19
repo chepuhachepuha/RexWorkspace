@@ -1,4 +1,5 @@
 from rex_workspace import design_tokens as t
+from rex_workspace.theme import reduced_motion
 
 from PySide6.QtWidgets import QTreeView, QAbstractItemView, QHeaderView
 from PySide6.QtCore import Signal, Qt, QAbstractItemModel, QModelIndex, QSize
@@ -135,9 +136,6 @@ class SupplyTreeModel(QAbstractItemModel):
         "Действия"
     ]
 
-    # ✅ Цвет для ненайденных (Material Red 800)
-    COLOR_NOT_FOUND = t.DANGER
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self.root_item = SupplyRootItem()
@@ -182,10 +180,10 @@ class SupplyTreeModel(QAbstractItemModel):
                     if item.status == SEARCH_WARNING_STATUS:
                         return QColor(t.WARNING)
                     if item.article_count > 0 and item.found_count < item.article_count:
-                        return QColor(self.COLOR_NOT_FOUND)
+                        return QColor(t.DANGER)
                 elif isinstance(item, SupplyArticleItem):
                     if item.status == "Не найден" or item.status.startswith("Ошибка"):
-                        return QColor(self.COLOR_NOT_FOUND)
+                        return QColor(t.DANGER)
 
         elif role == Qt.ItemDataRole.SizeHintRole:
             return QSize(0, t.ROW_HEIGHT)
@@ -416,7 +414,7 @@ class SupplyTreeView(QTreeView):
         self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setRootIsDecorated(True)
-        self.setAnimated(True)
+        self.setAnimated(not reduced_motion())
         self.setExpandsOnDoubleClick(False)
         self.setUniformRowHeights(True)
         self.setIndentation(t.PAGE_INSET)
@@ -467,8 +465,8 @@ class SupplyTreeView(QTreeView):
         next_width = max(150, int(total_width * 0.15))
         remaining_width = max(0, total_width - actions_width - progress_width - next_width)
         first_width = int(remaining_width * 0.37)
-        store_width = int(remaining_width * 0.22)
-        folder_width = remaining_width - first_width - store_width
+        store_width = max(self.header().sectionSizeHint(1) + t.ITEM_GAP, int(remaining_width * 0.22))
+        folder_width = max(self.header().sectionSizeHint(2), remaining_width - first_width - store_width)
         widths = [first_width, store_width, folder_width, next_width, progress_width, actions_width]
 
         header = self.header()
